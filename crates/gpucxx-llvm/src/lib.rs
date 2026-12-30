@@ -4723,6 +4723,9 @@ fn is_ignorable_intrinsic(name: &str) -> bool {
         || name == "llvm.prefetch"
         || name.starts_with("llvm.prefetch.")
         || name == "llvm.sideeffect"
+        || name == "llvm.trap"
+        || name == "llvm.debugtrap"
+        || name == "llvm.ubsantrap"
 }
 
 fn is_memcpy_intrinsic(name: &str) -> bool {
