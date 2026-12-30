@@ -1,0 +1,7 @@
+[package]
+name = "gpucxx-codegen"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gpucxx-ir = { path = "../gpucxx-ir" }

@@ -1,0 +1,17 @@
+[package]
+name = "gpucxx-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "gpucxx"
+path = "src/main.rs"
+
+[dependencies]
+gpucxx-ir = { path = "../gpucxx-ir" }
+gpucxx-preproc = { path = "../gpucxx-preproc" }
+gpucxx-lexer = { path = "../gpucxx-lexer" }
+gpucxx-frontend = { path = "../gpucxx-frontend" }
+gpucxx-llvm = { path = "../gpucxx-llvm" }
+gpucxx-codegen = { path = "../gpucxx-codegen" }
+gpucxx-cuda = { path = "../gpucxx-cuda" }

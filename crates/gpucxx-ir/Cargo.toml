@@ -1,0 +1,4 @@
+[package]
+name = "gpucxx-ir"
+version.workspace = true
+edition.workspace = true

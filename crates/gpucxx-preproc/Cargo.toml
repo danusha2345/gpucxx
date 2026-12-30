@@ -1,0 +1,4 @@
+[package]
+name = "gpucxx-preproc"
+version.workspace = true
+edition.workspace = true

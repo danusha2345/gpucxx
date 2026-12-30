@@ -1,0 +1,9 @@
+[package]
+name = "gpucxx-frontend"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gpucxx-ir = { path = "../gpucxx-ir" }
+gpucxx-lexer = { path = "../gpucxx-lexer" }
+gpucxx-preproc = { path = "../gpucxx-preproc" }
