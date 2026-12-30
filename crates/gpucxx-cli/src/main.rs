@@ -1,4 +1,5 @@
 mod doctor;
+mod wrapper;
 
 use std::env;
 use std::fs;
@@ -276,6 +277,35 @@ pub(crate) fn compile_preprocessed(
 ) -> Result<PipelineOutput, String> {
     let t_total = Instant::now();
     let bytes = src.as_bytes();
+
+    // 0. Fast path: 100% VRAM-resident GPU E2E pipeline (zero-sort fn-spans -> GPU C++ parser -> GPU IR opt -> x86-64 -> VRAM compaction)
+    if matches!(backend, Backend::Auto | Backend::Gpu) && !no_opt {
+        if let Some(ctx) = gpu_ctx {
+            if let Ok(Some((codegen, lex_ms, parse_ms, codegen_ms))) =
+                ctx.compile_source_gpu_e2e(bytes, abi)
+            {
+                let total_ms = preproc_ms + t_total.elapsed().as_secs_f64() * 1000.0;
+                return Ok(PipelineOutput {
+                    module: IrModule {
+                        func_names: codegen.func_names.clone(),
+                        funcs: Vec::new(),
+                        insts: Vec::new(),
+                    },
+                    codegen,
+                    backend_used: format!("gpu ({}) [100% VRAM E2E]", ctx.device_name),
+                    verified: false,
+                    timings: CompileTimings {
+                        preproc_ms,
+                        lex_ms,
+                        parse_ms,
+                        opt_ms: 0.0,
+                        codegen_ms,
+                        total_ms,
+                    },
+                });
+            }
+        }
+    }
 
     // 1. Lexing
     let t_lex = Instant::now();
@@ -1149,14 +1179,168 @@ fn cmd_corpus(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_ll_compile(args: &[String]) -> Result<(), String> {
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "USAGE:\n  gpucxx ll-compile <file.ll> [--fn <name> --arg <i64> ...] [-o <out.obj>] [--emit coff|elf] [--backend auto|gpu|cpu|verify] [--no-opt]"
+        );
+        return Ok(());
+    }
+    let mut input: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut emit_fmt = EmitFormat::host_default();
+    let mut backend = Backend::Auto;
+    let mut no_opt = false;
+    let mut fn_name: Option<String> = None;
+    let mut fn_args: Vec<i64> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" | "--output" => {
+                i += 1;
+                out_path = Some(PathBuf::from(args.get(i).ok_or("missing value after -o")?));
+            }
+            "--emit" => {
+                i += 1;
+                emit_fmt = EmitFormat::parse(args.get(i).ok_or("missing value after --emit")?)?;
+            }
+            "--backend" => {
+                i += 1;
+                backend = Backend::parse(args.get(i).ok_or("missing value after --backend")?)?;
+            }
+            "--fn" => {
+                i += 1;
+                fn_name = Some(args.get(i).ok_or("missing value after --fn")?.clone());
+            }
+            "--arg" => {
+                i += 1;
+                let v: i64 = args
+                    .get(i)
+                    .ok_or("missing value after --arg")?
+                    .parse()
+                    .map_err(|_| "invalid integer for --arg")?;
+                fn_args.push(v);
+            }
+            "--no-opt" => no_opt = true,
+            other if !other.starts_with('-') && input.is_none() => input = Some(PathBuf::from(other)),
+            other => return Err(format!("unknown argument `{other}` in `ll-compile`")),
+        }
+        i += 1;
+    }
+
+    let input = input.ok_or("missing input `.ll` file")?;
+    let ll_text = fs::read_to_string(&input)
+        .map_err(|e| format!("failed to read `{}`: {e}", input.display()))?;
+
+    let t_parse = Instant::now();
+    let (mut module, report) = gpucxx_llvm::parse_llvm_ir_with_report(&ll_text)?;
+    if !no_opt {
+        optimize_ir_module(&mut module);
+    }
+    let parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
+
+    let abi = if out_path.is_some() {
+        emit_fmt.abi()
+    } else {
+        TargetAbi::host_default()
+    };
+    let gpu_ctx = try_init_gpu(backend)?;
+
+    let t_cg = Instant::now();
+    let (res, backend_used) = match backend {
+        Backend::Cpu => (codegen_module_cpu(&module, abi)?, "cpu".to_string()),
+        Backend::Auto => {
+            if let Some(ctx) = gpu_ctx.as_ref() {
+                (ctx.codegen_module_gpu(&module, abi)?, format!("gpu ({})", ctx.device_name))
+            } else {
+                (codegen_module_cpu(&module, abi)?, "cpu (auto-fallback)".to_string())
+            }
+        }
+        Backend::Gpu => {
+            let ctx = gpu_ctx.as_ref().ok_or("GPU backend requested without active CUDA context")?;
+            (ctx.codegen_module_gpu(&module, abi)?, format!("gpu ({})", ctx.device_name))
+        }
+        Backend::Verify => {
+            let ctx = gpu_ctx.as_ref().ok_or("verify backend requires active CUDA context")?;
+            let g = ctx.codegen_module_gpu(&module, abi)?;
+            let c = codegen_module_cpu(&module, abi)?;
+            verify_codegen_parity(&g, &c)?;
+            (g, format!("verify [gpu ({}) == cpu]", ctx.device_name))
+        }
+    };
+    let cg_ms = t_cg.elapsed().as_secs_f64() * 1000.0;
+
+    if let Some(ref out_p) = out_path {
+        let obj = match emit_fmt {
+            EmitFormat::Coff => write_coff_x64(&res),
+            EmitFormat::Elf => write_elf64_x86_64(&res),
+        };
+        fs::write(out_p, &obj)
+            .map_err(|e| format!("failed to write `{}`: {e}", out_p.display()))?;
+        println!(
+            "gpucxx ll-compile: {} -> {} | backend={} | funcs={}/{} | {} B .text ({} B {}) | ll_parse={:.2}ms codegen={:.2}ms",
+            input.display(),
+            out_p.display(),
+            backend_used,
+            report.imported_fns,
+            report.total_fns,
+            res.code.len(),
+            obj.len(),
+            emit_fmt.as_str(),
+            parse_ms,
+            cg_ms
+        );
+    }
+
+    if let Some(ref target_fn) = fn_name {
+        #[cfg(windows)]
+        {
+            let val = gpucxx_codegen::jit_exec_i64(&res, target_fn, &fn_args)?;
+            println!(
+                "gpucxx ll-compile: {}::{}({:?}) => {} (backend={}, funcs={}/{}, ll_parse={:.2}ms, codegen={:.2}ms)",
+                input.display(),
+                target_fn,
+                fn_args,
+                val,
+                backend_used,
+                report.imported_fns,
+                report.total_fns,
+                parse_ms,
+                cg_ms
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (target_fn, &fn_args);
+            return Err("in-memory JIT execution is currently implemented on Windows x64".into());
+        }
+    } else if out_path.is_none() {
+        println!(
+            "gpucxx ll-compile: {} | backend={} | funcs={}/{} ({} B .text) | ll_parse={:.2}ms codegen={:.2}ms",
+            input.display(),
+            backend_used,
+            report.imported_fns,
+            report.total_fns,
+            res.code.len(),
+            parse_ms,
+            cg_ms
+        );
+    }
+    Ok(())
+}
+
 fn print_usage() {
     println!(
         "gpucxx {} — GPU-accelerated C++ compiler & CUDA x86-64 codegen backend\n\n\
          USAGE:\n\
-         \x20 gpucxx compile <file.cpp> -o <out.obj> [--emit coff|elf] [--backend auto|gpu|cpu|verify] [--no-opt]\n\
-         \x20 gpucxx run     <file.cpp> --fn <name> [--arg <i64> ...] [--backend auto|gpu|cpu|verify] [--no-opt]\n\
-         \x20 gpucxx bench   [--funcs 20000] [--backend auto|gpu|cpu|verify] [--compare-cxx] [--no-opt]\n\
-         \x20 gpucxx corpus  <dir> [--backend auto|gpu|cpu|verify]\n\
+         \x20 gpucxx compile     <file.cpp> -o <out.obj> [--emit coff|elf] [--backend auto|gpu|cpu|verify] [--no-opt]\n\
+         \x20 gpucxx run         <file.cpp> --fn <name> [--arg <i64> ...] [--backend auto|gpu|cpu|verify] [--no-opt]\n\
+         \x20 gpucxx ll-compile  <file.ll> [--fn <name> --arg <i64> ...] [-o <out.obj>] [--emit coff|elf] [--backend auto|gpu|cpu|verify]\n\
+         \x20 gpucxx bench       [--funcs 20000] [--backend auto|gpu|cpu|verify] [--compare-cxx] [--no-opt]\n\
+         \x20 gpucxx corpus      <dir> [--backend auto|gpu|cpu|verify]\n\
+         \x20 gpucxx cmake-stats <summary.ndjson>\n\
+         \x20 gpucxx wrap        <clang++|g++|cl.exe> <args...>   (or CMAKE_CXX_COMPILER_LAUNCHER=gpucxx)\n\
          \x20 gpucxx doctor\n",
         env!("CARGO_PKG_VERSION")
     );
@@ -1201,8 +1385,13 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         }
         "compile" => cmd_compile(rest),
         "run" => cmd_run(rest),
+        "ll-compile" => cmd_ll_compile(rest),
         "bench" => cmd_bench(rest),
         "corpus" => cmd_corpus(rest),
+        "cmake-stats" => {
+            let p = rest.first().ok_or("missing path to NDJSON summary log")?;
+            wrapper::print_summary_log_report(Path::new(p))
+        }
         "doctor" => doctor::run_doctor(),
         other => Err(format!(
             "unknown subcommand `{other}`. Run `gpucxx --help` for usage."
@@ -1212,6 +1401,20 @@ fn dispatch(args: &[String]) -> Result<(), String> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    if let Some(first) = args.first() {
+        if wrapper::is_cxx_compiler(first) {
+            let code = wrapper::run_wrapper(first, &args[1..]);
+            return ExitCode::from(code as u8);
+        }
+        if first == "wrap" {
+            if args.len() < 2 {
+                eprintln!("error: missing <compiler> path for `wrap`");
+                return ExitCode::FAILURE;
+            }
+            let code = wrapper::run_wrapper(&args[1], &args[2..]);
+            return ExitCode::from(code as u8);
+        }
+    }
     match dispatch(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

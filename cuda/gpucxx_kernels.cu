@@ -309,6 +309,509 @@ __global__ void k_token_stats_gpu(
 }
 
 // ============================================================================
+// Phase 1c: Deterministic Zero-Sort C++ Function Span Discovery (0 spills)
+// Runs directly on (src, states, n) already in VRAM after k_dfa_apply_prefix.
+// Matches every depth 0->1 `{` preceded by `)` (skipping whitespace/comments)
+// and every depth 1->0 `}` using block + intra-block prefix sums (zero atomics,
+// zero host sort).
+// ============================================================================
+static __device__ __forceinline__ int32_t block_inclusive_scan_i32_256(
+    int32_t val,
+    int32_t s_buf[2][256],
+    uint32_t tid
+) {
+    int cur = 0;
+    s_buf[0][tid] = val;
+    __syncthreads();
+    #pragma unroll
+    for (uint32_t offset = 1u; offset < 256u; offset <<= 1) {
+        int nxt = cur ^ 1;
+        int32_t v = s_buf[cur][tid];
+        if (tid >= offset) {
+            v += s_buf[cur][tid - offset];
+        }
+        s_buf[nxt][tid] = v;
+        __syncthreads();
+        cur = nxt;
+    }
+    return s_buf[cur][tid];
+}
+
+static __device__ __forceinline__ uint32_t block_inclusive_scan_u32_256(
+    uint32_t val,
+    uint32_t s_buf[2][256],
+    uint32_t tid
+) {
+    int cur = 0;
+    s_buf[0][tid] = val;
+    __syncthreads();
+    #pragma unroll
+    for (uint32_t offset = 1u; offset < 256u; offset <<= 1) {
+        int nxt = cur ^ 1;
+        uint32_t v = s_buf[cur][tid];
+        if (tid >= offset) {
+            v += s_buf[cur][tid - offset];
+        }
+        s_buf[nxt][tid] = v;
+        __syncthreads();
+        cur = nxt;
+    }
+    return s_buf[cur][tid];
+}
+
+// Pass 1c-1: Each 256-thread block sums net brace delta (+1 '{', -1 '}' when
+// states[i] == 0) across 1024 bytes and writes block_deltas[blockIdx.x].
+__global__ void k_brace_block_scan(
+    const uint8_t *src,
+    const uint8_t *states,
+    int32_t *block_deltas,
+    uint32_t n
+) {
+    __shared__ int32_t s_delta[256];
+
+    uint32_t tid = threadIdx.x;
+    uint32_t base = blockIdx.x * 1024u;
+    int32_t local_delta = 0;
+
+    #pragma unroll
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        uint32_t idx = base + tid + k * 256u;
+        if (idx < n && states[idx] == 0u) {
+            uint8_t b = src[idx];
+            if (b == '{') {
+                local_delta += 1;
+            } else if (b == '}') {
+                local_delta -= 1;
+            }
+        }
+    }
+
+    s_delta[tid] = local_delta;
+    __syncthreads();
+
+    #pragma unroll
+    for (uint32_t stride = 128u; stride > 0u; stride >>= 1) {
+        if (tid < stride) {
+            s_delta[tid] += s_delta[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0u) {
+        block_deltas[blockIdx.x] = s_delta[0];
+    }
+}
+
+// Pass 1c-2: Single-block (256 threads) inclusive prefix sum over block_deltas[0..num_blocks].
+__global__ void k_brace_scan_blocks(
+    int32_t *block_deltas,
+    uint32_t num_blocks
+) {
+    __shared__ int32_t s_buf[2][256];
+
+    uint32_t tid = threadIdx.x;
+    uint32_t chunk = (num_blocks + 255u) / 256u;
+    uint32_t start = tid * chunk;
+    uint32_t end = start + chunk;
+    if (end > num_blocks) end = num_blocks;
+
+    int32_t acc = 0;
+    for (uint32_t i = start; i < end; ++i) {
+        acc += block_deltas[i];
+        block_deltas[i] = acc;
+    }
+
+    block_inclusive_scan_i32_256(acc, s_buf, tid);
+
+    if (tid > 0u && start < end) {
+        int32_t prefix = s_buf[0][tid - 1u];
+        for (uint32_t i = start; i < end; ++i) {
+            block_deltas[i] += prefix;
+        }
+    }
+}
+
+static __device__ __forceinline__ bool gp_is_ws(uint8_t b) {
+    return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0B || b == 0x0C;
+}
+
+static __device__ __forceinline__ bool gp_is_comment_byte(
+    const uint8_t *src,
+    const uint8_t *states,
+    uint32_t p,
+    uint32_t n
+) {
+    uint8_t st = states[p];
+    if (st == 6u || st == 7u || st == 8u) return true;
+    if (st == 5u) {
+        return (p + 1u < n) && (src[p + 1u] == '/' || src[p + 1u] == '*');
+    }
+    if (st == 0u && src[p] == '/' && p > 0u && states[p - 1u] == 8u) {
+        return true;
+    }
+    return false;
+}
+
+// Returns true iff `idx` (already known to be a depth 0->1 `{`) is preceded
+// (ignoring whitespace and comments) by `)`, uniquely identifying a top-level
+// C/C++ function body and rejecting `extern "C" {`, `namespace {`, `struct {`, etc.
+static __device__ __forceinline__ bool is_cxx_fn_open_brace(
+    const uint8_t *src,
+    const uint8_t *states,
+    const uint8_t *s_src,
+    const uint8_t *s_st,
+    uint32_t base,
+    uint32_t idx,
+    uint32_t n
+) {
+    if (idx == 0u) return false;
+    uint32_t p = idx;
+    uint32_t min_p = (idx > 64u) ? (idx - 64u) : 0u;
+    while (p > min_p) {
+        p--;
+        bool in_s = (p >= base && p < base + 1024u);
+        uint8_t b = in_s ? s_src[p - base] : src[p];
+        uint8_t st = in_s ? s_st[p - base] : states[p];
+        if (st == 0u) {
+            if (gp_is_ws(b)) continue;
+            if (b == '/' && p > 0u) {
+                uint32_t pm = p - 1u;
+                uint8_t pst = (pm >= base && pm < base + 1024u) ? s_st[pm - base] : states[pm];
+                if (pst == 8u) continue;
+            }
+            return (b == ')');
+        }
+        if (st == 6u || st == 7u || st == 8u) continue;
+        if (st == 5u) {
+            uint32_t pp = p + 1u;
+            uint8_t nb = (pp < n)
+                ? ((pp >= base && pp < base + 1024u) ? s_src[pp - base] : src[pp])
+                : 0u;
+            if (nb == '/' || nb == '*') continue;
+            return false;
+        }
+        return false;
+    }
+    return false;
+}
+
+// Scans backward from a function body `{` (up to 256 bytes) to locate the exact
+// first byte of the top-level C++ function signature.
+static __device__ __forceinline__ uint32_t find_cxx_fn_start(
+    const uint8_t *src,
+    const uint8_t *states,
+    uint32_t brace_idx,
+    uint32_t n
+) {
+    uint32_t min_p = (brace_idx > 256u) ? (brace_idx - 256u) : 0u;
+    uint32_t p = brace_idx;
+    uint32_t cand = min_p;
+
+    while (p > min_p) {
+        p--;
+        if (states[p] == 0u) {
+            uint8_t b = src[p];
+            if (b == '}' || b == ';') {
+                cand = p + 1u;
+                break;
+            }
+            if (b == '#') {
+                if (p + 8u <= brace_idx
+                    && src[p + 1u] == 'i' && src[p + 2u] == 'n' && src[p + 3u] == 'c'
+                    && src[p + 4u] == 'l' && src[p + 5u] == 'u' && src[p + 6u] == 'd'
+                    && src[p + 7u] == 'e') {
+                    uint32_t q = p + 8u;
+                    while (q < brace_idx && src[q] != '\n') q++;
+                    cand = (q < brace_idx) ? (q + 1u) : q;
+                } else {
+                    cand = p;
+                }
+                break;
+            }
+        }
+    }
+
+    while (cand < brace_idx) {
+        uint8_t st = states[cand];
+        uint8_t b = src[cand];
+        if (st == 0u && gp_is_ws(b)) {
+            cand++;
+        } else if (gp_is_comment_byte(src, states, cand, n)) {
+            cand++;
+        } else {
+            break;
+        }
+    }
+    return cand;
+}
+
+// Pass 1c-2b: Each 256-thread block resolves per-byte brace depth over 1024 bytes
+// and counts top-level C++ function body opens (`)` -> `{` at depth 0->1) and
+// depth 1->0 closing `}` into block_start_counts[b] and block_end_counts[b].
+__global__ void k_cxx_span_count_blocks(
+    const uint8_t *src,
+    const uint8_t *states,
+    const int32_t *block_deltas,
+    uint32_t n,
+    uint32_t *block_start_counts,
+    uint32_t *block_end_counts
+) {
+    __shared__ uint8_t s_src[1024];
+    __shared__ uint8_t s_st[1024];
+    __shared__ int32_t s_scan[2][256];
+
+    uint32_t tid = threadIdx.x;
+    uint32_t base = blockIdx.x * 1024u;
+
+    #pragma unroll
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        uint32_t off = tid + k * 256u;
+        uint32_t idx = base + off;
+        if (idx < n) {
+            s_src[off] = src[idx];
+            s_st[off] = states[idx];
+        } else {
+            s_src[off] = 0u;
+            s_st[off] = 0u;
+        }
+    }
+    __syncthreads();
+
+    uint32_t local_off = tid * 4u;
+    int32_t acc = 0;
+    #pragma unroll
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        uint32_t off = local_off + k;
+        if (base + off < n && s_st[off] == 0u) {
+            uint8_t b = s_src[off];
+            if (b == '{') acc += 1;
+            else if (b == '}') acc -= 1;
+        }
+    }
+
+    block_inclusive_scan_i32_256(acc, s_scan, tid);
+
+    int32_t block_init = (blockIdx.x == 0u) ? 0 : block_deltas[blockIdx.x - 1u];
+    int32_t depth = block_init + ((tid == 0u) ? 0 : s_scan[0][tid - 1u]);
+
+    uint32_t local_starts = 0u;
+    uint32_t local_ends = 0u;
+    #pragma unroll
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        uint32_t off = local_off + k;
+        uint32_t idx = base + off;
+        if (idx >= n) break;
+
+        uint8_t b = s_src[off];
+        uint8_t st = s_st[off];
+        int32_t d_before = depth;
+        int32_t delta = (st == 0u) ? ((b == '{') ? 1 : ((b == '}') ? -1 : 0)) : 0;
+        depth = d_before + delta;
+
+        if (d_before == 0 && depth == 1) {
+            if (is_cxx_fn_open_brace(src, states, s_src, s_st, base, idx, n)) {
+                local_starts += 1u;
+            }
+        }
+        if (d_before == 1 && depth == 0) {
+            local_ends += 1u;
+        }
+    }
+
+    __syncthreads();
+    uint32_t *s_starts = (uint32_t *)s_scan[0];
+    uint32_t *s_ends = (uint32_t *)s_scan[1];
+    s_starts[tid] = local_starts;
+    s_ends[tid] = local_ends;
+    __syncthreads();
+
+    #pragma unroll
+    for (uint32_t stride = 128u; stride > 0u; stride >>= 1) {
+        if (tid < stride) {
+            s_starts[tid] += s_starts[tid + stride];
+            s_ends[tid] += s_ends[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0u) {
+        block_start_counts[blockIdx.x] = s_starts[0];
+        block_end_counts[blockIdx.x] = s_ends[0];
+    }
+}
+
+// Pass 1c-2c: Single-block (256 threads) inclusive prefix sum over both
+// block_start_counts[0..num_blocks] and block_end_counts[0..num_blocks].
+// Writes total counts [total_starts, total_ends] into totals_out[0..2].
+__global__ void k_u32_scan_blocks(
+    uint32_t *block_start_counts,
+    uint32_t *block_end_counts,
+    uint32_t num_blocks,
+    uint32_t *totals_out
+) {
+    __shared__ uint32_t s_buf[2][256];
+
+    uint32_t tid = threadIdx.x;
+    uint32_t chunk = (num_blocks + 255u) / 256u;
+    uint32_t start = tid * chunk;
+    uint32_t end = start + chunk;
+    if (end > num_blocks) end = num_blocks;
+
+    uint32_t acc_s = 0u;
+    for (uint32_t i = start; i < end; ++i) {
+        acc_s += block_start_counts[i];
+        block_start_counts[i] = acc_s;
+    }
+    block_inclusive_scan_u32_256(acc_s, s_buf, tid);
+    if (tid > 0u && start < end) {
+        uint32_t prefix_s = s_buf[0][tid - 1u];
+        for (uint32_t i = start; i < end; ++i) {
+            block_start_counts[i] += prefix_s;
+        }
+    }
+    __syncthreads();
+
+    uint32_t acc_e = 0u;
+    for (uint32_t i = start; i < end; ++i) {
+        acc_e += block_end_counts[i];
+        block_end_counts[i] = acc_e;
+    }
+    block_inclusive_scan_u32_256(acc_e, s_buf, tid);
+    if (tid > 0u && start < end) {
+        uint32_t prefix_e = s_buf[0][tid - 1u];
+        for (uint32_t i = start; i < end; ++i) {
+            block_end_counts[i] += prefix_e;
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0u && totals_out != nullptr) {
+        totals_out[0] = (num_blocks > 0u) ? block_start_counts[num_blocks - 1u] : 0u;
+        totals_out[1] = (num_blocks > 0u) ? block_end_counts[num_blocks - 1u] : 0u;
+    }
+}
+
+// Pass 1c-3 (Deterministic Ordered): Emits strictly ascending byte-sorted
+// fn_starts (signature start byte) and fn_ends (closing `}` byte) directly in
+// VRAM using block + intra-block prefix sums (ZERO atomicAdd, ZERO host sort).
+__global__ void k_find_cxx_spans_ordered(
+    const uint8_t *src,
+    const uint8_t *states,
+    const int32_t *block_deltas,
+    const uint32_t *block_start_counts,
+    const uint32_t *block_end_counts,
+    uint32_t n,
+    uint32_t *fn_starts,
+    uint32_t *fn_ends,
+    uint32_t max_fns
+) {
+    uint32_t b_start_base = (blockIdx.x == 0u) ? 0u : block_start_counts[blockIdx.x - 1u];
+    uint32_t b_start_end  = block_start_counts[blockIdx.x];
+    uint32_t b_end_base   = (blockIdx.x == 0u) ? 0u : block_end_counts[blockIdx.x - 1u];
+    uint32_t b_end_end    = block_end_counts[blockIdx.x];
+    if (b_start_base == b_start_end && b_end_base == b_end_end) {
+        return;
+    }
+
+    __shared__ uint8_t s_src[1024];
+    __shared__ uint8_t s_st[1024];
+    __shared__ int32_t s_scan[2][256];
+
+    uint32_t tid = threadIdx.x;
+    uint32_t base = blockIdx.x * 1024u;
+
+    #pragma unroll
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        uint32_t off = tid + k * 256u;
+        uint32_t idx = base + off;
+        if (idx < n) {
+            s_src[off] = src[idx];
+            s_st[off] = states[idx];
+        } else {
+            s_src[off] = 0u;
+            s_st[off] = 0u;
+        }
+    }
+    __syncthreads();
+
+    uint32_t local_off = tid * 4u;
+    int32_t acc = 0;
+    #pragma unroll
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        uint32_t off = local_off + k;
+        if (base + off < n && s_st[off] == 0u) {
+            uint8_t b = s_src[off];
+            if (b == '{') acc += 1;
+            else if (b == '}') acc -= 1;
+        }
+    }
+
+    block_inclusive_scan_i32_256(acc, s_scan, tid);
+
+    int32_t block_init = (blockIdx.x == 0u) ? 0 : block_deltas[blockIdx.x - 1u];
+    int32_t depth = block_init + ((tid == 0u) ? 0 : s_scan[0][tid - 1u]);
+
+    uint8_t start_mask = 0u;
+    uint8_t end_mask = 0u;
+    uint32_t local_starts = 0u;
+    uint32_t local_ends = 0u;
+
+    #pragma unroll
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        uint32_t off = local_off + k;
+        uint32_t idx = base + off;
+        if (idx >= n) break;
+
+        uint8_t b = s_src[off];
+        uint8_t st = s_st[off];
+        int32_t d_before = depth;
+        int32_t delta = (st == 0u) ? ((b == '{') ? 1 : ((b == '}') ? -1 : 0)) : 0;
+        depth = d_before + delta;
+
+        if (d_before == 0 && depth == 1) {
+            if (is_cxx_fn_open_brace(src, states, s_src, s_st, base, idx, n)) {
+                start_mask |= (uint8_t)(1u << k);
+                local_starts += 1u;
+            }
+        }
+        if (d_before == 1 && depth == 0) {
+            end_mask |= (uint8_t)(1u << k);
+            local_ends += 1u;
+        }
+    }
+
+    __syncthreads();
+    uint32_t (*s_uscan)[256] = (uint32_t (*)[256])s_scan;
+
+    block_inclusive_scan_u32_256(local_starts, s_uscan, tid);
+    uint32_t s_rank = (tid == 0u) ? 0u : s_uscan[0][tid - 1u];
+    __syncthreads();
+
+    block_inclusive_scan_u32_256(local_ends, s_uscan, tid);
+    uint32_t e_rank = (tid == 0u) ? 0u : s_uscan[0][tid - 1u];
+
+    uint32_t s_pos = b_start_base + s_rank;
+    uint32_t e_pos = b_end_base + e_rank;
+
+    #pragma unroll
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        uint32_t idx = base + local_off + k;
+        if ((start_mask >> k) & 1u) {
+            if (s_pos < max_fns) {
+                fn_starts[s_pos] = find_cxx_fn_start(src, states, idx, n);
+            }
+            s_pos += 1u;
+        }
+        if ((end_mask >> k) & 1u) {
+            if (e_pos < max_fns) {
+                fn_ends[e_pos] = idx;
+            }
+            e_pos += 1u;
+        }
+    }
+}
+
+// ============================================================================
 // Phase 3: Massively Parallel Per-Function x86-64 Codegen (1 thread / fn)
 // Matches gpucxx-ir & gpucxx-codegen byte-for-byte across all IrOp 0..=39!
 // ============================================================================
@@ -1360,6 +1863,1598 @@ __global__ __launch_bounds__(64, 8) void k_ir_to_x86_64(
     GpuCodegenMeta *meta_out
 ) {
     ir_to_x86_64_impl<256, uint32_t>(funcs, insts, num_funcs, abi, stride_bytes, code_out, meta_out);
+}
+
+} // extern "C"
+
+// ============================================================================
+// Phase 2: 0-Spill VRAM-Resident Per-Function C++ Parser (1 thread / fn)
+// Parses &src[fn_starts[fid] ..= fn_ends[fid]] directly into GpuIrFunc +
+// GpuIrInst[] with zero recursion and compact local state (<= 16 locals,
+// <= 64 vregs, <= 8 control-flow stack frames), feeding k_optimize_ir_gpu and
+// k_ir_to_x86_64_small back-to-back in VRAM. On any unsupported C++ construct
+// (calls, pointers, double/float, classes/methods, switch, break/continue,
+// > 16 locals, > 64 vregs), sets atomicOr(fail_flag, 1u) for seamless CPU fallback.
+// ============================================================================
+
+enum GpuCxxTokKind : uint8_t {
+    CT_EOF = 0,
+    CT_IDENT,
+    CT_INT,
+    CT_STR_C,
+    CT_KW_EXTERN,
+    CT_KW_QUAL,
+    CT_KW_TYPE,
+    CT_KW_VOID,
+    CT_KW_IF,
+    CT_KW_ELSE,
+    CT_KW_WHILE,
+    CT_KW_FOR,
+    CT_KW_RETURN,
+    CT_KW_TRUE,
+    CT_KW_FALSE,
+    CT_LPAREN,
+    CT_RPAREN,
+    CT_LBRACE,
+    CT_RBRACE,
+    CT_COMMA,
+    CT_SEMI,
+    CT_PLUS,
+    CT_MINUS,
+    CT_STAR,
+    CT_SLASH,
+    CT_PERCENT,
+    CT_AMP,
+    CT_PIPE,
+    CT_CARET,
+    CT_TILDE,
+    CT_BANG,
+    CT_SHL,
+    CT_SHR,
+    CT_EQ,
+    CT_EQEQ,
+    CT_NE,
+    CT_LT,
+    CT_LE,
+    CT_GT,
+    CT_GE,
+    CT_PLUSPLUS,
+    CT_MINUSMINUS,
+    CT_PLUSEQ,
+    CT_MINUSEQ,
+    CT_STAREQ,
+    CT_SLASHEQ,
+    CT_PERCENTEQ,
+    CT_AMPEQ,
+    CT_PIPEEQ,
+    CT_CARETEQ,
+    CT_SHLEQ,
+    CT_SHREQ,
+    CT_UNKNOWN
+};
+
+struct GpuCxxTok {
+    uint32_t start;
+    uint16_t len;
+    uint8_t  kind;
+};
+
+static __device__ __forceinline__ bool gp_is_alpha(uint8_t b) {
+    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_';
+}
+
+static __device__ __forceinline__ bool gp_is_digit(uint8_t b) {
+    return b >= '0' && b <= '9';
+}
+
+static __device__ __forceinline__ bool gp_eq_lit(const uint8_t *src, uint32_t s, const char *lit, uint32_t len) {
+    for (uint32_t i = 0u; i < len; ++i) {
+        if (src[s + i] != (uint8_t)lit[i]) return false;
+    }
+    return true;
+}
+
+static __device__ __forceinline__ void gp_skip_ws(const uint8_t *src, uint32_t &pos, uint32_t end) {
+    while (pos < end) {
+        uint8_t b = src[pos];
+        if (gp_is_ws(b)) {
+            pos++;
+        } else if (b == '/' && pos + 1u < end && src[pos + 1u] == '/') {
+            pos += 2u;
+            while (pos < end && src[pos] != '\n') pos++;
+        } else if (b == '/' && pos + 1u < end && src[pos + 1u] == '*') {
+            pos += 2u;
+            while (pos + 1u < end && !(src[pos] == '*' && src[pos + 1u] == '/')) pos++;
+            pos = (pos + 2u <= end) ? (pos + 2u) : end;
+        } else {
+            break;
+        }
+    }
+}
+
+static __device__ __noinline__ GpuCxxTok gp_next_tok(const uint8_t *src, uint32_t &pos, uint32_t end) {
+    gp_skip_ws(src, pos, end);
+    GpuCxxTok t;
+    t.start = pos;
+    t.len = 0u;
+    t.kind = CT_EOF;
+    if (pos >= end) return t;
+
+    uint8_t b = src[pos];
+    if (gp_is_alpha(b)) {
+        uint32_t s = pos;
+        pos++;
+        while (pos < end && (gp_is_alpha(src[pos]) || gp_is_digit(src[pos]))) pos++;
+        uint32_t len = pos - s;
+        if (len > 255u) {
+            t.kind = CT_UNKNOWN;
+            return t;
+        }
+        t.len = (uint16_t)len;
+        uint8_t kind = CT_IDENT;
+        if (len == 2u) {
+            if (b == 'i' && src[s + 1u] == 'f') kind = CT_KW_IF;
+            else if (b == 'd' && src[s + 1u] == 'o') kind = CT_UNKNOWN;
+        } else if (len == 3u) {
+            if (gp_eq_lit(src, s, "for", 3u)) kind = CT_KW_FOR;
+            else if (gp_eq_lit(src, s, "int", 3u)) kind = CT_KW_TYPE;
+            else if (gp_eq_lit(src, s, "new", 3u) || gp_eq_lit(src, s, "try", 3u)) kind = CT_UNKNOWN;
+        } else if (len == 4u) {
+            if (gp_eq_lit(src, s, "else", 4u)) kind = CT_KW_ELSE;
+            else if (gp_eq_lit(src, s, "true", 4u)) kind = CT_KW_TRUE;
+            else if (gp_eq_lit(src, s, "void", 4u)) kind = CT_KW_VOID;
+            else if (gp_eq_lit(src, s, "long", 4u) || gp_eq_lit(src, s, "auto", 4u)
+                || gp_eq_lit(src, s, "bool", 4u) || gp_eq_lit(src, s, "char", 4u)) kind = CT_KW_TYPE;
+            else if (gp_eq_lit(src, s, "case", 4u) || gp_eq_lit(src, s, "this", 4u)
+                || gp_eq_lit(src, s, "goto", 4u)) kind = CT_UNKNOWN;
+        } else if (len == 5u) {
+            if (gp_eq_lit(src, s, "while", 5u)) kind = CT_KW_WHILE;
+            else if (gp_eq_lit(src, s, "false", 5u)) kind = CT_KW_FALSE;
+            else if (gp_eq_lit(src, s, "const", 5u)) kind = CT_KW_QUAL;
+            else if (gp_eq_lit(src, s, "short", 5u)) kind = CT_KW_TYPE;
+            else if (gp_eq_lit(src, s, "break", 5u) || gp_eq_lit(src, s, "float", 5u)
+                || gp_eq_lit(src, s, "class", 5u) || gp_eq_lit(src, s, "using", 5u)) kind = CT_UNKNOWN;
+        } else if (len == 6u) {
+            if (gp_eq_lit(src, s, "return", 6u)) kind = CT_KW_RETURN;
+            else if (gp_eq_lit(src, s, "extern", 6u)) kind = CT_KW_EXTERN;
+            else if (gp_eq_lit(src, s, "static", 6u) || gp_eq_lit(src, s, "inline", 6u)) kind = CT_KW_QUAL;
+            else if (gp_eq_lit(src, s, "signed", 6u) || gp_eq_lit(src, s, "size_t", 6u)
+                || gp_eq_lit(src, s, "int8_t", 6u)) kind = CT_KW_TYPE;
+            else if (gp_eq_lit(src, s, "double", 6u) || gp_eq_lit(src, s, "switch", 6u)
+                || gp_eq_lit(src, s, "struct", 6u) || gp_eq_lit(src, s, "sizeof", 6u)) kind = CT_UNKNOWN;
+        } else if (len == 7u) {
+            if (gp_eq_lit(src, s, "int64_t", 7u) || gp_eq_lit(src, s, "int32_t", 7u)
+                || gp_eq_lit(src, s, "int16_t", 7u) || gp_eq_lit(src, s, "uint8_t", 7u)
+                || gp_eq_lit(src, s, "ssize_t", 7u)) kind = CT_KW_TYPE;
+            else if (gp_eq_lit(src, s, "default", 7u) || gp_eq_lit(src, s, "typedef", 7u)
+                || gp_eq_lit(src, s, "nullptr", 7u)) kind = CT_UNKNOWN;
+        } else if (len == 8u) {
+            if (gp_eq_lit(src, s, "uint64_t", 8u) || gp_eq_lit(src, s, "uint32_t", 8u)
+                || gp_eq_lit(src, s, "uint16_t", 8u) || gp_eq_lit(src, s, "unsigned", 8u)
+                || gp_eq_lit(src, s, "intptr_t", 8u)) kind = CT_KW_TYPE;
+            else if (gp_eq_lit(src, s, "continue", 8u) || gp_eq_lit(src, s, "template", 8u)
+                || gp_eq_lit(src, s, "typename", 8u)) kind = CT_UNKNOWN;
+        } else if (len == 9u) {
+            if (gp_eq_lit(src, s, "constexpr", 9u)) kind = CT_KW_QUAL;
+            else if (gp_eq_lit(src, s, "ptrdiff_t", 9u) || gp_eq_lit(src, s, "uintptr_t", 9u)) kind = CT_KW_TYPE;
+            else if (gp_eq_lit(src, s, "namespace", 9u)) kind = CT_UNKNOWN;
+        }
+        t.kind = kind;
+        return t;
+    }
+
+    if (gp_is_digit(b)) {
+        uint32_t s = pos;
+        pos++;
+        while (pos < end && (gp_is_digit(src[pos]) || gp_is_alpha(src[pos]))) pos++;
+        uint32_t len = pos - s;
+        if (len > 255u) {
+            t.kind = CT_UNKNOWN;
+            return t;
+        }
+        t.len = (uint16_t)len;
+        t.kind = CT_INT;
+        return t;
+    }
+
+    if (b == '"') {
+        if (pos + 2u < end && src[pos + 1u] == 'C' && src[pos + 2u] == '"') {
+            pos += 3u;
+            t.len = 3u;
+            t.kind = CT_STR_C;
+            return t;
+        }
+        pos++;
+        t.len = 1u;
+        t.kind = CT_UNKNOWN;
+        return t;
+    }
+
+    uint8_t b1 = (pos + 1u < end) ? src[pos + 1u] : 0u;
+    uint8_t b2 = (pos + 2u < end) ? src[pos + 2u] : 0u;
+    pos++;
+    t.len = 1u;
+    switch (b) {
+    case '(': t.kind = CT_LPAREN; break;
+    case ')': t.kind = CT_RPAREN; break;
+    case '{': t.kind = CT_LBRACE; break;
+    case '}': t.kind = CT_RBRACE; break;
+    case ',': t.kind = CT_COMMA; break;
+    case ';': t.kind = CT_SEMI; break;
+    case '~': t.kind = CT_TILDE; break;
+    case '+':
+        if (b1 == '+') { pos++; t.len = 2u; t.kind = CT_PLUSPLUS; }
+        else if (b1 == '=') { pos++; t.len = 2u; t.kind = CT_PLUSEQ; }
+        else t.kind = CT_PLUS;
+        break;
+    case '-':
+        if (b1 == '-') { pos++; t.len = 2u; t.kind = CT_MINUSMINUS; }
+        else if (b1 == '=') { pos++; t.len = 2u; t.kind = CT_MINUSEQ; }
+        else if (b1 == '>') { pos++; t.len = 2u; t.kind = CT_UNKNOWN; }
+        else t.kind = CT_MINUS;
+        break;
+    case '*':
+        if (b1 == '=') { pos++; t.len = 2u; t.kind = CT_STAREQ; }
+        else t.kind = CT_STAR;
+        break;
+    case '/':
+        if (b1 == '=') { pos++; t.len = 2u; t.kind = CT_SLASHEQ; }
+        else t.kind = CT_SLASH;
+        break;
+    case '%':
+        if (b1 == '=') { pos++; t.len = 2u; t.kind = CT_PERCENTEQ; }
+        else t.kind = CT_PERCENT;
+        break;
+    case '&':
+        if (b1 == '&') { pos++; t.len = 2u; t.kind = CT_UNKNOWN; }
+        else if (b1 == '=') { pos++; t.len = 2u; t.kind = CT_AMPEQ; }
+        else t.kind = CT_AMP;
+        break;
+    case '|':
+        if (b1 == '|') { pos++; t.len = 2u; t.kind = CT_UNKNOWN; }
+        else if (b1 == '=') { pos++; t.len = 2u; t.kind = CT_PIPEEQ; }
+        else t.kind = CT_PIPE;
+        break;
+    case '^':
+        if (b1 == '=') { pos++; t.len = 2u; t.kind = CT_CARETEQ; }
+        else t.kind = CT_CARET;
+        break;
+    case '=':
+        if (b1 == '=') { pos++; t.len = 2u; t.kind = CT_EQEQ; }
+        else t.kind = CT_EQ;
+        break;
+    case '!':
+        if (b1 == '=') { pos++; t.len = 2u; t.kind = CT_NE; }
+        else t.kind = CT_BANG;
+        break;
+    case '<':
+        if (b1 == '<') {
+            if (b2 == '=') { pos += 2u; t.len = 3u; t.kind = CT_SHLEQ; }
+            else { pos++; t.len = 2u; t.kind = CT_SHL; }
+        } else if (b1 == '=') { pos++; t.len = 2u; t.kind = CT_LE; }
+        else t.kind = CT_LT;
+        break;
+    case '>':
+        if (b1 == '>') {
+            if (b2 == '=') { pos += 2u; t.len = 3u; t.kind = CT_SHREQ; }
+            else { pos++; t.len = 2u; t.kind = CT_SHR; }
+        } else if (b1 == '=') { pos++; t.len = 2u; t.kind = CT_GE; }
+        else t.kind = CT_GT;
+        break;
+    default:
+        t.kind = CT_UNKNOWN;
+        break;
+    }
+    return t;
+}
+
+static __device__ __noinline__ bool gp_parse_int(const uint8_t *src, uint32_t start, uint16_t len, int64_t &out) {
+    uint32_t end = start + (uint32_t)len;
+    // Strip optional C++ integer suffixes (u, U, l, L, up to 3 chars: ULL/LLU/etc.)
+    for (int s = 0; s < 3 && end > start; ++s) {
+        uint8_t c = src[end - 1u];
+        if (c == 'u' || c == 'U' || c == 'l' || c == 'L') {
+            end--;
+        } else {
+            break;
+        }
+    }
+    uint32_t p = start;
+    if (p >= end) return false;
+
+    uint64_t acc = 0ull;
+    bool any_digit = false;
+    if (p + 2u <= end && src[p] == '0' && (src[p + 1u] == 'x' || src[p + 1u] == 'X')) {
+        p += 2u;
+        while (p < end) {
+            uint8_t c = src[p++];
+            uint64_t d;
+            if (c >= '0' && c <= '9') d = (uint64_t)(c - '0');
+            else if (c >= 'a' && c <= 'f') d = (uint64_t)(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') d = (uint64_t)(c - 'A' + 10);
+            else return false;
+            acc = (acc << 4) | d;
+            any_digit = true;
+        }
+    } else if (p + 2u <= end && src[p] == '0' && (src[p + 1u] == 'b' || src[p + 1u] == 'B')) {
+        p += 2u;
+        while (p < end) {
+            uint8_t c = src[p++];
+            if (c != '0' && c != '1') return false;
+            acc = (acc << 1) | (uint64_t)(c - '0');
+            any_digit = true;
+        }
+    } else {
+        while (p < end) {
+            uint8_t c = src[p++];
+            if (c < '0' || c > '9') return false;
+            acc = acc * 10ull + (uint64_t)(c - '0');
+            any_digit = true;
+        }
+    }
+    if (!any_digit) return false;
+    out = (int64_t)acc;
+    return true;
+}
+
+struct GpuCxxParseState {
+    const uint8_t *src;
+    uint32_t fn_start;
+    uint32_t pos;
+    uint32_t end;
+    GpuCxxTok cur;
+    GpuIrInst *insts;
+    uint32_t inst_stride;
+    uint32_t n_insts;
+    uint16_t next_reg;
+    uint8_t  next_label;
+    uint8_t  n_vars;
+    uint16_t var_off[16];
+    uint8_t  var_len[16];
+    uint8_t  var_reg[16];
+
+    __device__ __forceinline__ void advance() {
+        cur = gp_next_tok(src, pos, end);
+    }
+
+    __device__ __forceinline__ int alloc_reg() {
+        if (next_reg >= 64u) return -1;
+        return (int)(next_reg++);
+    }
+
+    __device__ __forceinline__ int alloc_label() {
+        if (next_label >= 64u) return -1;
+        return (int)(next_label++);
+    }
+
+    __device__ __forceinline__ bool emit(uint16_t op, uint16_t dst, uint16_t lhs, uint16_t rhs, int64_t imm) {
+        if (n_insts >= inst_stride) return false;
+        GpuIrInst in;
+        in.op = op;
+        in.dst = dst;
+        in.lhs = lhs;
+        in.rhs = rhs;
+        in.imm = imm;
+        insts[n_insts++] = in;
+        return true;
+    }
+
+    __device__ __forceinline__ int get_var(uint32_t start, uint16_t len) const {
+        for (int i = (int)n_vars - 1; i >= 0; --i) {
+            if ((uint16_t)var_len[i] == len) {
+                uint32_t vstart = fn_start + (uint32_t)var_off[i];
+                bool eq = true;
+                for (uint16_t j = 0u; j < len; ++j) {
+                    if (src[vstart + j] != src[start + j]) { eq = false; break; }
+                }
+                if (eq) return (int)var_reg[i];
+            }
+        }
+        return -1;
+    }
+
+    __device__ __forceinline__ bool decl_var(uint32_t start, uint16_t len, uint8_t reg) {
+        if (len > 255u || n_vars >= 16u) return false;
+        uint32_t rel = start - fn_start;
+        if (rel > 65535u) return false;
+        var_off[n_vars] = (uint16_t)rel;
+        var_len[n_vars] = (uint8_t)len;
+        var_reg[n_vars] = reg;
+        n_vars++;
+        return true;
+    }
+};
+
+static __device__ __noinline__ bool gp_consume_type(GpuCxxParseState &st, bool allow_void) {
+    while (st.cur.kind == CT_KW_QUAL) {
+        st.advance();
+    }
+    if (allow_void && st.cur.kind == CT_KW_VOID) {
+        st.advance();
+        while (st.cur.kind == CT_KW_QUAL) st.advance();
+        if (st.cur.kind == CT_STAR || st.cur.kind == CT_AMP) return false;
+        return true;
+    }
+    if (st.cur.kind != CT_KW_TYPE) {
+        return false;
+    }
+    st.advance();
+    while (st.cur.kind == CT_KW_TYPE || st.cur.kind == CT_KW_QUAL) {
+        st.advance();
+    }
+    if (st.cur.kind == CT_STAR || st.cur.kind == CT_AMP) {
+        return false;
+    }
+    return true;
+}
+
+static __device__ __forceinline__ uint8_t gp_tok_to_binop(uint8_t k) {
+    switch (k) {
+    case CT_PIPE:    return 9u;  // BitOr
+    case CT_CARET:   return 10u; // BitXor
+    case CT_AMP:     return 8u;  // BitAnd
+    case CT_EQEQ:    return 14u; // CmpEq
+    case CT_NE:      return 15u; // CmpNe
+    case CT_LT:      return 16u; // CmpLt
+    case CT_LE:      return 17u; // CmpLe
+    case CT_GT:      return 18u; // CmpGt
+    case CT_GE:      return 19u; // CmpGe
+    case CT_SHL:     return 11u; // Shl
+    case CT_SHR:     return 12u; // Shr
+    case CT_PLUS:    return 3u;  // Add
+    case CT_MINUS:   return 4u;  // Sub
+    case CT_STAR:    return 5u;  // Mul
+    case CT_SLASH:   return 6u;  // Div
+    case CT_PERCENT: return 7u;  // Rem
+    default:         return 0u;
+    }
+}
+
+static __device__ __forceinline__ uint8_t gp_binop_prec(uint8_t op) {
+    if (op == 9u) return 1u;
+    if (op == 10u) return 2u;
+    if (op == 8u) return 3u;
+    if (op == 14u || op == 15u) return 4u;
+    if (op >= 16u && op <= 19u) return 5u;
+    if (op == 11u || op == 12u) return 6u;
+    if (op == 3u || op == 4u) return 7u;
+    if (op >= 5u && op <= 7u) return 8u;
+    return 0u;
+}
+
+static __device__ __forceinline__ uint16_t gp_tok_to_assign_op(uint8_t k) {
+    switch (k) {
+    case CT_EQ:        return 2u;  // Copy
+    case CT_PLUSEQ:    return 3u;  // Add
+    case CT_MINUSEQ:   return 4u;  // Sub
+    case CT_STAREQ:    return 5u;  // Mul
+    case CT_SLASHEQ:   return 6u;  // Div
+    case CT_PERCENTEQ: return 7u;  // Rem
+    case CT_AMPEQ:     return 8u;  // BitAnd
+    case CT_PIPEEQ:    return 9u;  // BitOr
+    case CT_CARETEQ:   return 10u; // BitXor
+    case CT_SHLEQ:     return 11u; // Shl
+    case CT_SHREQ:     return 12u; // Shr
+    default:           return 0u;
+    }
+}
+
+static __device__ int gp_apply_unary(GpuCxxParseState &st, uint8_t uop, uint8_t reg) {
+    if (uop == 0xFFu) { // -x
+        int dst = st.alloc_reg();
+        if (dst < 0 || !st.emit(13u /*Neg*/, (uint16_t)dst, reg, 0u, 0LL)) return -1;
+        return dst;
+    } else if (uop == 0xFDu) { // ~x -> x ^ -1
+        int c = st.alloc_reg();
+        int dst = st.alloc_reg();
+        if (c < 0 || dst < 0
+            || !st.emit(1u /*ConstI64*/, (uint16_t)c, 0u, 0u, -1LL)
+            || !st.emit(10u /*BitXor*/, (uint16_t)dst, reg, (uint16_t)c, 0LL)) return -1;
+        return dst;
+    } else if (uop == 0xFCu) { // !x -> x == 0
+        int c = st.alloc_reg();
+        int dst = st.alloc_reg();
+        if (c < 0 || dst < 0
+            || !st.emit(1u /*ConstI64*/, (uint16_t)c, 0u, 0u, 0LL)
+            || !st.emit(14u /*CmpEq*/, (uint16_t)dst, reg, (uint16_t)c, 0LL)) return -1;
+        return dst;
+    }
+    return -1;
+}
+
+static __device__ __noinline__ int gp_parse_expr(GpuCxxParseState &st) {
+    uint8_t val_stk[16];
+    uint8_t op_stk[16];
+    uint8_t vtop = 0u;
+    uint8_t otop = 0u;
+    uint8_t paren_depth = 0u;
+    bool want_operand = true;
+
+    for (;;) {
+        if (want_operand) {
+            uint8_t k = st.cur.kind;
+            if (k == CT_PLUS) {
+                st.advance();
+                continue;
+            }
+            if (k == CT_MINUS || k == CT_TILDE || k == CT_BANG) {
+                if (otop >= 16u) return -1;
+                op_stk[otop++] = (k == CT_MINUS) ? 0xFFu : ((k == CT_TILDE) ? 0xFDu : 0xFCu);
+                st.advance();
+                continue;
+            }
+            if (k == CT_LPAREN) {
+                if (otop >= 16u) return -1;
+                op_stk[otop++] = 0xFEu;
+                paren_depth++;
+                st.advance();
+                continue;
+            }
+            int reg = -1;
+            if (k == CT_INT) {
+                int64_t val = 0LL;
+                if (!gp_parse_int(st.src, st.cur.start, st.cur.len, val)) return -1;
+                reg = st.alloc_reg();
+                if (reg < 0 || !st.emit(1u /*ConstI64*/, (uint16_t)reg, 0u, 0u, val)) return -1;
+                st.advance();
+            } else if (k == CT_KW_TRUE || k == CT_KW_FALSE) {
+                int64_t val = (k == CT_KW_TRUE) ? 1LL : 0LL;
+                reg = st.alloc_reg();
+                if (reg < 0 || !st.emit(1u /*ConstI64*/, (uint16_t)reg, 0u, 0u, val)) return -1;
+                st.advance();
+            } else if (k == CT_PLUSPLUS || k == CT_MINUSMINUS) {
+                bool is_inc = (k == CT_PLUSPLUS);
+                st.advance();
+                if (st.cur.kind != CT_IDENT) return -1;
+                int vreg = st.get_var(st.cur.start, st.cur.len);
+                if (vreg < 0) return -1;
+                st.advance();
+                int one = st.alloc_reg();
+                if (one < 0
+                    || !st.emit(1u /*ConstI64*/, (uint16_t)one, 0u, 0u, 1LL)
+                    || !st.emit(is_inc ? 3u : 4u, (uint16_t)vreg, (uint16_t)vreg, (uint16_t)one, 0LL)) {
+                    return -1;
+                }
+                reg = vreg;
+            } else if (k == CT_IDENT) {
+                uint32_t s = st.cur.start;
+                uint16_t l = st.cur.len;
+                st.advance();
+                if (st.cur.kind == CT_LPAREN) return -1; // function call -> CPU fallback
+                int vreg = st.get_var(s, l);
+                if (vreg < 0) return -1;
+                if (st.cur.kind == CT_PLUSPLUS || st.cur.kind == CT_MINUSMINUS) {
+                    bool is_inc = (st.cur.kind == CT_PLUSPLUS);
+                    st.advance();
+                    int old = st.alloc_reg();
+                    int one = st.alloc_reg();
+                    if (old < 0 || one < 0
+                        || !st.emit(2u /*Copy*/, (uint16_t)old, (uint16_t)vreg, 0u, 0LL)
+                        || !st.emit(1u /*ConstI64*/, (uint16_t)one, 0u, 0u, 1LL)
+                        || !st.emit(is_inc ? 3u : 4u, (uint16_t)vreg, (uint16_t)vreg, (uint16_t)one, 0LL)) {
+                        return -1;
+                    }
+                    reg = old;
+                } else {
+                    reg = vreg;
+                }
+            } else {
+                return -1;
+            }
+            if (vtop >= 16u) return -1;
+            val_stk[vtop++] = (uint8_t)reg;
+            while (otop > 0u && op_stk[otop - 1u] >= 0xFCu && op_stk[otop - 1u] != 0xFEu) {
+                uint8_t uop = op_stk[--otop];
+                int dst = gp_apply_unary(st, uop, val_stk[vtop - 1u]);
+                if (dst < 0) return -1;
+                val_stk[vtop - 1u] = (uint8_t)dst;
+            }
+            want_operand = false;
+        } else {
+            if (st.cur.kind == CT_RPAREN && paren_depth > 0u) {
+                st.advance();
+                paren_depth--;
+                while (otop > 0u && op_stk[otop - 1u] != 0xFEu) {
+                    uint8_t op = op_stk[--otop];
+                    if (vtop < 2u) return -1;
+                    uint8_t rhs = val_stk[--vtop];
+                    uint8_t lhs = val_stk[--vtop];
+                    int dst = st.alloc_reg();
+                    if (dst < 0 || !st.emit(op, (uint16_t)dst, lhs, rhs, 0LL)) return -1;
+                    val_stk[vtop++] = (uint8_t)dst;
+                }
+                if (otop == 0u || op_stk[otop - 1u] != 0xFEu) return -1;
+                otop--;
+                while (otop > 0u && op_stk[otop - 1u] >= 0xFCu && op_stk[otop - 1u] != 0xFEu) {
+                    uint8_t uop = op_stk[--otop];
+                    int dst = gp_apply_unary(st, uop, val_stk[vtop - 1u]);
+                    if (dst < 0) return -1;
+                    val_stk[vtop - 1u] = (uint8_t)dst;
+                }
+                continue;
+            }
+            uint8_t bop = gp_tok_to_binop(st.cur.kind);
+            if (bop != 0u) {
+                uint8_t prec = gp_binop_prec(bop);
+                while (otop > 0u && op_stk[otop - 1u] != 0xFEu && gp_binop_prec(op_stk[otop - 1u]) >= prec) {
+                    uint8_t op = op_stk[--otop];
+                    if (vtop < 2u) return -1;
+                    uint8_t rhs = val_stk[--vtop];
+                    uint8_t lhs = val_stk[--vtop];
+                    int dst = st.alloc_reg();
+                    if (dst < 0 || !st.emit(op, (uint16_t)dst, lhs, rhs, 0LL)) return -1;
+                    val_stk[vtop++] = (uint8_t)dst;
+                }
+                if (otop >= 16u) return -1;
+                op_stk[otop++] = bop;
+                st.advance();
+                want_operand = true;
+            } else {
+                break;
+            }
+        }
+    }
+
+    if (paren_depth != 0u) return -1;
+    while (otop > 0u) {
+        uint8_t op = op_stk[--otop];
+        if (op >= 0xFCu || vtop < 2u) return -1;
+        uint8_t rhs = val_stk[--vtop];
+        uint8_t lhs = val_stk[--vtop];
+        int dst = st.alloc_reg();
+        if (dst < 0 || !st.emit(op, (uint16_t)dst, lhs, rhs, 0LL)) return -1;
+        val_stk[vtop++] = (uint8_t)dst;
+    }
+    if (vtop != 1u) return -1;
+    return (int)val_stk[0];
+}
+
+// Parses a local variable declaration (`[const] <type> x [= expr] [, y [= expr]];`).
+static __device__ __noinline__ bool gp_parse_var_decl(GpuCxxParseState &st) {
+    if (!gp_consume_type(st, false)) return false;
+    for (;;) {
+        if (st.cur.kind != CT_IDENT) return false;
+        uint32_t vstart = st.cur.start;
+        uint16_t vlen = st.cur.len;
+        st.advance();
+        int dst = st.alloc_reg();
+        if (dst < 0) return false;
+        if (st.cur.kind == CT_EQ) {
+            st.advance();
+            int val = gp_parse_expr(st);
+            if (val < 0 || !st.emit(2u /*Copy*/, (uint16_t)dst, (uint16_t)val, 0u, 0LL)) return false;
+        } else {
+            if (!st.emit(1u /*ConstI64*/, (uint16_t)dst, 0u, 0u, 0LL)) return false;
+        }
+        if (!st.decl_var(vstart, vlen, (uint8_t)dst)) return false;
+        if (st.cur.kind == CT_COMMA) {
+            st.advance();
+            continue;
+        }
+        break;
+    }
+    if (st.cur.kind != CT_SEMI) return false;
+    st.advance();
+    return true;
+}
+
+// Parses a single non-decl statement expression: assignment, compound assignment,
+// standalone prefix/postfix ++/--, or general expression (does not consume `;`).
+static __device__ __noinline__ bool gp_parse_simple_stmt(GpuCxxParseState &st) {
+    uint8_t k = st.cur.kind;
+    if (k == CT_PLUSPLUS || k == CT_MINUSMINUS) {
+        uint32_t saved_pos = st.pos;
+        GpuCxxTok saved_cur = st.cur;
+        bool is_inc = (k == CT_PLUSPLUS);
+        st.advance();
+        if (st.cur.kind == CT_IDENT) {
+            uint32_t vs = st.cur.start;
+            uint16_t vl = st.cur.len;
+            st.advance();
+            if (st.cur.kind == CT_SEMI || st.cur.kind == CT_COMMA || st.cur.kind == CT_EOF) {
+                int vreg = st.get_var(vs, vl);
+                int one = st.alloc_reg();
+                if (vreg < 0 || one < 0
+                    || !st.emit(1u /*ConstI64*/, (uint16_t)one, 0u, 0u, 1LL)
+                    || !st.emit(is_inc ? 3u : 4u, (uint16_t)vreg, (uint16_t)vreg, (uint16_t)one, 0LL)) {
+                    return false;
+                }
+                return true;
+            }
+        }
+        st.pos = saved_pos;
+        st.cur = saved_cur;
+    } else if (k == CT_IDENT) {
+        uint32_t saved_pos = st.pos;
+        GpuCxxTok saved_cur = st.cur;
+        st.advance();
+        uint8_t nk = st.cur.kind;
+        if (nk == CT_PLUSPLUS || nk == CT_MINUSMINUS) {
+            bool is_inc = (nk == CT_PLUSPLUS);
+            st.advance();
+            if (st.cur.kind == CT_SEMI || st.cur.kind == CT_COMMA || st.cur.kind == CT_EOF) {
+                int vreg = st.get_var(saved_cur.start, saved_cur.len);
+                int one = st.alloc_reg();
+                if (vreg < 0 || one < 0
+                    || !st.emit(1u /*ConstI64*/, (uint16_t)one, 0u, 0u, 1LL)
+                    || !st.emit(is_inc ? 3u : 4u, (uint16_t)vreg, (uint16_t)vreg, (uint16_t)one, 0LL)) {
+                    return false;
+                }
+                return true;
+            }
+        } else {
+            uint16_t assign_op = gp_tok_to_assign_op(nk);
+            if (assign_op != 0u) {
+                st.advance();
+                int dst = st.get_var(saved_cur.start, saved_cur.len);
+                int rhs = gp_parse_expr(st);
+                if (dst < 0 || rhs < 0) return false;
+                return (assign_op == 2u)
+                    ? st.emit(2u /*Copy*/, (uint16_t)dst, (uint16_t)rhs, 0u, 0LL)
+                    : st.emit(assign_op, (uint16_t)dst, (uint16_t)dst, (uint16_t)rhs, 0LL);
+            }
+        }
+        st.pos = saved_pos;
+        st.cur = saved_cur;
+    }
+    return gp_parse_expr(st) >= 0;
+}
+
+// Compact 8-byte control-flow frame (zero recursion, supports nested if/else/while/for/{}).
+// kind bits [3:0]: 0=fn body, 1=if-then, 2=if-else, 3=while, 4=for, 5=block
+// kind bit  7    : has_outer_end (from else-if chain)
+struct GpuCxxCfFrame {
+    uint8_t  kind;
+    uint8_t  lbl_a;
+    uint8_t  lbl_b;
+    uint8_t  saved_n_vars;
+    uint16_t step_start;
+    uint16_t step_end;
+};
+
+extern "C" {
+
+__global__ __launch_bounds__(64, 8) void k_parse_cxx_gpu(
+    const uint8_t *src,
+    const uint32_t *fn_starts,
+    const uint32_t *fn_ends,
+    uint32_t num_funcs,
+    uint32_t inst_stride,
+    GpuIrFunc *funcs_out,
+    GpuIrInst *insts_out,
+    uint32_t *fail_flag
+) {
+    uint32_t fid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (fid >= num_funcs) return;
+
+    GpuIrFunc zero_hdr = { 0u, 0u, 0u, 0u };
+    funcs_out[fid] = zero_hdr;
+
+    uint32_t fn_start = fn_starts[fid];
+    uint32_t fn_end = fn_ends[fid];
+    if (fn_end <= fn_start || (fn_end - fn_start) >= 65535u
+        || (fid + 1u < num_funcs && fn_starts[fid + 1u] <= fn_end)) {
+        atomicOr(fail_flag, 1u);
+        return;
+    }
+
+    GpuCxxParseState st;
+    st.src = src;
+    st.fn_start = fn_start;
+    st.pos = fn_start;
+    st.end = fn_end + 1u;
+    st.insts = insts_out + (uint64_t)fid * (uint64_t)inst_stride;
+    st.inst_stride = inst_stride;
+    st.n_insts = 0u;
+    st.next_reg = 0u;
+    st.next_label = 0u;
+    st.n_vars = 0u;
+    st.advance();
+
+    // Optional leading `[extern "C"] [static|inline|constexpr|const]`
+    while (st.cur.kind == CT_KW_EXTERN || st.cur.kind == CT_KW_QUAL) {
+        if (st.cur.kind == CT_KW_EXTERN) {
+            st.advance();
+            if (st.cur.kind == CT_STR_C) st.advance();
+        } else {
+            st.advance();
+        }
+    }
+
+    // Return type, function name, parameter list
+    if (!gp_consume_type(st, true)) { atomicOr(fail_flag, 1u); return; }
+    if (st.cur.kind != CT_IDENT) { atomicOr(fail_flag, 1u); return; }
+    st.advance();
+    if (st.cur.kind != CT_LPAREN) { atomicOr(fail_flag, 1u); return; }
+    st.advance();
+
+    uint32_t param_count = 0u;
+    if (st.cur.kind == CT_KW_VOID) {
+        st.advance();
+        if (st.cur.kind != CT_RPAREN) { atomicOr(fail_flag, 1u); return; }
+    } else {
+        while (st.cur.kind != CT_RPAREN && st.cur.kind != CT_EOF) {
+            if (param_count >= 4u) { atomicOr(fail_flag, 1u); return; }
+            if (!gp_consume_type(st, false)) { atomicOr(fail_flag, 1u); return; }
+            if (st.cur.kind != CT_IDENT) { atomicOr(fail_flag, 1u); return; }
+            uint32_t pstart = st.cur.start;
+            uint16_t plen = st.cur.len;
+            st.advance();
+            int reg = st.alloc_reg();
+            if (reg < 0 || !st.decl_var(pstart, plen, (uint8_t)reg)
+                || !st.emit(24u /*Param*/, (uint16_t)reg, 0u, 0u, (int64_t)param_count)) {
+                atomicOr(fail_flag, 1u);
+                return;
+            }
+            param_count++;
+            if (st.cur.kind == CT_COMMA) st.advance();
+            else break;
+        }
+    }
+    if (st.cur.kind != CT_RPAREN) { atomicOr(fail_flag, 1u); return; }
+    st.advance();
+    if (st.cur.kind != CT_LBRACE) { atomicOr(fail_flag, 1u); return; }
+    st.advance();
+
+    GpuCxxCfFrame cf_stk[8];
+    uint8_t cf_top = 0u;
+    cf_stk[cf_top++] = { 0u, 0u, 0u, st.n_vars, 0u, 0u };
+
+    while (cf_top > 0u) {
+        uint8_t k = st.cur.kind;
+        if (k == CT_SEMI) {
+            st.advance();
+            continue;
+        }
+        if (k == CT_LBRACE) {
+            if (cf_top >= 8u) { atomicOr(fail_flag, 1u); return; }
+            st.advance();
+            cf_stk[cf_top++] = { 5u, 0u, 0u, st.n_vars, 0u, 0u };
+            continue;
+        }
+        if (k == CT_RBRACE) {
+            st.advance();
+            GpuCxxCfFrame f = cf_stk[--cf_top];
+            uint8_t fkind = f.kind & 0x0Fu;
+            if (fkind == 0u) {
+                break;
+            } else if (fkind == 5u) { // plain block
+                st.n_vars = f.saved_n_vars;
+            } else if (fkind == 3u) { // while
+                st.n_vars = f.saved_n_vars;
+                if (!st.emit(21u /*Jmp*/, 0u, 0u, 0u, (int64_t)f.lbl_a)
+                    || !st.emit(20u /*Label*/, 0u, 0u, 0u, (int64_t)f.lbl_b)) {
+                    atomicOr(fail_flag, 1u);
+                    return;
+                }
+            } else if (fkind == 4u) { // for: emit deferred step, then Jmp(head) + Label(exit)
+                if (f.step_end > f.step_start) {
+                    uint32_t saved_pos = st.pos;
+                    uint32_t saved_end = st.end;
+                    GpuCxxTok saved_cur = st.cur;
+                    st.pos = fn_start + (uint32_t)f.step_start;
+                    st.end = fn_start + (uint32_t)f.step_end;
+                    st.advance();
+                    while (st.cur.kind != CT_EOF) {
+                        if (!gp_parse_simple_stmt(st)) { atomicOr(fail_flag, 1u); return; }
+                        if (st.cur.kind == CT_COMMA) st.advance();
+                        else break;
+                    }
+                    if (st.cur.kind != CT_EOF) { atomicOr(fail_flag, 1u); return; }
+                    st.pos = saved_pos;
+                    st.end = saved_end;
+                    st.cur = saved_cur;
+                }
+                st.n_vars = f.saved_n_vars;
+                if (!st.emit(21u /*Jmp*/, 0u, 0u, 0u, (int64_t)f.lbl_a)
+                    || !st.emit(20u /*Label*/, 0u, 0u, 0u, (int64_t)f.lbl_b)) {
+                    atomicOr(fail_flag, 1u);
+                    return;
+                }
+            } else if (fkind == 2u) { // if-else
+                st.n_vars = f.saved_n_vars;
+                if (!st.emit(20u /*Label*/, 0u, 0u, 0u, (int64_t)f.lbl_b)) {
+                    atomicOr(fail_flag, 1u);
+                    return;
+                }
+            } else if (fkind == 1u) { // if-then
+                st.n_vars = f.saved_n_vars;
+                if (st.cur.kind == CT_KW_ELSE) {
+                    st.advance();
+                    if (!st.emit(21u /*Jmp*/, 0u, 0u, 0u, (int64_t)f.lbl_b)
+                        || !st.emit(20u /*Label*/, 0u, 0u, 0u, (int64_t)f.lbl_a)) {
+                        atomicOr(fail_flag, 1u);
+                        return;
+                    }
+                    if (st.cur.kind == CT_KW_IF) {
+                        st.advance();
+                        if (st.cur.kind != CT_LPAREN) { atomicOr(fail_flag, 1u); return; }
+                        st.advance();
+                        int cond = gp_parse_expr(st);
+                        int lbl_else2 = st.alloc_label();
+                        if (cond < 0 || lbl_else2 < 0 || st.cur.kind != CT_RPAREN) {
+                            atomicOr(fail_flag, 1u);
+                            return;
+                        }
+                        st.advance();
+                        if (!st.emit(22u /*BrIfZero*/, 0u, (uint16_t)cond, 0u, (int64_t)lbl_else2)
+                            || st.cur.kind != CT_LBRACE || cf_top >= 8u) {
+                            atomicOr(fail_flag, 1u);
+                            return;
+                        }
+                        st.advance();
+                        cf_stk[cf_top++] = { (uint8_t)(1u | 0x80u), (uint8_t)lbl_else2, f.lbl_b, st.n_vars, 0u, 0u };
+                    } else if (st.cur.kind == CT_LBRACE && cf_top < 8u) {
+                        st.advance();
+                        cf_stk[cf_top++] = { 2u, 0u, f.lbl_b, st.n_vars, 0u, 0u };
+                    } else {
+                        atomicOr(fail_flag, 1u);
+                        return;
+                    }
+                } else {
+                    if (!st.emit(20u /*Label*/, 0u, 0u, 0u, (int64_t)f.lbl_a)) {
+                        atomicOr(fail_flag, 1u);
+                        return;
+                    }
+                    if ((f.kind & 0x80u) && !st.emit(20u /*Label*/, 0u, 0u, 0u, (int64_t)f.lbl_b)) {
+                        atomicOr(fail_flag, 1u);
+                        return;
+                    }
+                }
+            }
+            continue;
+        }
+
+        if (k == CT_KW_RETURN) {
+            st.advance();
+            if (st.cur.kind == CT_SEMI) {
+                st.advance();
+                int z = st.alloc_reg();
+                if (z < 0 || !st.emit(1u /*ConstI64*/, (uint16_t)z, 0u, 0u, 0LL)
+                    || !st.emit(23u /*Ret*/, 0u, (uint16_t)z, 0u, 0LL)) {
+                    atomicOr(fail_flag, 1u);
+                    return;
+                }
+            } else {
+                int val = gp_parse_expr(st);
+                if (val < 0 || st.cur.kind != CT_SEMI) { atomicOr(fail_flag, 1u); return; }
+                st.advance();
+                if (!st.emit(23u /*Ret*/, 0u, (uint16_t)val, 0u, 0LL)) {
+                    atomicOr(fail_flag, 1u);
+                    return;
+                }
+            }
+            continue;
+        }
+
+        if (k == CT_KW_IF) {
+            st.advance();
+            if (st.cur.kind != CT_LPAREN) { atomicOr(fail_flag, 1u); return; }
+            st.advance();
+            int cond = gp_parse_expr(st);
+            int lbl_else = st.alloc_label();
+            int lbl_end = st.alloc_label();
+            if (cond < 0 || lbl_else < 0 || lbl_end < 0 || st.cur.kind != CT_RPAREN) {
+                atomicOr(fail_flag, 1u);
+                return;
+            }
+            st.advance();
+            if (!st.emit(22u /*BrIfZero*/, 0u, (uint16_t)cond, 0u, (int64_t)lbl_else)
+                || st.cur.kind != CT_LBRACE || cf_top >= 8u) {
+                atomicOr(fail_flag, 1u);
+                return;
+            }
+            st.advance();
+            cf_stk[cf_top++] = { 1u, (uint8_t)lbl_else, (uint8_t)lbl_end, st.n_vars, 0u, 0u };
+            continue;
+        }
+
+        if (k == CT_KW_WHILE) {
+            st.advance();
+            int lbl_head = st.alloc_label();
+            int lbl_exit = st.alloc_label();
+            if (lbl_head < 0 || lbl_exit < 0
+                || !st.emit(20u /*Label*/, 0u, 0u, 0u, (int64_t)lbl_head)
+                || st.cur.kind != CT_LPAREN) {
+                atomicOr(fail_flag, 1u);
+                return;
+            }
+            st.advance();
+            int cond = gp_parse_expr(st);
+            if (cond < 0 || st.cur.kind != CT_RPAREN) { atomicOr(fail_flag, 1u); return; }
+            st.advance();
+            if (!st.emit(22u /*BrIfZero*/, 0u, (uint16_t)cond, 0u, (int64_t)lbl_exit)
+                || st.cur.kind != CT_LBRACE || cf_top >= 8u) {
+                atomicOr(fail_flag, 1u);
+                return;
+            }
+            st.advance();
+            cf_stk[cf_top++] = { 3u, (uint8_t)lbl_head, (uint8_t)lbl_exit, st.n_vars, 0u, 0u };
+            continue;
+        }
+
+        if (k == CT_KW_FOR) {
+            st.advance();
+            if (st.cur.kind != CT_LPAREN || cf_top >= 8u) { atomicOr(fail_flag, 1u); return; }
+            st.advance();
+            uint8_t saved_n_vars = st.n_vars;
+
+            // Init clause
+            if (st.cur.kind == CT_SEMI) {
+                st.advance();
+            } else if (st.cur.kind == CT_KW_TYPE || st.cur.kind == CT_KW_QUAL) {
+                if (!gp_parse_var_decl(st)) { atomicOr(fail_flag, 1u); return; }
+            } else {
+                if (!gp_parse_simple_stmt(st) || st.cur.kind != CT_SEMI) {
+                    atomicOr(fail_flag, 1u);
+                    return;
+                }
+                st.advance();
+            }
+
+            int lbl_head = st.alloc_label();
+            int lbl_exit = st.alloc_label();
+            if (lbl_head < 0 || lbl_exit < 0
+                || !st.emit(20u /*Label*/, 0u, 0u, 0u, (int64_t)lbl_head)) {
+                atomicOr(fail_flag, 1u);
+                return;
+            }
+
+            // Cond clause
+            if (st.cur.kind != CT_SEMI) {
+                int cond = gp_parse_expr(st);
+                if (cond < 0 || !st.emit(22u /*BrIfZero*/, 0u, (uint16_t)cond, 0u, (int64_t)lbl_exit)) {
+                    atomicOr(fail_flag, 1u);
+                    return;
+                }
+            }
+            if (st.cur.kind != CT_SEMI) { atomicOr(fail_flag, 1u); return; }
+            st.advance();
+
+            // Record deferred step clause byte span [step_start, step_end) up to matching `)`
+            uint16_t step_start_rel = 0u;
+            uint16_t step_end_rel = 0u;
+            if (st.cur.kind != CT_RPAREN) {
+                uint32_t ss = st.cur.start;
+                int pdepth = 0;
+                while (st.cur.kind != CT_EOF) {
+                    if (st.cur.kind == CT_LPAREN) {
+                        pdepth++;
+                    } else if (st.cur.kind == CT_RPAREN) {
+                        if (pdepth == 0) break;
+                        pdepth--;
+                    }
+                    st.advance();
+                }
+                if (st.cur.kind != CT_RPAREN) { atomicOr(fail_flag, 1u); return; }
+                uint32_t se = st.cur.start;
+                if (ss < fn_start || se < ss || (se - fn_start) > 65535u) {
+                    atomicOr(fail_flag, 1u);
+                    return;
+                }
+                step_start_rel = (uint16_t)(ss - fn_start);
+                step_end_rel = (uint16_t)(se - fn_start);
+            }
+            st.advance(); // consume `)`
+            if (st.cur.kind != CT_LBRACE) { atomicOr(fail_flag, 1u); return; }
+            st.advance();
+            cf_stk[cf_top++] = { 4u, (uint8_t)lbl_head, (uint8_t)lbl_exit, saved_n_vars, step_start_rel, step_end_rel };
+            continue;
+        }
+
+        if (k == CT_KW_TYPE || k == CT_KW_QUAL) {
+            if (!gp_parse_var_decl(st)) { atomicOr(fail_flag, 1u); return; }
+            continue;
+        }
+
+        if (!gp_parse_simple_stmt(st) || st.cur.kind != CT_SEMI) {
+            atomicOr(fail_flag, 1u);
+            return;
+        }
+        st.advance();
+    }
+
+    if (st.cur.kind != CT_EOF) {
+        atomicOr(fail_flag, 1u);
+        return;
+    }
+
+    // Ensure function ends with a Ret (matches gpucxx-frontend)
+    if (st.n_insts == 0u || st.insts[st.n_insts - 1u].op != 23u) {
+        int z = st.alloc_reg();
+        if (z < 0 || !st.emit(1u /*ConstI64*/, (uint16_t)z, 0u, 0u, 0LL)
+            || !st.emit(23u /*Ret*/, 0u, (uint16_t)z, 0u, 0LL)) {
+            atomicOr(fail_flag, 1u);
+            return;
+        }
+    }
+
+    GpuIrFunc hdr;
+    hdr.inst_offset = fid * inst_stride;
+    hdr.inst_count = st.n_insts;
+    hdr.reg_count = (uint32_t)st.next_reg;
+    hdr.param_count = param_count;
+    funcs_out[fid] = hdr;
+}
+
+// ============================================================================
+// Phase 2b: 0-Spill VRAM-Resident Per-Function IR Optimizer (1 thread / fn)
+// Runs in-place on (funcs, insts) between k_parse_cxx_gpu and k_ir_to_x86_64_small.
+// Intra-basic-block copy propagation, constant folding, algebraic identities,
+// 4-iter fixed-point DCE with uint64_t used_mask, and in-place compaction.
+// Resets state at Label/Jmp/BrIfZero/Ret/Call/Store barriers (loop-safe).
+// ============================================================================
+static __device__ __forceinline__ void opt_invalidate_reg(
+    uint16_t r,
+    uint64_t &has_const_mask,
+    uint64_t &has_copy_mask,
+    uint8_t *copy_of
+) {
+    if (r < 64u) {
+        uint64_t bit = 1ull << r;
+        has_const_mask &= ~bit;
+        has_copy_mask &= ~bit;
+    }
+    uint64_t m = has_copy_mask;
+    while (m != 0ull) {
+        int j = __ffsll((long long)m) - 1;
+        m &= (m - 1ull);
+        if ((uint16_t)copy_of[j] == r) {
+            has_copy_mask &= ~(1ull << j);
+        }
+    }
+}
+
+__global__ __launch_bounds__(64, 8) void k_optimize_ir_gpu(
+    GpuIrFunc *funcs,
+    GpuIrInst *insts,
+    uint32_t num_funcs,
+    uint32_t inst_stride
+) {
+    uint32_t fid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (fid >= num_funcs) return;
+
+    GpuIrFunc fn = funcs[fid];
+    uint32_t count = fn.inst_count;
+    if (fn.reg_count > 64u || count == 0u || count > inst_stride) return;
+
+    GpuIrInst *fi = insts + fn.inst_offset;
+
+    uint64_t has_const_mask = 0ull;
+    uint64_t has_copy_mask = 0ull;
+    int32_t cval[64];
+    uint8_t copy_of[64];
+
+    // Pass 1: Intra-basic-block copy propagation, constant folding, algebraic identities
+    for (uint32_t k = 0u; k < count; ++k) {
+        GpuIrInst in = fi[k];
+        uint16_t op = in.op;
+        if (op == 0u) continue; // Nop
+
+        if (op == 20u || op == 21u) { // Label, Jmp
+            has_const_mask = 0ull;
+            has_copy_mask = 0ull;
+            continue;
+        }
+
+        // Copy-propagate read operands
+        if (op == 2u || op == 13u || op == 22u || op == 23u || op == 25u
+            || op == 29u || op == 31u || op == 37u || op == 38u) {
+            if (in.lhs < 64u && ((has_copy_mask >> in.lhs) & 1ull)) {
+                in.lhs = (uint16_t)copy_of[in.lhs];
+            }
+        } else if ((op >= 3u && op <= 12u) || (op >= 14u && op <= 19u)
+            || op == 27u || op == 30u || op == 32u
+            || (op >= 33u && op <= 36u) || op == 39u) {
+            if (in.lhs < 64u && ((has_copy_mask >> in.lhs) & 1ull)) {
+                in.lhs = (uint16_t)copy_of[in.lhs];
+            }
+            if (in.rhs < 64u && ((has_copy_mask >> in.rhs) & 1ull)) {
+                in.rhs = (uint16_t)copy_of[in.rhs];
+            }
+        } else if (op == 28u) { // Store64
+            if (in.lhs < 64u && ((has_copy_mask >> in.lhs) & 1ull)) {
+                in.lhs = (uint16_t)copy_of[in.lhs];
+            }
+            if (in.rhs < 64u && ((has_copy_mask >> in.rhs) & 1ull)) {
+                in.rhs = (uint16_t)copy_of[in.rhs];
+            }
+            if (in.dst < 64u && ((has_copy_mask >> in.dst) & 1ull)) {
+                in.dst = (uint16_t)copy_of[in.dst];
+            }
+        }
+
+        // Block barriers that read operands before resetting state
+        if (op == 22u || op == 23u || op == 26u || op == 28u || op == 30u || op == 32u) {
+            has_const_mask = 0ull;
+            has_copy_mask = 0ull;
+            fi[k] = in;
+            continue;
+        }
+        if (op == 25u) { // Arg
+            fi[k] = in;
+            continue;
+        }
+        if (op == 24u || op == 27u || op == 29u || op == 31u) { // Param, Load*
+            opt_invalidate_reg(in.dst, has_const_mask, has_copy_mask, copy_of);
+            fi[k] = in;
+            continue;
+        }
+
+        bool has_l = (in.lhs < 64u) && (((has_const_mask >> in.lhs) & 1ull) != 0ull);
+        bool has_r = (in.rhs < 64u) && (((has_const_mask >> in.rhs) & 1ull) != 0ull);
+        int64_t cl = has_l ? (int64_t)cval[in.lhs] : 0LL;
+        int64_t cr = has_r ? (int64_t)cval[in.rhs] : 0LL;
+
+        bool folded = false;
+        int64_t fval = 0LL;
+        bool simplified_copy = false;
+        uint16_t copy_src = 0u;
+
+        switch (op) {
+        case 1u: // ConstI64
+            folded = true;
+            fval = in.imm;
+            break;
+        case 2u: // Copy
+            if (in.dst == in.lhs) {
+                in.op = 0u; in.dst = 0u; in.lhs = 0u; in.rhs = 0u; in.imm = 0LL;
+                fi[k] = in;
+                continue;
+            }
+            if (has_l) {
+                folded = true;
+                fval = cl;
+            } else {
+                simplified_copy = true;
+                copy_src = in.lhs;
+            }
+            break;
+        case 13u: // Neg
+            if (has_l) {
+                folded = true;
+                fval = (int64_t)(0ull - (uint64_t)cl);
+            }
+            break;
+        case 3u: // Add
+            if (has_l && has_r) {
+                folded = true;
+                fval = (int64_t)((uint64_t)cl + (uint64_t)cr);
+            } else if (has_r && cr == 0LL) {
+                simplified_copy = true;
+                copy_src = in.lhs;
+            } else if (has_l && cl == 0LL) {
+                simplified_copy = true;
+                copy_src = in.rhs;
+            }
+            break;
+        case 4u: // Sub
+            if (has_l && has_r) {
+                folded = true;
+                fval = (int64_t)((uint64_t)cl - (uint64_t)cr);
+            } else if (has_r && cr == 0LL) {
+                simplified_copy = true;
+                copy_src = in.lhs;
+            } else if (in.lhs == in.rhs) {
+                folded = true;
+                fval = 0LL;
+            }
+            break;
+        case 5u: // Mul
+            if (has_l && has_r) {
+                folded = true;
+                fval = (int64_t)((uint64_t)cl * (uint64_t)cr);
+            } else if ((has_r && cr == 0LL) || (has_l && cl == 0LL)) {
+                folded = true;
+                fval = 0LL;
+            } else if (has_r && cr == 1LL) {
+                simplified_copy = true;
+                copy_src = in.lhs;
+            } else if (has_l && cl == 1LL) {
+                simplified_copy = true;
+                copy_src = in.rhs;
+            } else if (has_r && cr == -1LL) {
+                in.op = 13u; in.rhs = 0u; in.imm = 0LL;
+            } else if (has_l && cl == -1LL) {
+                in.op = 13u; in.lhs = in.rhs; in.rhs = 0u; in.imm = 0LL;
+            }
+            break;
+        case 6u: // Div
+            if (has_l && has_r && cr != 0LL && !(cl == (-9223372036854775807LL - 1LL) && cr == -1LL)) {
+                folded = true;
+                fval = cl / cr;
+            } else if (has_r && cr == 1LL) {
+                simplified_copy = true;
+                copy_src = in.lhs;
+            }
+            break;
+        case 7u: // Rem
+            if (has_l && has_r && cr != 0LL && !(cl == (-9223372036854775807LL - 1LL) && cr == -1LL)) {
+                folded = true;
+                fval = cl % cr;
+            } else if (has_r && cr == 1LL) {
+                folded = true;
+                fval = 0LL;
+            }
+            break;
+        case 8u: // BitAnd
+            if (has_l && has_r) {
+                folded = true;
+                fval = cl & cr;
+            } else if ((has_r && cr == 0LL) || (has_l && cl == 0LL)) {
+                folded = true;
+                fval = 0LL;
+            } else if (has_r && cr == -1LL) {
+                simplified_copy = true;
+                copy_src = in.lhs;
+            } else if (has_l && cl == -1LL) {
+                simplified_copy = true;
+                copy_src = in.rhs;
+            } else if (in.lhs == in.rhs) {
+                simplified_copy = true;
+                copy_src = in.lhs;
+            }
+            break;
+        case 9u: // BitOr
+            if (has_l && has_r) {
+                folded = true;
+                fval = cl | cr;
+            } else if (has_r && cr == 0LL) {
+                simplified_copy = true;
+                copy_src = in.lhs;
+            } else if (has_l && cl == 0LL) {
+                simplified_copy = true;
+                copy_src = in.rhs;
+            } else if ((has_r && cr == -1LL) || (has_l && cl == -1LL)) {
+                folded = true;
+                fval = -1LL;
+            } else if (in.lhs == in.rhs) {
+                simplified_copy = true;
+                copy_src = in.lhs;
+            }
+            break;
+        case 10u: // BitXor
+            if (has_l && has_r) {
+                folded = true;
+                fval = cl ^ cr;
+            } else if (has_r && cr == 0LL) {
+                simplified_copy = true;
+                copy_src = in.lhs;
+            } else if (has_l && cl == 0LL) {
+                simplified_copy = true;
+                copy_src = in.rhs;
+            } else if (in.lhs == in.rhs) {
+                folded = true;
+                fval = 0LL;
+            }
+            break;
+        case 11u: // Shl
+            if (has_l && has_r) {
+                folded = true;
+                fval = (int64_t)((uint64_t)cl << ((uint32_t)cr & 63u));
+            } else if (has_r && (cr & 63LL) == 0LL) {
+                simplified_copy = true;
+                copy_src = in.lhs;
+            } else if (has_l && cl == 0LL) {
+                folded = true;
+                fval = 0LL;
+            }
+            break;
+        case 12u: // Shr (arithmetic)
+            if (has_l && has_r) {
+                uint32_t sh = (uint32_t)cr & 63u;
+                folded = true;
+                fval = (cl >= 0LL)
+                    ? (int64_t)((uint64_t)cl >> sh)
+                    : (int64_t)(~((~(uint64_t)cl) >> sh));
+            } else if (has_r && (cr & 63LL) == 0LL) {
+                simplified_copy = true;
+                copy_src = in.lhs;
+            } else if (has_l && cl == 0LL) {
+                folded = true;
+                fval = 0LL;
+            }
+            break;
+        case 14u: case 15u: case 16u: case 17u: case 18u: case 19u: // CmpEq..CmpGe
+            if (has_l && has_r) {
+                bool cond = (op == 14u) ? (cl == cr)
+                    : (op == 15u) ? (cl != cr)
+                    : (op == 16u) ? (cl < cr)
+                    : (op == 17u) ? (cl <= cr)
+                    : (op == 18u) ? (cl > cr)
+                    : (cl >= cr);
+                folded = true;
+                fval = cond ? 1LL : 0LL;
+            }
+            break;
+        default:
+            break;
+        }
+
+        if (folded) {
+            opt_invalidate_reg(in.dst, has_const_mask, has_copy_mask, copy_of);
+            if (in.dst < 64u && fval >= -2147483648LL && fval <= 2147483647LL) {
+                has_const_mask |= (1ull << in.dst);
+                cval[in.dst] = (int32_t)fval;
+            }
+            in.op = 1u; in.lhs = 0u; in.rhs = 0u; in.imm = fval;
+            fi[k] = in;
+        } else if (simplified_copy) {
+            if (in.dst == copy_src) {
+                in.op = 0u; in.dst = 0u; in.lhs = 0u; in.rhs = 0u; in.imm = 0LL;
+                fi[k] = in;
+            } else {
+                opt_invalidate_reg(in.dst, has_const_mask, has_copy_mask, copy_of);
+                if (in.dst < 64u && copy_src < 64u) {
+                    has_copy_mask |= (1ull << in.dst);
+                    copy_of[in.dst] = (uint8_t)copy_src;
+                }
+                in.op = 2u; in.lhs = copy_src; in.rhs = 0u; in.imm = 0LL;
+                fi[k] = in;
+            }
+        } else {
+            opt_invalidate_reg(in.dst, has_const_mask, has_copy_mask, copy_of);
+            fi[k] = in;
+        }
+    }
+
+    // Pass 2: 4-iteration fixed-point dead-instruction elimination with uint64_t used_mask
+    for (int iter = 0; iter < 4; ++iter) {
+        uint64_t used_mask = 0ull;
+        for (uint32_t k = 0u; k < count; ++k) {
+            GpuIrInst in = fi[k];
+            uint16_t op = in.op;
+            if (op == 0u || op == 1u || op == 20u || op == 21u || op == 24u || op == 26u) {
+                continue;
+            }
+            if (op == 2u || op == 13u || op == 22u || op == 23u || op == 25u
+                || op == 29u || op == 31u || op == 37u || op == 38u) {
+                if (in.lhs < 64u) used_mask |= (1ull << in.lhs);
+            } else if ((op >= 3u && op <= 12u) || (op >= 14u && op <= 19u)
+                || op == 27u || op == 30u || op == 32u
+                || (op >= 33u && op <= 36u) || op == 39u) {
+                if (in.lhs < 64u) used_mask |= (1ull << in.lhs);
+                if (in.rhs < 64u) used_mask |= (1ull << in.rhs);
+            } else if (op == 28u) { // Store64
+                if (in.lhs < 64u) used_mask |= (1ull << in.lhs);
+                if (in.rhs < 64u) used_mask |= (1ull << in.rhs);
+                if (in.dst < 64u) used_mask |= (1ull << in.dst);
+            }
+        }
+
+        bool changed = false;
+        for (uint32_t k = 0u; k < count; ++k) {
+            GpuIrInst in = fi[k];
+            uint16_t op = in.op;
+            bool is_pure = (op == 1u || op == 2u || op == 3u || op == 4u || op == 5u
+                || (op >= 8u && op <= 19u)
+                || (op >= 33u && op <= 39u));
+            if (is_pure && in.dst < 64u && (((used_mask >> in.dst) & 1ull) == 0ull)) {
+                fi[k].op = 0u;
+                changed = true;
+            }
+        }
+        if (!changed) break;
+    }
+
+    // Pass 3: Compact non-Nop instructions in-place and update inst_count
+    uint32_t write_idx = 0u;
+    for (uint32_t k = 0u; k < count; ++k) {
+        GpuIrInst in = fi[k];
+        if (in.op != 0u) {
+            if (write_idx != k) {
+                fi[write_idx] = in;
+            }
+            write_idx++;
+        }
+    }
+    funcs[fid].inst_count = write_idx;
+}
+
+// ============================================================================
+// Phase 3b: 2-Pass GPU VRAM Code Compaction (0 spills)
+// Packs fixed-stride machine code (d_code) into a tightly packed 16-byte-aligned
+// destination buffer (dst_code, reusing dead d_insts VRAM) and updates
+// metas[fid].code_offset in place, reducing PCIe D2H traffic by ~8x.
+// ============================================================================
+__global__ void k_compact_code_block_sums(
+    const GpuCodegenMeta *metas,
+    uint32_t num_funcs,
+    uint32_t *block_sums
+) {
+    __shared__ uint32_t s_sum[256];
+
+    uint32_t tid = threadIdx.x;
+    uint32_t fid = blockIdx.x * 256u + tid;
+    uint32_t aligned_len = (fid < num_funcs) ? ((metas[fid].code_len + 15u) & ~15u) : 0u;
+
+    s_sum[tid] = aligned_len;
+    __syncthreads();
+
+    #pragma unroll
+    for (uint32_t stride = 128u; stride > 0u; stride >>= 1) {
+        if (tid < stride) {
+            s_sum[tid] += s_sum[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0u) {
+        block_sums[blockIdx.x] = s_sum[0];
+    }
+}
+
+__global__ void k_compact_code_scan_blocks(
+    uint32_t *block_sums,
+    uint32_t num_blocks,
+    uint32_t *total_bytes_out
+) {
+    __shared__ uint32_t s_buf[2][256];
+
+    uint32_t tid = threadIdx.x;
+    uint32_t chunk = (num_blocks + 255u) / 256u;
+    uint32_t start = tid * chunk;
+    uint32_t end = start + chunk;
+    if (end > num_blocks) end = num_blocks;
+
+    uint32_t acc = 0u;
+    for (uint32_t i = start; i < end; ++i) {
+        acc += block_sums[i];
+        block_sums[i] = acc;
+    }
+    block_inclusive_scan_u32_256(acc, s_buf, tid);
+    if (tid > 0u && start < end) {
+        uint32_t prefix = s_buf[0][tid - 1u];
+        for (uint32_t i = start; i < end; ++i) {
+            block_sums[i] += prefix;
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0u && total_bytes_out != nullptr) {
+        total_bytes_out[0] = (num_blocks > 0u) ? block_sums[num_blocks - 1u] : 0u;
+    }
+}
+
+__global__ void k_compact_code_copy(
+    const uint8_t *src_code,
+    uint32_t src_stride,
+    GpuCodegenMeta *metas,
+    const uint32_t *block_sums,
+    uint32_t num_funcs,
+    uint8_t *dst_code
+) {
+    __shared__ uint32_t s_buf[2][256];
+
+    uint32_t tid = threadIdx.x;
+    uint32_t fid = blockIdx.x * 256u + tid;
+    uint32_t len = (fid < num_funcs) ? metas[fid].code_len : 0u;
+    uint32_t aligned_len = (len + 15u) & ~15u;
+
+    uint32_t local_incl = block_inclusive_scan_u32_256(aligned_len, s_buf, tid);
+    if (fid >= num_funcs) return;
+
+    uint32_t local_excl = local_incl - aligned_len;
+    uint32_t block_base = (blockIdx.x == 0u) ? 0u : block_sums[blockIdx.x - 1u];
+    uint32_t new_off = block_base + local_excl;
+
+    const uint8_t *src = src_code + (uint64_t)fid * (uint64_t)src_stride;
+    uint8_t *dst = dst_code + (uint64_t)new_off;
+
+    uint32_t words = len >> 2;
+    const uint32_t *src32 = (const uint32_t *)src;
+    uint32_t *dst32 = (uint32_t *)dst;
+    for (uint32_t i = 0u; i < words; ++i) {
+        dst32[i] = src32[i];
+    }
+    for (uint32_t i = words << 2; i < len; ++i) {
+        dst[i] = src[i];
+    }
+    for (uint32_t i = len; i < aligned_len; ++i) {
+        dst[i] = 0u;
+    }
+
+    metas[fid].code_offset = new_off;
 }
 
 } // extern "C"
