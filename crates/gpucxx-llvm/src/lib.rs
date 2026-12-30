@@ -15,7 +15,9 @@ const MAX_LABELS: usize = 64;
 const MAX_FIXUPS: usize = 128;
 const MAX_PARAMS: usize = 4;
 const MAX_INLINES_PER_FN: usize = 32;
-const MAX_INLINE_CALLEE_INSTS: usize = 256;
+const MAX_INLINE_CALLEE_INSTS: usize = 384;
+const MAX_AGG_LANES: usize = 8;
+const MAX_VEC_LANES: usize = 4;
 
 /// Summary report produced by [`parse_llvm_ir_with_report`].
 #[derive(Debug, Clone, Default)]
@@ -197,13 +199,154 @@ fn struct_field_offset_and_type(
     unreachable!()
 }
 
-#[derive(Debug, Clone)]
+/// If `ty` is a supported scalarized aggregate (flat struct/array of `<= MAX_AGG_LANES`
+/// scalars, `i128` as `[i64, i64]`) or small fixed vector (`<N x T>` with `N <= MAX_VEC_LANES`
+/// and scalar `T`), return its flattened scalar lane types. Returns `None` for plain scalars
+/// (handled by `LlvmType::is_scalar_value`) or unsupported types.
+fn agg_lane_types(ty: &LlvmType, structs: &HashMap<String, LlvmType>) -> Option<Vec<LlvmType>> {
+    let resolved = resolve_type(ty, structs, 0).ok()?;
+    match resolved {
+        LlvmType::Vector(n, elem)
+            if *n >= 1 && (*n as usize) <= MAX_VEC_LANES && elem.is_scalar_value() =>
+        {
+            Some(vec![(**elem).clone(); *n as usize])
+        }
+        LlvmType::Struct { fields, .. } if !fields.is_empty() && fields.len() <= MAX_AGG_LANES => {
+            let mut lanes = Vec::new();
+            for f in fields {
+                let rf = resolve_type(f, structs, 0).ok()?;
+                if rf.is_scalar_value() {
+                    lanes.push(rf.clone());
+                } else if let Some(sub) = agg_lane_types(rf, structs) {
+                    lanes.extend(sub);
+                } else {
+                    return None;
+                }
+                if lanes.len() > MAX_AGG_LANES {
+                    return None;
+                }
+            }
+            Some(lanes)
+        }
+        LlvmType::Array(n, elem)
+            if *n >= 1 && (*n as usize) <= MAX_AGG_LANES && elem.is_scalar_value() =>
+        {
+            Some(vec![(**elem).clone(); *n as usize])
+        }
+        LlvmType::Int(128) => Some(vec![LlvmType::Int(64), LlvmType::Int(64)]),
+        _ => None,
+    }
+}
+
+/// Flatten an aggregate or vector type into `(byte_offset, scalar_lane_type)` pairs for
+/// memory loads/stores.
+fn agg_lane_byte_offsets(
+    ty: &LlvmType,
+    structs: &HashMap<String, LlvmType>,
+) -> Result<Vec<(u64, LlvmType)>, String> {
+    let resolved = resolve_type(ty, structs, 0)?.clone();
+    match resolved {
+        LlvmType::Vector(n, elem) if n >= 1 && (n as usize) <= MAX_VEC_LANES && elem.is_scalar_value() => {
+            let (esz, _) = type_size_align(&elem, structs, 0)?;
+            Ok((0..n).map(|i| (i * esz, (*elem).clone())).collect())
+        }
+        LlvmType::Int(128) => Ok(vec![(0, LlvmType::Int(64)), (8, LlvmType::Int(64))]),
+        LlvmType::Struct { packed, fields } if !fields.is_empty() && fields.len() <= MAX_AGG_LANES => {
+            let mut out = Vec::new();
+            let mut off = 0u64;
+            for f in &fields {
+                let (fs, fa) = type_size_align(f, structs, 0)?;
+                let eff_a = if packed { 1 } else { fa };
+                off = align_up(off, eff_a);
+                let rf = resolve_type(f, structs, 0)?;
+                if rf.is_scalar_value() {
+                    out.push((off, rf.clone()));
+                } else {
+                    for (sub_off, sub_ty) in agg_lane_byte_offsets(rf, structs)? {
+                        out.push((off + sub_off, sub_ty));
+                    }
+                }
+                off = off.saturating_add(fs);
+                if out.len() > MAX_AGG_LANES {
+                    return Err(format!("aggregate `{ty:?}` exceeds {MAX_AGG_LANES} lanes"));
+                }
+            }
+            Ok(out)
+        }
+        LlvmType::Array(n, elem) if n >= 1 && (n as usize) <= MAX_AGG_LANES && elem.is_scalar_value() => {
+            let (esz, eal) = type_size_align(&elem, structs, 0)?;
+            let stride = align_up(esz, eal);
+            Ok((0..n).map(|i| (i * stride, (*elem).clone())).collect())
+        }
+        _ => Err(format!("unsupported aggregate layout `{ty:?}`")),
+    }
+}
+
+/// Resolve an `extractvalue` / `insertvalue` index path within an aggregate type to
+/// `(lane_start, lane_count, sub_ty)`.
+fn resolve_agg_index_path(
+    ty: &LlvmType,
+    indices: &[usize],
+    structs: &HashMap<String, LlvmType>,
+) -> Result<(usize, usize, LlvmType), String> {
+    let lane_count_of = |t: &LlvmType| -> Result<usize, String> {
+        let rt = resolve_type(t, structs, 0)?;
+        if rt.is_scalar_value() {
+            Ok(1)
+        } else if let Some(l) = agg_lane_types(rt, structs) {
+            Ok(l.len())
+        } else {
+            Err(format!("unsupported aggregate member type `{t:?}`"))
+        }
+    };
+
+    let mut cur_ty = ty.clone();
+    let mut offset = 0usize;
+    for &idx in indices {
+        let resolved = resolve_type(&cur_ty, structs, 0)?.clone();
+        match resolved {
+            LlvmType::Struct { fields, .. } => {
+                if idx >= fields.len() {
+                    return Err(format!(
+                        "extract/insertvalue index {idx} out of bounds (len {})",
+                        fields.len()
+                    ));
+                }
+                for f in &fields[..idx] {
+                    offset += lane_count_of(f)?;
+                }
+                cur_ty = fields[idx].clone();
+            }
+            LlvmType::Array(n, elem) => {
+                if (idx as u64) >= n {
+                    return Err(format!(
+                        "extract/insertvalue array index {idx} out of bounds (len {n})"
+                    ));
+                }
+                offset += idx * lane_count_of(&elem)?;
+                cur_ty = *elem;
+            }
+            other => {
+                return Err(format!(
+                    "extract/insertvalue indexing into non-aggregate `{other:?}`"
+                ));
+            }
+        }
+    }
+    let cnt = lane_count_of(&cur_ty)?;
+    Ok((offset, cnt, cur_ty))
+}
+
+#[derive(Debug, Clone, PartialEq)]
 enum Val {
     Local(String),
     Int(i128),
     Float(f64),
     Undef,
     Global(String),
+    Vector(Vec<(LlvmType, Val)>),
+    Splat(Box<LlvmType>, Box<Val>),
+    Struct(Vec<(LlvmType, Val)>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -357,6 +500,44 @@ enum ParsedInst {
         ty: LlvmType,
         val: Val,
     },
+    ExtractValue {
+        dst: String,
+        agg_ty: LlvmType,
+        agg: Val,
+        indices: Vec<usize>,
+    },
+    InsertValue {
+        dst: String,
+        agg_ty: LlvmType,
+        agg: Val,
+        elt_ty: LlvmType,
+        elt: Val,
+        indices: Vec<usize>,
+    },
+    ExtractElement {
+        dst: String,
+        vec_ty: LlvmType,
+        vec: Val,
+        idx_ty: LlvmType,
+        idx: Val,
+    },
+    InsertElement {
+        dst: String,
+        vec_ty: LlvmType,
+        vec: Val,
+        elt_ty: LlvmType,
+        elt: Val,
+        idx_ty: LlvmType,
+        idx: Val,
+    },
+    ShuffleVector {
+        dst: String,
+        vec_ty: LlvmType,
+        v1: Val,
+        v2: Val,
+        mask_ty: LlvmType,
+        mask: Val,
+    },
     BrUncond {
         target: String,
     },
@@ -379,18 +560,35 @@ enum ParsedInst {
 }
 
 impl ParsedInst {
-    fn dst_and_type(&self) -> Option<(&str, LlvmType)> {
+    fn dst_and_type(&self, structs: &HashMap<String, LlvmType>) -> Option<(&str, LlvmType)> {
         match self {
             ParsedInst::Alloca { dst, .. } => Some((dst.as_str(), LlvmType::Ptr)),
             ParsedInst::Phi { dst, ty, .. } => Some((dst.as_str(), ty.clone())),
             ParsedInst::BinOp { dst, ty, .. } => Some((dst.as_str(), ty.clone())),
             ParsedInst::FNeg { dst, ty, .. } => Some((dst.as_str(), ty.clone())),
-            ParsedInst::ICmp { dst, .. } | ParsedInst::FCmp { dst, .. } => {
-                Some((dst.as_str(), LlvmType::Int(1)))
+            ParsedInst::ICmp { dst, ty, .. } | ParsedInst::FCmp { dst, ty, .. } => {
+                let res_ty = match ty {
+                    LlvmType::Vector(n, _) => LlvmType::Vector(*n, Box::new(LlvmType::Int(1))),
+                    _ => LlvmType::Int(1),
+                };
+                Some((dst.as_str(), res_ty))
             }
             ParsedInst::Select { dst, ty, .. } => Some((dst.as_str(), ty.clone())),
             ParsedInst::Cast { dst, dst_ty, .. } => Some((dst.as_str(), dst_ty.clone())),
-            ParsedInst::Gep { dst, .. } => Some((dst.as_str(), LlvmType::Ptr)),
+            ParsedInst::Gep { dst, indices, .. } => {
+                // Vector GEP if any index is a vector type.
+                let mut vec_n: Option<u64> = None;
+                for (ity, _) in indices {
+                    if let LlvmType::Vector(n, _) = ity {
+                        vec_n = Some(*n);
+                    }
+                }
+                let res_ty = match vec_n {
+                    Some(n) => LlvmType::Vector(n, Box::new(LlvmType::Ptr)),
+                    None => LlvmType::Ptr,
+                };
+                Some((dst.as_str(), res_ty))
+            }
             ParsedInst::Load { dst, ty, .. } => Some((dst.as_str(), ty.clone())),
             ParsedInst::Call {
                 dst: Some(d),
@@ -398,6 +596,40 @@ impl ParsedInst {
                 ..
             } => Some((d.as_str(), ret_ty.clone())),
             ParsedInst::Freeze { dst, ty, .. } => Some((dst.as_str(), ty.clone())),
+            ParsedInst::ExtractValue {
+                dst,
+                agg_ty,
+                indices,
+                ..
+            } => {
+                let sub_ty = resolve_agg_index_path(agg_ty, indices, structs)
+                    .map(|(_, _, t)| t)
+                    .unwrap_or_else(|_| LlvmType::Other("extractvalue".into()));
+                Some((dst.as_str(), sub_ty))
+            }
+            ParsedInst::InsertValue { dst, agg_ty, .. } => Some((dst.as_str(), agg_ty.clone())),
+            ParsedInst::ExtractElement { dst, vec_ty, .. } => {
+                let elt_ty = match vec_ty {
+                    LlvmType::Vector(_, e) => (**e).clone(),
+                    _ => LlvmType::Other("extractelement".into()),
+                };
+                Some((dst.as_str(), elt_ty))
+            }
+            ParsedInst::InsertElement { dst, vec_ty, .. } => Some((dst.as_str(), vec_ty.clone())),
+            ParsedInst::ShuffleVector {
+                dst,
+                vec_ty,
+                mask_ty,
+                ..
+            } => {
+                let res_ty = match (vec_ty, mask_ty) {
+                    (LlvmType::Vector(_, elem), LlvmType::Vector(m, _)) => {
+                        LlvmType::Vector(*m, elem.clone())
+                    }
+                    _ => LlvmType::Other("shufflevector".into()),
+                };
+                Some((dst.as_str(), res_ty))
+            }
             _ => None,
         }
     }
@@ -425,6 +657,7 @@ struct ParsedFunc {
     name: String,
     ret_ty: LlvmType,
     params: Vec<(LlvmType, String)>,
+    sret_param_idx: Option<usize>,
     is_varargs: bool,
     blocks: Vec<ParsedBlock>,
     header_error: Option<String>,
@@ -997,6 +1230,11 @@ fn skip_attrs(c: &mut Cursor<'_>) {
                 | "cold"
                 | "hot"
                 | "noreturn"
+                | "noduplicate"
+                | "nosanitize"
+                | "strictfp"
+                | "null_pointer_is_valid"
+                | "denormal_fpenv"
                 | "cc"
                 | "addrspace"
                 | "comdat"
@@ -1038,8 +1276,29 @@ fn skip_fast_math_flags(c: &mut Cursor<'_>) {
     }
 }
 
-/// Parse an LLVM float constant (decimal `1.500000e+00`, `-2.25e+00`, or IEEE-754 hex `0x3FF8000000000000`).
+/// Parse an LLVM float constant (decimal `1.500000e+00`, `-2.25e+00`, IEEE-754 double hex
+/// `0x3FF8000000000000`, LLVM 21+ `f0x77800000` / `f0x3EB0000000000000`, or named NaN/Inf).
 fn parse_float_literal(tok: &str) -> Result<f64, String> {
+    match tok {
+        "+qnan" | "qnan" | "+snan" | "snan" | "+nan" | "nan" | "NaN" => return Ok(f64::NAN),
+        "-qnan" | "-snan" | "-nan" | "-NaN" => return Ok(-f64::NAN),
+        "+inf" | "inf" | "+Inf" | "Inf" => return Ok(f64::INFINITY),
+        "-inf" | "-Inf" => return Ok(f64::NEG_INFINITY),
+        _ => {}
+    }
+    if let Some(hex) = tok.strip_prefix("f0x").or_else(|| tok.strip_prefix("F0x")) {
+        if hex.len() <= 8 {
+            let bits = u32::from_str_radix(hex, 16)
+                .map_err(|e| format!("invalid f32 hex float `{tok}`: {e}"))?;
+            return Ok(f32::from_bits(bits) as f64);
+        } else if hex.len() <= 16 {
+            let bits = u64::from_str_radix(hex, 16)
+                .map_err(|e| format!("invalid f64 hex float `{tok}`: {e}"))?;
+            return Ok(f64::from_bits(bits));
+        } else {
+            return Err(format!("unsupported extended float hex literal `{tok}`"));
+        }
+    }
     if let Some(hex) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
         if hex.starts_with(['K', 'L', 'M', 'H', 'R']) {
             return Err(format!("unsupported extended float hex literal `{tok}`"));
@@ -1053,14 +1312,61 @@ fn parse_float_literal(tok: &str) -> Result<f64, String> {
 }
 
 /// Parse an LLVM value operand (local `%x`, global `@g`, integer/float literal, `true`/`false`/`null`/`undef`/`poison`/`zeroinitializer`,
-/// or simple scalar constant expression).
+/// vector `<T v, ...>`, `splat (T v)`, struct `{ T v, ... }`, or simple scalar constant expression).
 fn parse_val(c: &mut Cursor<'_>, expected_ty: Option<&LlvmType>) -> Result<Val, String> {
     c.skip_ws();
     match c.peek() {
         Some(b'%') => Ok(Val::Local(c.read_sigil_name(b'%')?)),
         Some(b'@') => Ok(Val::Global(c.read_sigil_name(b'@')?)),
+        Some(b'<') => {
+            if c.rest().starts_with("<{") {
+                c.pos += 1; // '<'
+                let raw = c.read_balanced(b'{', b'}')?;
+                if !c.eat_byte(b'>') {
+                    return Err("expected '>' after packed struct literal".into());
+                }
+                let inner = raw[1..raw.len() - 1].trim();
+                let mut elems = Vec::new();
+                if !inner.is_empty() {
+                    for part in split_top_level_commas(inner) {
+                        let mut ec = Cursor::new(part);
+                        let ety = parse_type(&mut ec)?;
+                        let eval = parse_val(&mut ec, Some(&ety))?;
+                        elems.push((ety, eval));
+                    }
+                }
+                Ok(Val::Struct(elems))
+            } else {
+                let raw = c.read_balanced(b'<', b'>')?;
+                let inner = raw[1..raw.len() - 1].trim();
+                let mut elems = Vec::new();
+                if !inner.is_empty() {
+                    for part in split_top_level_commas(inner) {
+                        let mut ec = Cursor::new(part);
+                        let ety = parse_type(&mut ec)?;
+                        let eval = parse_val(&mut ec, Some(&ety))?;
+                        elems.push((ety, eval));
+                    }
+                }
+                Ok(Val::Vector(elems))
+            }
+        }
+        Some(b'{') => {
+            let raw = c.read_balanced(b'{', b'}')?;
+            let inner = raw[1..raw.len() - 1].trim();
+            let mut elems = Vec::new();
+            if !inner.is_empty() {
+                for part in split_top_level_commas(inner) {
+                    let mut ec = Cursor::new(part);
+                    let ety = parse_type(&mut ec)?;
+                    let eval = parse_val(&mut ec, Some(&ety))?;
+                    elems.push((ety, eval));
+                }
+            }
+            Ok(Val::Struct(elems))
+        }
         Some(_) => {
-            // Check for simple inline constant expression like `inttoptr (i64 0 to ptr)`
+            // Check for simple inline constant expression like `inttoptr (i64 0 to ptr)` or `splat (i32 1)`
             let saved = *c;
             if let Some(w) = c.read_word() {
                 match w {
@@ -1073,6 +1379,17 @@ fn parse_val(c: &mut Cursor<'_>, expected_ty: Option<&LlvmType>) -> Result<Val, 
                         };
                     }
                     "undef" | "poison" => return Ok(Val::Undef),
+                    "splat" => {
+                        c.skip_ws();
+                        if c.peek() == Some(b'(') {
+                            let raw = c.read_balanced(b'(', b')')?;
+                            let inner = raw[1..raw.len() - 1].trim();
+                            let mut ec = Cursor::new(inner);
+                            let sty = parse_type(&mut ec)?;
+                            let sval = parse_val(&mut ec, Some(&sty))?;
+                            return Ok(Val::Splat(Box::new(sty), Box::new(sval)));
+                        }
+                    }
                     "inttoptr" | "ptrtoint" | "bitcast" | "sext" | "zext" | "trunc" => {
                         c.skip_ws();
                         if c.peek() == Some(b'(') {
@@ -1103,12 +1420,12 @@ fn parse_val(c: &mut Cursor<'_>, expected_ty: Option<&LlvmType>) -> Result<Val, 
             }
             *c = saved;
 
-            // Read numeric token (including negative sign, exponent `e+00`/`e-01`, hex `0x...`).
+            // Read numeric token (including negative sign, exponent `e+00`/`e-01`, hex `0x...`, `f0x...`).
             let start = c.pos;
             let b = c.s.as_bytes();
             while c.pos < b.len() {
                 let ch = b[c.pos];
-                if ch.is_ascii_whitespace() || matches!(ch, b',' | b')' | b']' | b'}') {
+                if ch.is_ascii_whitespace() || matches!(ch, b',' | b')' | b']' | b'}' | b'>') {
                     break;
                 }
                 c.pos += 1;
@@ -1120,6 +1437,8 @@ fn parse_val(c: &mut Cursor<'_>, expected_ty: Option<&LlvmType>) -> Result<Val, 
             let is_fp = expected_ty.map(|t| t.is_float_ty()).unwrap_or(false)
                 || tok.starts_with("0x")
                 || tok.starts_with("0X")
+                || tok.starts_with("f0x")
+                || tok.starts_with("F0x")
                 || tok.contains('.');
             if is_fp {
                 Ok(Val::Float(parse_float_literal(tok)?))
@@ -1254,6 +1573,7 @@ fn parse_function(header: &str, body_lines: &[String]) -> ParsedFunc {
             name: "<unknown>".into(),
             ret_ty: LlvmType::Void,
             params: Vec::new(),
+            sret_param_idx: None,
             is_varargs: false,
             blocks: Vec::new(),
             header_error: Some(format!("malformed define header: `{header_no_brace}`")),
@@ -1269,6 +1589,7 @@ fn parse_function(header: &str, body_lines: &[String]) -> ParsedFunc {
                 name: "<unknown>".into(),
                 ret_ty: LlvmType::Void,
                 params: Vec::new(),
+                sret_param_idx: None,
                 is_varargs: false,
                 blocks: Vec::new(),
                 header_error: Some(format!("failed to parse function name: {e}")),
@@ -1291,6 +1612,7 @@ fn parse_function(header: &str, body_lines: &[String]) -> ParsedFunc {
                 name,
                 ret_ty: LlvmType::Void,
                 params: Vec::new(),
+                sret_param_idx: None,
                 is_varargs: false,
                 blocks: Vec::new(),
                 header_error: Some(format!("failed to parse return type in `{prefix}`: {e}")),
@@ -1306,6 +1628,7 @@ fn parse_function(header: &str, body_lines: &[String]) -> ParsedFunc {
                 name,
                 ret_ty,
                 params: Vec::new(),
+                sret_param_idx: None,
                 is_varargs: false,
                 blocks: Vec::new(),
                 header_error: Some(format!("failed to parse parameter list: {e}")),
@@ -1314,6 +1637,7 @@ fn parse_function(header: &str, body_lines: &[String]) -> ParsedFunc {
     };
     let params_inner = raw_params[1..raw_params.len() - 1].trim();
     let mut params = Vec::new();
+    let mut sret_param_idx: Option<usize> = None;
     let mut is_varargs = false;
     let mut next_unnamed: u64 = 0;
 
@@ -1332,22 +1656,40 @@ fn parse_function(header: &str, body_lines: &[String]) -> ParsedFunc {
                         name,
                         ret_ty,
                         params,
+                        sret_param_idx,
                         is_varargs,
                         blocks: Vec::new(),
                         header_error: Some(format!("failed to parse param `{p}`: {e}")),
                     };
                 }
             };
-            // Check for byval/sret/inalloca ABI attributes that cannot be lowered as flat scalars.
-            if p.contains("byval(") || p.contains("sret(") || p.contains("inalloca(") {
+            // Reject stack-passed aggregate ABI params (`byval`/`inalloca`), while allowing
+            // `sret(...)` on pointer params (passed in normal register arg on Win64/SysV and
+            // returned in RAX).
+            if p.contains("byval(") || p.contains("inalloca(") {
                 return ParsedFunc {
                     name,
                     ret_ty,
                     params,
+                    sret_param_idx,
                     is_varargs,
                     blocks: Vec::new(),
                     header_error: Some(format!("unsupported aggregate ABI param `{p}`")),
                 };
+            }
+            if p.contains("sret(") {
+                if pty != LlvmType::Ptr || sret_param_idx.is_some() {
+                    return ParsedFunc {
+                        name,
+                        ret_ty,
+                        params,
+                        sret_param_idx,
+                        is_varargs,
+                        blocks: Vec::new(),
+                        header_error: Some(format!("unsupported aggregate ABI param `{p}`")),
+                    };
+                }
+                sret_param_idx = Some(params.len());
             }
             skip_attrs(&mut ac);
             let pname = if ac.peek() == Some(b'%') {
@@ -1409,6 +1751,7 @@ fn parse_function(header: &str, body_lines: &[String]) -> ParsedFunc {
         name,
         ret_ty,
         params,
+        sret_param_idx,
         is_varargs,
         blocks,
         header_error: None,
@@ -1482,13 +1825,21 @@ fn parse_instruction(line: &str) -> ParsedInst {
         "icmp" => parse_icmp(dst, &mut c),
         "fcmp" => parse_fcmp(dst, &mut c),
         "select" => parse_select(dst, &mut c),
-        "sext" | "zext" | "trunc" | "bitcast" | "ptrtoint" | "inttoptr" | "sitofp" | "uitofp"
-        | "fptosi" | "fptoui" | "fpext" | "fptrunc" => parse_cast(dst, opcode, &mut c),
+        "sext" | "zext" | "trunc" | "bitcast" | "ptrtoint" | "ptrtoaddr" | "inttoptr"
+        | "sitofp" | "uitofp" | "fptosi" | "fptoui" | "fpext" | "fptrunc" => {
+            parse_cast(dst, opcode, &mut c)
+        }
         "getelementptr" => parse_gep(dst, &mut c),
+        "ptradd" => parse_ptradd(dst, &mut c),
         "load" => parse_load(dst, &mut c),
         "store" => parse_store(&mut c),
         "call" => parse_call(dst, &mut c),
         "freeze" => parse_freeze(dst, &mut c),
+        "extractvalue" => parse_extractvalue(dst, &mut c),
+        "insertvalue" => parse_insertvalue(dst, &mut c),
+        "extractelement" => parse_extractelement(dst, &mut c),
+        "insertelement" => parse_insertelement(dst, &mut c),
+        "shufflevector" => parse_shufflevector(dst, &mut c),
         "br" => parse_br(&mut c),
         "switch" => parse_switch(&mut c),
         "ret" => parse_ret(&mut c),
@@ -1713,7 +2064,7 @@ fn parse_cast(dst: Option<String>, opcode: &str, c: &mut Cursor<'_>) -> Result<P
         "zext" => CastKind::ZExt,
         "trunc" => CastKind::Trunc,
         "bitcast" => CastKind::Bitcast,
-        "ptrtoint" => CastKind::PtrToInt,
+        "ptrtoint" | "ptrtoaddr" => CastKind::PtrToInt,
         "inttoptr" => CastKind::IntToPtr,
         "sitofp" => CastKind::SIToFP,
         "uitofp" => CastKind::UIToFP,
@@ -1840,6 +2191,136 @@ fn parse_freeze(dst: Option<String>, c: &mut Cursor<'_>) -> Result<ParsedInst, S
     Ok(ParsedInst::Freeze { dst, ty, val })
 }
 
+fn parse_ptradd(dst: Option<String>, c: &mut Cursor<'_>) -> Result<ParsedInst, String> {
+    let dst = dst.ok_or_else(|| "ptradd missing destination".to_string())?;
+    while c.eat_keyword("inbounds") || c.eat_keyword("nuw") || c.eat_keyword("nusw") {}
+    let ptr_ty = parse_type(c)?;
+    let base = parse_val(c, Some(&ptr_ty))?;
+    if !c.eat_byte(b',') {
+        return Err("expected ',' in ptradd".into());
+    }
+    let off_ty = parse_type(c)?;
+    let off_val = parse_val(c, Some(&off_ty))?;
+    Ok(ParsedInst::Gep {
+        dst,
+        base_ty: LlvmType::Int(8),
+        base,
+        indices: vec![(off_ty, off_val)],
+    })
+}
+
+fn parse_extractvalue(dst: Option<String>, c: &mut Cursor<'_>) -> Result<ParsedInst, String> {
+    let dst = dst.ok_or_else(|| "extractvalue missing destination".to_string())?;
+    let agg_ty = parse_type(c)?;
+    let agg = parse_val(c, Some(&agg_ty))?;
+    let mut indices = Vec::new();
+    while c.eat_byte(b',') {
+        indices.push(c.read_u64()? as usize);
+    }
+    if indices.is_empty() {
+        return Err("extractvalue missing index".into());
+    }
+    Ok(ParsedInst::ExtractValue {
+        dst,
+        agg_ty,
+        agg,
+        indices,
+    })
+}
+
+fn parse_insertvalue(dst: Option<String>, c: &mut Cursor<'_>) -> Result<ParsedInst, String> {
+    let dst = dst.ok_or_else(|| "insertvalue missing destination".to_string())?;
+    let agg_ty = parse_type(c)?;
+    let agg = parse_val(c, Some(&agg_ty))?;
+    if !c.eat_byte(b',') {
+        return Err("expected ',' after insertvalue aggregate".into());
+    }
+    let elt_ty = parse_type(c)?;
+    let elt = parse_val(c, Some(&elt_ty))?;
+    let mut indices = Vec::new();
+    while c.eat_byte(b',') {
+        indices.push(c.read_u64()? as usize);
+    }
+    if indices.is_empty() {
+        return Err("insertvalue missing index".into());
+    }
+    Ok(ParsedInst::InsertValue {
+        dst,
+        agg_ty,
+        agg,
+        elt_ty,
+        elt,
+        indices,
+    })
+}
+
+fn parse_extractelement(dst: Option<String>, c: &mut Cursor<'_>) -> Result<ParsedInst, String> {
+    let dst = dst.ok_or_else(|| "extractelement missing destination".to_string())?;
+    let vec_ty = parse_type(c)?;
+    let vec = parse_val(c, Some(&vec_ty))?;
+    if !c.eat_byte(b',') {
+        return Err("expected ',' in extractelement".into());
+    }
+    let idx_ty = parse_type(c)?;
+    let idx = parse_val(c, Some(&idx_ty))?;
+    Ok(ParsedInst::ExtractElement {
+        dst,
+        vec_ty,
+        vec,
+        idx_ty,
+        idx,
+    })
+}
+
+fn parse_insertelement(dst: Option<String>, c: &mut Cursor<'_>) -> Result<ParsedInst, String> {
+    let dst = dst.ok_or_else(|| "insertelement missing destination".to_string())?;
+    let vec_ty = parse_type(c)?;
+    let vec = parse_val(c, Some(&vec_ty))?;
+    if !c.eat_byte(b',') {
+        return Err("expected ',' after insertelement vector".into());
+    }
+    let elt_ty = parse_type(c)?;
+    let elt = parse_val(c, Some(&elt_ty))?;
+    if !c.eat_byte(b',') {
+        return Err("expected ',' after insertelement element".into());
+    }
+    let idx_ty = parse_type(c)?;
+    let idx = parse_val(c, Some(&idx_ty))?;
+    Ok(ParsedInst::InsertElement {
+        dst,
+        vec_ty,
+        vec,
+        elt_ty,
+        elt,
+        idx_ty,
+        idx,
+    })
+}
+
+fn parse_shufflevector(dst: Option<String>, c: &mut Cursor<'_>) -> Result<ParsedInst, String> {
+    let dst = dst.ok_or_else(|| "shufflevector missing destination".to_string())?;
+    let vec_ty = parse_type(c)?;
+    let v1 = parse_val(c, Some(&vec_ty))?;
+    if !c.eat_byte(b',') {
+        return Err("expected ',' after shufflevector v1".into());
+    }
+    let _vec_ty2 = parse_type(c)?;
+    let v2 = parse_val(c, Some(&vec_ty))?;
+    if !c.eat_byte(b',') {
+        return Err("expected ',' after shufflevector v2".into());
+    }
+    let mask_ty = parse_type(c)?;
+    let mask = parse_val(c, Some(&mask_ty))?;
+    Ok(ParsedInst::ShuffleVector {
+        dst,
+        vec_ty,
+        v1,
+        v2,
+        mask_ty,
+        mask,
+    })
+}
+
 fn parse_br(c: &mut Cursor<'_>) -> Result<ParsedInst, String> {
     if c.eat_keyword("label") {
         let target = c.read_sigil_name(b'%')?;
@@ -1910,25 +2391,34 @@ fn parse_ret(c: &mut Cursor<'_>) -> Result<ParsedInst, String> {
 // ============================================================================
 
 fn rewrite_val(val: &mut Val, map: &HashMap<String, Val>) {
-    if let Val::Local(name) = val {
-        let mut cur = name.as_str();
-        let mut seen = 0;
-        while let Some(repl) = map.get(cur) {
-            seen += 1;
-            if seen > 32 {
-                break;
-            }
-            match repl {
-                Val::Local(next) => cur = next.as_str(),
-                other => {
-                    *val = other.clone();
-                    return;
+    match val {
+        Val::Local(name) => {
+            let mut cur = name.as_str();
+            let mut seen = 0;
+            while let Some(repl) = map.get(cur) {
+                seen += 1;
+                if seen > 32 {
+                    break;
+                }
+                match repl {
+                    Val::Local(next) => cur = next.as_str(),
+                    other => {
+                        *val = other.clone();
+                        return;
+                    }
                 }
             }
+            if cur != name.as_str() {
+                *name = cur.to_string();
+            }
         }
-        if cur != name.as_str() {
-            *name = cur.to_string();
+        Val::Vector(elems) | Val::Struct(elems) => {
+            for (_, v) in elems {
+                rewrite_val(v, map);
+            }
         }
+        Val::Splat(_, inner) => rewrite_val(inner, map),
+        _ => {}
     }
 }
 
@@ -1975,9 +2465,47 @@ fn rewrite_inst_vals(inst: &mut ParsedInst, map: &HashMap<String, Val>) {
                 rewrite_val(v, map);
             }
         }
+        ParsedInst::ExtractValue { agg, .. } => rewrite_val(agg, map),
+        ParsedInst::InsertValue { agg, elt, .. } => {
+            rewrite_val(agg, map);
+            rewrite_val(elt, map);
+        }
+        ParsedInst::ExtractElement { vec, idx, .. } => {
+            rewrite_val(vec, map);
+            rewrite_val(idx, map);
+        }
+        ParsedInst::InsertElement { vec, elt, idx, .. } => {
+            rewrite_val(vec, map);
+            rewrite_val(elt, map);
+            rewrite_val(idx, map);
+        }
+        ParsedInst::ShuffleVector { v1, v2, mask, .. } => {
+            rewrite_val(v1, map);
+            rewrite_val(v2, map);
+            rewrite_val(mask, map);
+        }
         ParsedInst::BrCond { cond, .. } => rewrite_val(cond, map),
         ParsedInst::Switch { val, .. } => rewrite_val(val, map),
         ParsedInst::Ret { val: Some((_, v)) } => rewrite_val(v, map),
+        _ => {}
+    }
+}
+
+fn rename_val_rec(v: &mut Val, prefix: &str, param_map: &HashMap<String, Val>) {
+    match v {
+        Val::Local(name) => {
+            if let Some(repl) = param_map.get(name.as_str()) {
+                *v = repl.clone();
+            } else {
+                *name = format!("{prefix}{name}");
+            }
+        }
+        Val::Vector(elems) | Val::Struct(elems) => {
+            for (_, ev) in elems {
+                rename_val_rec(ev, prefix, param_map);
+            }
+        }
+        Val::Splat(_, inner) => rename_val_rec(inner, prefix, param_map),
         _ => {}
     }
 }
@@ -1987,15 +2515,7 @@ fn rename_inst_all(
     prefix: &str,
     param_map: &HashMap<String, Val>,
 ) {
-    let rename_v = |v: &mut Val| {
-        if let Val::Local(name) = v {
-            if let Some(repl) = param_map.get(name.as_str()) {
-                *v = repl.clone();
-            } else {
-                *name = format!("{prefix}{name}");
-            }
-        }
-    };
+    let rename_v = |v: &mut Val| rename_val_rec(v, prefix, param_map);
     let rename_d = |d: &mut String| {
         *d = format!("{prefix}{d}");
     };
@@ -2066,6 +2586,36 @@ fn rename_inst_all(
             for (_, v) in args {
                 rename_v(v);
             }
+        }
+        ParsedInst::ExtractValue { dst, agg, .. } => {
+            rename_d(dst);
+            rename_v(agg);
+        }
+        ParsedInst::InsertValue { dst, agg, elt, .. } => {
+            rename_d(dst);
+            rename_v(agg);
+            rename_v(elt);
+        }
+        ParsedInst::ExtractElement { dst, vec, idx, .. } => {
+            rename_d(dst);
+            rename_v(vec);
+            rename_v(idx);
+        }
+        ParsedInst::InsertElement {
+            dst, vec, elt, idx, ..
+        } => {
+            rename_d(dst);
+            rename_v(vec);
+            rename_v(elt);
+            rename_v(idx);
+        }
+        ParsedInst::ShuffleVector {
+            dst, v1, v2, mask, ..
+        } => {
+            rename_d(dst);
+            rename_v(v1);
+            rename_v(v2);
+            rename_v(mask);
         }
         ParsedInst::BrUncond { target } => rename_lbl(target),
         ParsedInst::BrCond {
@@ -2208,52 +2758,84 @@ fn propagate_single_store_ptr_allocas(func: &mut ParsedFunc) {
     }
 }
 
+fn visit_val_rec<F: FnMut(&Val)>(val: &Val, f: &mut F) {
+    f(val);
+    match val {
+        Val::Vector(elems) | Val::Struct(elems) => {
+            for (_, ev) in elems {
+                visit_val_rec(ev, f);
+            }
+        }
+        Val::Splat(_, inner) => visit_val_rec(inner, f),
+        _ => {}
+    }
+}
+
 fn visit_inst_vals<F: FnMut(&Val)>(inst: &ParsedInst, f: &mut F) {
     match inst {
         ParsedInst::Alloca {
             count: Some((_, v)),
             ..
-        } => f(v),
+        } => visit_val_rec(v, f),
         ParsedInst::Phi { incoming, .. } => {
             for (v, _) in incoming {
-                f(v);
+                visit_val_rec(v, f);
             }
         }
         ParsedInst::BinOp { lhs, rhs, .. }
         | ParsedInst::ICmp { lhs, rhs, .. }
         | ParsedInst::FCmp { lhs, rhs, .. } => {
-            f(lhs);
-            f(rhs);
+            visit_val_rec(lhs, f);
+            visit_val_rec(rhs, f);
         }
         ParsedInst::FNeg { val, .. }
         | ParsedInst::Cast { val, .. }
-        | ParsedInst::Freeze { val, .. } => f(val),
+        | ParsedInst::Freeze { val, .. } => visit_val_rec(val, f),
         ParsedInst::Select {
             cond, tval, fval, ..
         } => {
-            f(cond);
-            f(tval);
-            f(fval);
+            visit_val_rec(cond, f);
+            visit_val_rec(tval, f);
+            visit_val_rec(fval, f);
         }
         ParsedInst::Gep { base, indices, .. } => {
-            f(base);
+            visit_val_rec(base, f);
             for (_, v) in indices {
-                f(v);
+                visit_val_rec(v, f);
             }
         }
-        ParsedInst::Load { ptr, .. } => f(ptr),
+        ParsedInst::Load { ptr, .. } => visit_val_rec(ptr, f),
         ParsedInst::Store { val, ptr, .. } => {
-            f(val);
-            f(ptr);
+            visit_val_rec(val, f);
+            visit_val_rec(ptr, f);
         }
         ParsedInst::Call { args, .. } => {
             for (_, v) in args {
-                f(v);
+                visit_val_rec(v, f);
             }
         }
-        ParsedInst::BrCond { cond, .. } => f(cond),
-        ParsedInst::Switch { val, .. } => f(val),
-        ParsedInst::Ret { val: Some((_, v)) } => f(v),
+        ParsedInst::ExtractValue { agg, .. } => visit_val_rec(agg, f),
+        ParsedInst::InsertValue { agg, elt, .. } => {
+            visit_val_rec(agg, f);
+            visit_val_rec(elt, f);
+        }
+        ParsedInst::ExtractElement { vec, idx, .. } => {
+            visit_val_rec(vec, f);
+            visit_val_rec(idx, f);
+        }
+        ParsedInst::InsertElement { vec, elt, idx, .. } => {
+            visit_val_rec(vec, f);
+            visit_val_rec(elt, f);
+            visit_val_rec(idx, f);
+        }
+        ParsedInst::ShuffleVector { v1, v2, mask, .. } => {
+            visit_val_rec(v1, f);
+            visit_val_rec(v2, f);
+            visit_val_rec(mask, f);
+        }
+        ParsedInst::BrCond { cond, .. } => visit_val_rec(cond, f),
+        ParsedInst::Switch { val, .. } => visit_val_rec(val, f),
+        ParsedInst::Ret { val: Some((_, v)) } => visit_val_rec(v, f),
         _ => {}
     }
 }
@@ -2500,14 +3082,446 @@ fn inline_alloca_escaping_calls(
 }
 
 // ============================================================================
+// 3b. CFG Simplification & Jump-Threading (Reduces Labels/Fixups Under Hardware Limits)
+// ============================================================================
+
+fn collect_block_succs(block: &ParsedBlock, out: &mut Vec<String>) {
+    if let Some(term) = block.insts.last() {
+        match term {
+            ParsedInst::BrUncond { target } => out.push(target.clone()),
+            ParsedInst::BrCond {
+                true_target,
+                false_target,
+                ..
+            } => {
+                out.push(true_target.clone());
+                if false_target != true_target {
+                    out.push(false_target.clone());
+                }
+            }
+            ParsedInst::Switch {
+                default_target,
+                cases,
+                ..
+            } => {
+                out.push(default_target.clone());
+                for (_, t) in cases {
+                    if !out.contains(t) {
+                        out.push(t.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn rewrite_term_target(term: &mut ParsedInst, from: &str, to: &str) -> bool {
+    let mut changed = false;
+    match term {
+        ParsedInst::BrUncond { target } => {
+            if target == from {
+                *target = to.to_string();
+                changed = true;
+            }
+        }
+        ParsedInst::BrCond {
+            true_target,
+            false_target,
+            ..
+        } => {
+            if true_target == from {
+                *true_target = to.to_string();
+                changed = true;
+            }
+            if false_target == from {
+                *false_target = to.to_string();
+                changed = true;
+            }
+        }
+        ParsedInst::Switch {
+            default_target,
+            cases,
+            ..
+        } => {
+            if default_target == from {
+                *default_target = to.to_string();
+                changed = true;
+            }
+            for (_, t) in cases {
+                if t == from {
+                    *t = to.to_string();
+                    changed = true;
+                }
+            }
+        }
+        _ => {}
+    }
+    changed
+}
+
+/// Fold constant branches/switches, prune unreachable blocks, merge linear single-predecessor
+/// chains (`A -> B`), thread empty trampoline blocks (`br label %next`), and deduplicate
+/// trivial constant-return blocks before label assignment.
+fn simplify_cfg(func: &mut ParsedFunc) {
+    if func.blocks.len() <= 1 {
+        return;
+    }
+
+    for _round in 0..16 {
+        let mut changed = false;
+
+        // 1. Fold constant / degenerate terminators.
+        for b in &mut func.blocks {
+            let Some(term) = b.insts.last_mut() else {
+                continue;
+            };
+            match term {
+                ParsedInst::BrCond {
+                    cond,
+                    true_target,
+                    false_target,
+                } => {
+                    if true_target == false_target {
+                        let t = true_target.clone();
+                        *term = ParsedInst::BrUncond { target: t };
+                        changed = true;
+                    } else if let Val::Int(c) = cond {
+                        let t = if *c != 0 {
+                            true_target.clone()
+                        } else {
+                            false_target.clone()
+                        };
+                        *term = ParsedInst::BrUncond { target: t };
+                        changed = true;
+                    }
+                }
+                ParsedInst::Switch {
+                    val,
+                    default_target,
+                    cases,
+                    ..
+                } => {
+                    if let Val::Int(c) = *val {
+                        let target = cases
+                            .iter()
+                            .find(|(cv, _)| *cv == c)
+                            .map(|(_, t)| t.clone())
+                            .unwrap_or_else(|| default_target.clone());
+                        *term = ParsedInst::BrUncond { target };
+                        changed = true;
+                    } else {
+                        let before = cases.len();
+                        let def = default_target.clone();
+                        cases.retain(|(_, t)| t != &def);
+                        if cases.len() != before {
+                            changed = true;
+                        }
+                        if cases.is_empty() {
+                            *term = ParsedInst::BrUncond { target: def };
+                            changed = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Prune unreachable blocks via BFS from entry `blocks[0]`.
+        let label_to_idx: HashMap<String, usize> = func
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.label.clone(), i))
+            .collect();
+        let mut reachable = vec![false; func.blocks.len()];
+        let mut queue = Vec::new();
+        reachable[0] = true;
+        queue.push(0usize);
+        let mut qhead = 0usize;
+        let mut succs = Vec::new();
+        while qhead < queue.len() {
+            let bi = queue[qhead];
+            qhead += 1;
+            succs.clear();
+            collect_block_succs(&func.blocks[bi], &mut succs);
+            for s in &succs {
+                if let Some(&si) = label_to_idx.get(s.as_str()) {
+                    if !reachable[si] {
+                        reachable[si] = true;
+                        queue.push(si);
+                    }
+                }
+            }
+        }
+        if reachable.iter().any(|&r| !r) {
+            let mut keep_idx = 0usize;
+            func.blocks.retain(|_| {
+                let keep = reachable[keep_idx];
+                keep_idx += 1;
+                keep
+            });
+            changed = true;
+        }
+
+        // Build exact predecessor map from live CFG edges.
+        let mut preds: HashMap<String, Vec<String>> = HashMap::new();
+        for b in &func.blocks {
+            preds.entry(b.label.clone()).or_default();
+        }
+        for b in &func.blocks {
+            succs.clear();
+            collect_block_succs(b, &mut succs);
+            for s in &succs {
+                if let Some(pl) = preds.get_mut(s.as_str()) {
+                    if !pl.contains(&b.label) {
+                        pl.push(b.label.clone());
+                    }
+                }
+            }
+        }
+
+        // Prune stale PHI incoming entries and collapse trivial single-value PHIs.
+        let mut phi_repl: HashMap<String, Val> = HashMap::new();
+        for b in &mut func.blocks {
+            let live_preds = preds.get(&b.label).cloned().unwrap_or_default();
+            let mut new_insts = Vec::with_capacity(b.insts.len());
+            for inst in b.insts.drain(..) {
+                if let ParsedInst::Phi {
+                    dst,
+                    ty,
+                    mut incoming,
+                } = inst
+                {
+                    let before = incoming.len();
+                    incoming.retain(|(_, p)| live_preds.contains(p));
+                    if incoming.len() != before {
+                        changed = true;
+                    }
+                    // Deduplicate identical predecessor entries and check for single unique value.
+                    let mut unique_val: Option<Val> = None;
+                    let mut all_same = !incoming.is_empty();
+                    for (v, _) in &incoming {
+                        if matches!(v, Val::Local(n) if n == &dst) {
+                            continue;
+                        }
+                        match &unique_val {
+                            None => unique_val = Some(v.clone()),
+                            Some(prev) if prev == v => {}
+                            Some(_) => {
+                                all_same = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_same {
+                        if let Some(sv) = unique_val {
+                            phi_repl.insert(dst, sv);
+                            changed = true;
+                            continue;
+                        }
+                    }
+                    new_insts.push(ParsedInst::Phi { dst, ty, incoming });
+                } else {
+                    new_insts.push(inst);
+                }
+            }
+            b.insts = new_insts;
+        }
+        if !phi_repl.is_empty() {
+            for b in &mut func.blocks {
+                for inst in &mut b.insts {
+                    rewrite_inst_vals(inst, &phi_repl);
+                }
+            }
+        }
+
+        // 3. Merge linear single-predecessor chain `A -> B` (`A` ends with `BrUncond(B)`).
+        let entry_label = func.blocks[0].label.clone();
+        let mut merged_one = false;
+        for ai in 0..func.blocks.len() {
+            let target_b = match func.blocks[ai].insts.last() {
+                Some(ParsedInst::BrUncond { target }) => target.clone(),
+                _ => continue,
+            };
+            let label_a = func.blocks[ai].label.clone();
+            if target_b == entry_label || target_b == label_a {
+                continue;
+            }
+            let b_preds = preds.get(&target_b).map(|v| v.as_slice()).unwrap_or(&[]);
+            if b_preds.len() != 1 || b_preds[0] != label_a {
+                continue;
+            }
+            let Some(bi) = func.blocks.iter().position(|b| b.label == target_b) else {
+                continue;
+            };
+            let block_b = func.blocks.remove(bi);
+            let new_ai = if bi < ai { ai - 1 } else { ai };
+            func.blocks[new_ai].insts.pop(); // remove BrUncond(B)
+
+            // Resolve any remaining 1-pred PHIs in B before splicing.
+            let mut local_repl: HashMap<String, Val> = HashMap::new();
+            for inst in block_b.insts {
+                if let ParsedInst::Phi { dst, incoming, .. } = inst {
+                    if let Some((v, _)) = incoming.into_iter().next() {
+                        local_repl.insert(dst, v);
+                    }
+                } else {
+                    func.blocks[new_ai].insts.push(inst);
+                }
+            }
+            // Rewrite PHI predecessor references `B -> A` across the function.
+            for b in &mut func.blocks {
+                for inst in &mut b.insts {
+                    if !local_repl.is_empty() {
+                        rewrite_inst_vals(inst, &local_repl);
+                    }
+                    if let ParsedInst::Phi { incoming, .. } = inst {
+                        for (_, pred) in incoming {
+                            if *pred == target_b {
+                                *pred = label_a.clone();
+                            }
+                        }
+                    }
+                }
+            }
+            changed = true;
+            merged_one = true;
+            break;
+        }
+        if merged_one {
+            continue;
+        }
+
+        // 4. Thread empty jump-only trampoline blocks (`B` has only `[BrUncond(C)]`).
+        let mut threaded_one = false;
+        for bi in 1..func.blocks.len() {
+            if func.blocks[bi].insts.len() != 1 {
+                continue;
+            }
+            let target_c = match &func.blocks[bi].insts[0] {
+                ParsedInst::BrUncond { target } => target.clone(),
+                _ => continue,
+            };
+            let label_b = func.blocks[bi].label.clone();
+            if target_c == label_b {
+                continue;
+            }
+            let b_preds = preds.get(&label_b).cloned().unwrap_or_default();
+            if b_preds.is_empty() {
+                continue;
+            }
+            let Some(ci) = func.blocks.iter().position(|b| b.label == target_c) else {
+                continue;
+            };
+            // Verify threading every `P -> B` directly to `P -> C` causes no PHI conflict in `C`.
+            let mut safe = true;
+            for inst in &func.blocks[ci].insts {
+                if let ParsedInst::Phi { incoming, .. } = inst {
+                    if let Some((vb, _)) = incoming.iter().find(|(_, p)| p == &label_b) {
+                        for p in &b_preds {
+                            if let Some((vp, _)) = incoming.iter().find(|(_, pr)| pr == p) {
+                                if vp != vb {
+                                    safe = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !safe {
+                    break;
+                }
+            }
+            if !safe {
+                continue;
+            }
+
+            // Update PHIs in `C`: replace `(v_B, B)` with `(v_B, P)` for each pred `P` of `B`.
+            for inst in &mut func.blocks[ci].insts {
+                if let ParsedInst::Phi { incoming, .. } = inst {
+                    if let Some(pos) = incoming.iter().position(|(_, p)| p == &label_b) {
+                        let (vb, _) = incoming.remove(pos);
+                        for p in &b_preds {
+                            if !incoming.iter().any(|(_, pr)| pr == p) {
+                                incoming.push((vb.clone(), p.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+            // Rewrite every terminator target `B -> C`.
+            for b in &mut func.blocks {
+                if let Some(term) = b.insts.last_mut() {
+                    rewrite_term_target(term, &label_b, &target_c);
+                }
+            }
+            func.blocks.remove(bi);
+            changed = true;
+            threaded_one = true;
+            break;
+        }
+        if threaded_one {
+            continue;
+        }
+
+        // 5. Deduplicate identical trivial single-instruction `ret` / `unreachable` blocks.
+        let mut canonical_ret: HashMap<String, String> = HashMap::new();
+        let mut dup_redirects: Vec<(String, String)> = Vec::new();
+        for bi in 1..func.blocks.len() {
+            if func.blocks[bi].insts.len() != 1 {
+                continue;
+            }
+            let key = match &func.blocks[bi].insts[0] {
+                ParsedInst::Unreachable => Some("unreachable".to_string()),
+                ParsedInst::Ret { val: None } => Some("ret_void".to_string()),
+                ParsedInst::Ret {
+                    val: Some((ty, Val::Int(k))),
+                } => Some(format!("ret_int_{ty:?}_{k}")),
+                ParsedInst::Ret {
+                    val: Some((ty, Val::Undef)),
+                } => Some(format!("ret_undef_{ty:?}")),
+                _ => None,
+            };
+            if let Some(k) = key {
+                if let Some(canon) = canonical_ret.get(&k) {
+                    dup_redirects.push((func.blocks[bi].label.clone(), canon.clone()));
+                } else {
+                    canonical_ret.insert(k, func.blocks[bi].label.clone());
+                }
+            }
+        }
+        if !dup_redirects.is_empty() {
+            let dead_set: HashSet<String> =
+                dup_redirects.iter().map(|(from, _)| from.clone()).collect();
+            for b in &mut func.blocks {
+                if let Some(term) = b.insts.last_mut() {
+                    for (from, to) in &dup_redirects {
+                        rewrite_term_target(term, from, to);
+                    }
+                }
+            }
+            func.blocks.retain(|b| !dead_set.contains(&b.label));
+            changed = true;
+        }
+
+        if !changed {
+            break;
+        }
+    }
+}
+
+// ============================================================================
 // 4. Alloca SROA Analysis
 // ============================================================================
 
 struct SroaPlan {
     /// SSA pointer value name -> `(root_alloca_name, byte_offset)`.
     ptr_map: HashMap<String, (String, i64)>,
-    /// Promoted `(root_alloca_name, byte_offset)` -> `(slot_vreg, slot_width_bits)`.
+    /// Promoted `(root_alloca_name, byte_offset)` -> `slot_vreg`.
     slot_vregs: HashMap<(String, i64), u16>,
+    /// Promoted `(root_alloca_name, byte_offset)` -> `slot_size_bytes`.
+    slot_sizes: HashMap<(String, i64), u64>,
 }
 
 fn eval_const_gep_offset(
@@ -2585,6 +3599,7 @@ fn analyze_sroa(
         return Ok(SroaPlan {
             ptr_map,
             slot_vregs: HashMap::new(),
+            slot_sizes: HashMap::new(),
         });
     }
 
@@ -2642,6 +3657,12 @@ fn analyze_sroa(
 
     // Inspect every use of every alloca-derived pointer and collect accessed scalar slots.
     let mut slot_access_sizes: HashMap<(String, i64), u64> = HashMap::new();
+    // Deferred validation for constant-length memset/memcpy/memmove on alloca pointers:
+    // (root, start_off, len, require_full_coverage)
+    let mut alloca_mem_ranges: Vec<(String, i64, i64, bool)> = Vec::new();
+    // Deferred validation for alloca-to-alloca memcpy: (dst_root, dst_off, src_root, src_off, len)
+    let mut alloca_pair_copies: Vec<(String, i64, String, i64, i64)> = Vec::new();
+
     let mark_if_alloca_ptr = |v: &Val,
                               ptr_map: &HashMap<String, (String, i64)>,
                               escaped: &mut HashSet<String>| {
@@ -2682,11 +3703,24 @@ fn analyze_sroa(
                     ..
                 } if ptr_map.contains_key(p) => {
                     let (root, off) = ptr_map.get(p).unwrap().clone();
-                    if !ty.is_scalar_value() {
+                    if ty.is_scalar_value() {
+                        if let Ok((sz, _)) = type_size_align(ty, structs, 0) {
+                            let prev = slot_access_sizes.entry((root, off)).or_insert(sz);
+                            *prev = (*prev).max(sz);
+                        }
+                    } else if let Ok(lane_offs) = agg_lane_byte_offsets(ty, structs) {
+                        for (loff, lty) in lane_offs {
+                            if let Ok((sz, _)) = type_size_align(&lty, structs, 0) {
+                                let prev = slot_access_sizes
+                                    .entry((root.clone(), off + loff as i64))
+                                    .or_insert(sz);
+                                *prev = (*prev).max(sz);
+                            } else {
+                                escaped.insert(root.clone());
+                            }
+                        }
+                    } else {
                         escaped.insert(root);
-                    } else if let Ok((sz, _)) = type_size_align(ty, structs, 0) {
-                        let prev = slot_access_sizes.entry((root, off)).or_insert(sz);
-                        *prev = (*prev).max(sz);
                     }
                 }
                 ParsedInst::Store {
@@ -2694,16 +3728,108 @@ fn analyze_sroa(
                     val,
                     ptr: Val::Local(p),
                 } if ptr_map.contains_key(p) => {
-                    mark_if_alloca_ptr(val, &ptr_map, &mut escaped);
+                    visit_val_rec(val, &mut |v| mark_if_alloca_ptr(v, &ptr_map, &mut escaped));
                     let (root, off) = ptr_map.get(p).unwrap().clone();
-                    if !ty.is_scalar_value() {
+                    if ty.is_scalar_value() {
+                        if let Ok((sz, _)) = type_size_align(ty, structs, 0) {
+                            let prev = slot_access_sizes.entry((root, off)).or_insert(sz);
+                            *prev = (*prev).max(sz);
+                        }
+                    } else if let Ok(lane_offs) = agg_lane_byte_offsets(ty, structs) {
+                        for (loff, lty) in lane_offs {
+                            if let Ok((sz, _)) = type_size_align(&lty, structs, 0) {
+                                let prev = slot_access_sizes
+                                    .entry((root.clone(), off + loff as i64))
+                                    .or_insert(sz);
+                                *prev = (*prev).max(sz);
+                            } else {
+                                escaped.insert(root.clone());
+                            }
+                        }
+                    } else {
                         escaped.insert(root);
-                    } else if let Ok((sz, _)) = type_size_align(ty, structs, 0) {
-                        let prev = slot_access_sizes.entry((root, off)).or_insert(sz);
-                        *prev = (*prev).max(sz);
                     }
                 }
                 ParsedInst::Call { callee, .. } if is_ignorable_intrinsic(callee) => {}
+                ParsedInst::Call { callee, args, .. }
+                    if is_memset_intrinsic(callee) && args.len() >= 3 =>
+                {
+                    visit_val_rec(&args[1].1, &mut |v| {
+                        mark_if_alloca_ptr(v, &ptr_map, &mut escaped)
+                    });
+                    visit_val_rec(&args[2].1, &mut |v| {
+                        mark_if_alloca_ptr(v, &ptr_map, &mut escaped)
+                    });
+                    if let Val::Local(dp) = &args[0].1 {
+                        if let Some((root, off)) = ptr_map.get(dp).cloned() {
+                            if let Val::Int(len) = args[2].1 {
+                                if (0..=4096).contains(&len) {
+                                    alloca_mem_ranges.push((root, off, len as i64, false));
+                                } else {
+                                    escaped.insert(root);
+                                }
+                            } else {
+                                escaped.insert(root);
+                            }
+                        }
+                    }
+                }
+                ParsedInst::Call { callee, args, .. }
+                    if (is_memcpy_intrinsic(callee) || is_memmove_intrinsic(callee))
+                        && args.len() >= 3 =>
+                {
+                    visit_val_rec(&args[2].1, &mut |v| {
+                        mark_if_alloca_ptr(v, &ptr_map, &mut escaped)
+                    });
+                    let dst_a = match &args[0].1 {
+                        Val::Local(p) => ptr_map.get(p).cloned(),
+                        _ => None,
+                    };
+                    let src_a = match &args[1].1 {
+                        Val::Local(p) => ptr_map.get(p).cloned(),
+                        _ => None,
+                    };
+                    match (dst_a, src_a) {
+                        (None, None) => {}
+                        (Some((dr, doff)), None) => {
+                            if let Val::Int(len) = args[2].1 {
+                                if (0..=4096).contains(&len) {
+                                    alloca_mem_ranges.push((dr, doff, len as i64, false));
+                                } else {
+                                    escaped.insert(dr);
+                                }
+                            } else {
+                                escaped.insert(dr);
+                            }
+                        }
+                        (None, Some((sr, soff))) => {
+                            if let Val::Int(len) = args[2].1 {
+                                if (0..=256).contains(&len) {
+                                    alloca_mem_ranges.push((sr, soff, len as i64, true));
+                                } else {
+                                    escaped.insert(sr);
+                                }
+                            } else {
+                                escaped.insert(sr);
+                            }
+                        }
+                        (Some((dr, doff)), Some((sr, soff))) => {
+                            if let Val::Int(len) = args[2].1 {
+                                if (0..=256).contains(&len) {
+                                    alloca_mem_ranges.push((dr.clone(), doff, len as i64, false));
+                                    alloca_mem_ranges.push((sr.clone(), soff, len as i64, false));
+                                    alloca_pair_copies.push((dr, doff, sr, soff, len as i64));
+                                } else {
+                                    escaped.insert(dr);
+                                    escaped.insert(sr);
+                                }
+                            } else {
+                                escaped.insert(dr);
+                                escaped.insert(sr);
+                            }
+                        }
+                    }
+                }
                 other => visit_inst_vals(other, &mut |v| {
                     mark_if_alloca_ptr(v, &ptr_map, &mut escaped);
                 }),
@@ -2716,13 +3842,57 @@ fn analyze_sroa(
     for ((root, off), sz) in &slot_access_sizes {
         by_root.entry(root.clone()).or_default().push((*off, *sz));
     }
-    for (root, mut ranges) in by_root {
+    for (root, ranges) in &mut by_root {
         ranges.sort_by_key(|&(o, _)| o);
         for w in ranges.windows(2) {
             let (o1, s1) = w[0];
             let (o2, _) = w[1];
             if o1 + (s1 as i64) > o2 {
                 escaped.insert(root.clone());
+                break;
+            }
+        }
+    }
+
+    // Validate deferred memset/memcpy ranges against accessed SROA slots:
+    // - Never allow a range to partially split an accessed slot.
+    // - If `require_full_coverage` (copying alloca -> external memory), every byte in
+    //   `[start, start + len)` must be covered by SROA slots so no unwritten bytes escape.
+    for (root, start, len, req_full) in &alloca_mem_ranges {
+        let end = start.saturating_add(*len);
+        let slots = by_root.get(root).map(|v| v.as_slice()).unwrap_or(&[]);
+        let mut covered = 0i64;
+        for &(off, sz) in slots {
+            let send = off + (sz as i64);
+            if send <= *start || off >= end {
+                continue;
+            }
+            if off < *start || send > end {
+                escaped.insert(root.clone());
+                break;
+            }
+            covered += sz as i64;
+        }
+        if *req_full && covered != *len {
+            escaped.insert(root.clone());
+        }
+    }
+
+    // Validate alloca-to-alloca copies: every destination slot inside `[doff, doff + len)`
+    // must have an identically sized source slot at the matching relative offset.
+    for (dr, doff, sr, soff, len) in &alloca_pair_copies {
+        let dend = doff.saturating_add(*len);
+        let dslots = by_root.get(dr).map(|v| v.as_slice()).unwrap_or(&[]);
+        for &(off, sz) in dslots {
+            let send = off + (sz as i64);
+            if send <= *doff || off >= dend {
+                continue;
+            }
+            let rel = off - *doff;
+            let expected_s = soff + rel;
+            if slot_access_sizes.get(&(sr.clone(), expected_s)) != Some(&sz) {
+                escaped.insert(dr.clone());
+                escaped.insert(sr.clone());
                 break;
             }
         }
@@ -2738,7 +3908,7 @@ fn analyze_sroa(
     }
 
     // Allocate a dedicated scalar vreg for each accessed `(root, off)` slot in deterministic order.
-    let mut slot_keys: Vec<(String, i64)> = slot_access_sizes.into_keys().collect();
+    let mut slot_keys: Vec<(String, i64)> = slot_access_sizes.keys().cloned().collect();
     slot_keys.sort();
     let mut slot_vregs = HashMap::new();
     for key in slot_keys {
@@ -2752,6 +3922,7 @@ fn analyze_sroa(
     Ok(SroaPlan {
         ptr_map,
         slot_vregs,
+        slot_sizes: slot_access_sizes,
     })
 }
 
@@ -2768,6 +3939,21 @@ fn is_ignorable_intrinsic(name: &str) -> bool {
         || name.starts_with("llvm.experimental.noalias.")
         || name == "llvm.assume"
         || name == "llvm.donothing"
+        || name == "llvm.prefetch"
+        || name.starts_with("llvm.prefetch.")
+        || name == "llvm.sideeffect"
+}
+
+fn is_memcpy_intrinsic(name: &str) -> bool {
+    name.starts_with("llvm.memcpy.")
+}
+
+fn is_memmove_intrinsic(name: &str) -> bool {
+    name.starts_with("llvm.memmove.")
+}
+
+fn is_memset_intrinsic(name: &str) -> bool {
+    name.starts_with("llvm.memset.")
 }
 
 struct LoweredFuncDraft {
@@ -2864,6 +4050,39 @@ fn lower_module(parsed: &ParsedModule) -> Result<(IrModule, LlvmImportReport), S
     Ok((ir_mod, report))
 }
 
+#[derive(Debug, Clone)]
+enum PhiCopyEntry {
+    Scalar(u16, Val, LlvmType),
+    Agg(Vec<u16>, Val, LlvmType),
+}
+
+impl PhiCopyEntry {
+    fn dst_regs(&self) -> &[u16] {
+        match self {
+            PhiCopyEntry::Scalar(r, _, _) => std::slice::from_ref(r),
+            PhiCopyEntry::Agg(rs, _, _) => rs.as_slice(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverflowOp {
+    UAdd,
+    USub,
+    SAdd,
+    SSub,
+    UMul,
+    SMul,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoundMode {
+    Trunc,
+    Floor,
+    Ceil,
+    Round,
+}
+
 struct FnEmitter<'a> {
     structs: &'a HashMap<String, LlvmType>,
     defined_names: &'a HashSet<String>,
@@ -2871,10 +4090,13 @@ struct FnEmitter<'a> {
     call_sites: Vec<(usize, String)>,
     next_reg: u16,
     ssa_vreg: HashMap<String, u16>,
+    ssa_agg_vregs: HashMap<String, Vec<u16>>,
+    sret_vreg: Option<u16>,
     sroa: SroaPlan,
     label_ids: HashMap<String, i64>,
     next_label: usize,
     branch_count: usize,
+    mem_loop_counter: usize,
 }
 
 impl<'a> FnEmitter<'a> {
@@ -2948,6 +4170,75 @@ impl<'a> FnEmitter<'a> {
             Val::Float(f) => self.emit_const(f.to_bits() as i64),
             Val::Undef => self.emit_const(0),
             Val::Global(g) => Err(format!("unsupported global symbol reference @{g}")),
+            Val::Vector(_) | Val::Splat(_, _) | Val::Struct(_) => {
+                Err(format!("expected scalar value for type `{ty:?}`"))
+            }
+        }
+    }
+
+    fn materialize_agg_val(&mut self, val: &Val, ty: &LlvmType) -> Result<Vec<u16>, String> {
+        let lanes = agg_lane_types(ty, self.structs)
+            .ok_or_else(|| format!("unsupported aggregate/vector type `{ty:?}`"))?;
+        match val {
+            Val::Local(name) => self
+                .ssa_agg_vregs
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("undefined aggregate SSA value `%{name}`")),
+            Val::Undef => {
+                let mut out = Vec::with_capacity(lanes.len());
+                for _ in &lanes {
+                    out.push(self.emit_const(0)?);
+                }
+                Ok(out)
+            }
+            Val::Int(n) => {
+                if *ty == LlvmType::Int(128) {
+                    let lo = self.emit_const(*n as i64)?;
+                    let hi = self.emit_const((*n >> 64) as i64)?;
+                    return Ok(vec![lo, hi]);
+                }
+                if *n == 0 {
+                    let mut out = Vec::with_capacity(lanes.len());
+                    for _ in &lanes {
+                        out.push(self.emit_const(0)?);
+                    }
+                    Ok(out)
+                } else {
+                    Err(format!("non-zero integer literal for aggregate `{ty:?}`"))
+                }
+            }
+            Val::Float(f) if *f == 0.0 => {
+                let mut out = Vec::with_capacity(lanes.len());
+                for _ in &lanes {
+                    out.push(self.emit_const(0)?);
+                }
+                Ok(out)
+            }
+            Val::Splat(sty, sval) => {
+                let r = self.materialize_val(sval, sty)?;
+                Ok(vec![r; lanes.len()])
+            }
+            Val::Vector(elems) | Val::Struct(elems) => {
+                let mut out = Vec::with_capacity(lanes.len());
+                for (ety, eval) in elems {
+                    if ety.is_scalar_value() {
+                        out.push(self.materialize_val(eval, ety)?);
+                    } else {
+                        out.extend(self.materialize_agg_val(eval, ety)?);
+                    }
+                }
+                if out.len() != lanes.len() {
+                    return Err(format!(
+                        "aggregate literal lane count {} != expected {}",
+                        out.len(),
+                        lanes.len()
+                    ));
+                }
+                Ok(out)
+            }
+            Val::Global(g) => Err(format!("unsupported global symbol reference @{g}")),
+            Val::Float(_) => Err(format!("unexpected float literal for aggregate `{ty:?}`")),
         }
     }
 
@@ -3324,34 +4615,1131 @@ impl<'a> FnEmitter<'a> {
         }
     }
 
-    fn emit_parallel_phi_copies(&mut self, copies: &[(u16, Val, LlvmType)]) -> Result<(), String> {
+    /// Branchless SWAR bit reversal for any integer width `1..=64`.
+    fn emit_bitreverse(&mut self, dst: u16, x: u16, width: u32) -> Result<(), String> {
+        if width == 0 || width > 64 {
+            return Err(format!("unsupported bitreverse width i{width}"));
+        }
+        let mut cur = self.zext_width(x, width)?;
+        // Swap odd/even bits, 2-bit pairs, 4-bit nibbles, then byte-swap 64 bits.
+        for &(shift, mask) in &[
+            (1i64, 0x5555_5555_5555_5555u64 as i64),
+            (2i64, 0x3333_3333_3333_3333u64 as i64),
+            (4i64, 0x0F0F_0F0F_0F0F_0F0Fu64 as i64),
+        ] {
+            let sh = self.emit_const(shift)?;
+            let m = self.emit_const(mask)?;
+            let a = self.alloc_reg()?;
+            self.emit(IrOp::BitAnd, a, cur, m, 0);
+            let a_sh = self.alloc_reg()?;
+            self.emit(IrOp::Shl, a_sh, a, sh, 0);
+            let b_sh = self.alloc_reg()?;
+            self.emit_lshr(b_sh, cur, sh, 64)?;
+            let b = self.alloc_reg()?;
+            self.emit(IrOp::BitAnd, b, b_sh, m, 0);
+            let next = self.alloc_reg()?;
+            self.emit(IrOp::BitOr, next, a_sh, b, 0);
+            cur = next;
+        }
+        if width == 64 {
+            self.emit_bswap(dst, cur, 64)
+        } else {
+            let rev64 = self.alloc_reg()?;
+            self.emit_bswap(rev64, cur, 64)?;
+            let sh = self.emit_const((64 - width) as i64)?;
+            self.emit_lshr(dst, rev64, sh, 64)
+        }
+    }
+
+    /// Branchless saturating arithmetic (`uadd.sat`, `usub.sat`, `sadd.sat`, `ssub.sat`).
+    fn emit_sat_op(
+        &mut self,
+        dst: u16,
+        callee: &str,
+        a: u16,
+        b: u16,
+        width: u32,
+    ) -> Result<(), String> {
+        if width == 0 || width > 64 {
+            return Err(format!("unsupported saturating width i{width}"));
+        }
+        if callee.starts_with("llvm.uadd.sat.") {
+            if width < 64 {
+                let za = self.zext_width(a, width)?;
+                let zb = self.zext_width(b, width)?;
+                let sum = self.alloc_reg()?;
+                self.emit(IrOp::Add, sum, za, zb, 0);
+                let max_u = self.emit_const(((1u64 << width) - 1) as i64)?;
+                let ov = self.alloc_reg()?;
+                self.emit(IrOp::CmpGt, ov, sum, max_u, 0);
+                self.emit_select_bits(dst, ov, max_u, sum)
+            } else {
+                let sum = self.alloc_reg()?;
+                self.emit(IrOp::Add, sum, a, b, 0);
+                let ov = self.alloc_reg()?;
+                self.emit_cmp_u64(ov, IrOp::CmpLt, sum, a)?;
+                let max_u = self.emit_const(-1)?;
+                self.emit_select_bits(dst, ov, max_u, sum)
+            }
+        } else if callee.starts_with("llvm.usub.sat.") {
+            if width < 64 {
+                let za = self.zext_width(a, width)?;
+                let zb = self.zext_width(b, width)?;
+                let diff = self.alloc_reg()?;
+                self.emit(IrOp::Sub, diff, za, zb, 0);
+                let ok = self.alloc_reg()?;
+                self.emit(IrOp::CmpGe, ok, za, zb, 0);
+                let zero = self.emit_const(0)?;
+                self.emit_select_bits(dst, ok, diff, zero)
+            } else {
+                let diff = self.alloc_reg()?;
+                self.emit(IrOp::Sub, diff, a, b, 0);
+                let ok = self.alloc_reg()?;
+                self.emit_cmp_u64(ok, IrOp::CmpGe, a, b)?;
+                let zero = self.emit_const(0)?;
+                self.emit_select_bits(dst, ok, diff, zero)
+            }
+        } else if callee.starts_with("llvm.sadd.sat.") || callee.starts_with("llvm.ssub.sat.") {
+            let is_add = callee.starts_with("llvm.sadd.sat.");
+            if width < 64 {
+                let sa = self.sext_width(a, width)?;
+                let sb = self.sext_width(b, width)?;
+                let raw = self.alloc_reg()?;
+                self.emit(if is_add { IrOp::Add } else { IrOp::Sub }, raw, sa, sb, 0);
+                let max_s = self.emit_const(((1i64) << (width - 1)) - 1)?;
+                let min_s = self.emit_const(-((1i64) << (width - 1)))?;
+                let hi_ov = self.alloc_reg()?;
+                self.emit(IrOp::CmpGt, hi_ov, raw, max_s, 0);
+                let clamped1 = self.alloc_reg()?;
+                self.emit_select_bits(clamped1, hi_ov, max_s, raw)?;
+                let lo_ov = self.alloc_reg()?;
+                self.emit(IrOp::CmpLt, lo_ov, clamped1, min_s, 0);
+                let clamped2 = self.alloc_reg()?;
+                self.emit_select_bits(clamped2, lo_ov, min_s, clamped1)?;
+                let masked = self.zext_width(clamped2, width)?;
+                self.emit(IrOp::Copy, dst, masked, 0, 0);
+                Ok(())
+            } else {
+                let raw = self.alloc_reg()?;
+                self.emit(if is_add { IrOp::Add } else { IrOp::Sub }, raw, a, b, 0);
+                let ov_bits = if is_add {
+                    let t1 = self.alloc_reg()?;
+                    self.emit(IrOp::BitXor, t1, a, raw, 0);
+                    let t2 = self.alloc_reg()?;
+                    self.emit(IrOp::BitXor, t2, b, raw, 0);
+                    let t3 = self.alloc_reg()?;
+                    self.emit(IrOp::BitAnd, t3, t1, t2, 0);
+                    t3
+                } else {
+                    let t1 = self.alloc_reg()?;
+                    self.emit(IrOp::BitXor, t1, a, b, 0);
+                    let t2 = self.alloc_reg()?;
+                    self.emit(IrOp::BitXor, t2, a, raw, 0);
+                    let t3 = self.alloc_reg()?;
+                    self.emit(IrOp::BitAnd, t3, t1, t2, 0);
+                    t3
+                };
+                let zero = self.emit_const(0)?;
+                let ov = self.alloc_reg()?;
+                self.emit(IrOp::CmpLt, ov, ov_bits, zero, 0);
+                let c63 = self.emit_const(63)?;
+                let a_sign = self.alloc_reg()?;
+                self.emit(IrOp::Shr, a_sign, a, c63, 0);
+                let imax = self.emit_const(i64::MAX)?;
+                let sat = self.alloc_reg()?;
+                self.emit(IrOp::BitXor, sat, a_sign, imax, 0);
+                self.emit_select_bits(dst, ov, sat, raw)
+            }
+        } else {
+            Err(format!("unsupported saturating op `{callee}`"))
+        }
+    }
+
+    /// Compute unsigned 64x64 -> high 64 bits (`umul_hi(a, b)`) branchlessly using 32-bit halves.
+    fn emit_umul_hi_u64(&mut self, dst_hi: u16, a: u16, b: u16) -> Result<(), String> {
+        let mask32 = self.emit_const(0xFFFF_FFFF)?;
+        let c32 = self.emit_const(32)?;
+        let a_lo = self.alloc_reg()?;
+        self.emit(IrOp::BitAnd, a_lo, a, mask32, 0);
+        let a_hi = self.alloc_reg()?;
+        self.emit_lshr(a_hi, a, c32, 64)?;
+        let b_lo = self.alloc_reg()?;
+        self.emit(IrOp::BitAnd, b_lo, b, mask32, 0);
+        let b_hi = self.alloc_reg()?;
+        self.emit_lshr(b_hi, b, c32, 64)?;
+
+        let p0 = self.alloc_reg()?;
+        self.emit(IrOp::Mul, p0, a_lo, b_lo, 0);
+        let p0_hi = self.alloc_reg()?;
+        self.emit_lshr(p0_hi, p0, c32, 64)?;
+
+        let p1 = self.alloc_reg()?;
+        self.emit(IrOp::Mul, p1, a_lo, b_hi, 0);
+        let t1 = self.alloc_reg()?;
+        self.emit(IrOp::Add, t1, p1, p0_hi, 0);
+        let t1_lo = self.alloc_reg()?;
+        self.emit(IrOp::BitAnd, t1_lo, t1, mask32, 0);
+        let t1_hi = self.alloc_reg()?;
+        self.emit_lshr(t1_hi, t1, c32, 64)?;
+
+        let p2 = self.alloc_reg()?;
+        self.emit(IrOp::Mul, p2, a_hi, b_lo, 0);
+        let t2 = self.alloc_reg()?;
+        self.emit(IrOp::Add, t2, p2, t1_lo, 0);
+        let t2_hi = self.alloc_reg()?;
+        self.emit_lshr(t2_hi, t2, c32, 64)?;
+
+        let p3 = self.alloc_reg()?;
+        self.emit(IrOp::Mul, p3, a_hi, b_hi, 0);
+        let s1 = self.alloc_reg()?;
+        self.emit(IrOp::Add, s1, p3, t1_hi, 0);
+        self.emit(IrOp::Add, dst_hi, s1, t2_hi, 0);
+        Ok(())
+    }
+
+    /// Branchless overflow-checked arithmetic `{iN, i1}`.
+    fn emit_overflow_op(
+        &mut self,
+        op: OverflowOp,
+        dst_val: u16,
+        dst_ov: u16,
+        a: u16,
+        b: u16,
+        width: u32,
+    ) -> Result<(), String> {
+        if width == 0 || width > 64 {
+            return Err(format!("unsupported overflow-op width i{width}"));
+        }
+        match op {
+            OverflowOp::UAdd => {
+                if width < 64 {
+                    let za = self.zext_width(a, width)?;
+                    let zb = self.zext_width(b, width)?;
+                    let raw = self.alloc_reg()?;
+                    self.emit(IrOp::Add, raw, za, zb, 0);
+                    let res = self.zext_width(raw, width)?;
+                    self.emit(IrOp::Copy, dst_val, res, 0, 0);
+                    self.emit(IrOp::CmpNe, dst_ov, raw, res, 0);
+                } else {
+                    self.emit(IrOp::Add, dst_val, a, b, 0);
+                    self.emit_cmp_u64(dst_ov, IrOp::CmpLt, dst_val, a)?;
+                }
+            }
+            OverflowOp::USub => {
+                if width < 64 {
+                    let za = self.zext_width(a, width)?;
+                    let zb = self.zext_width(b, width)?;
+                    let raw = self.alloc_reg()?;
+                    self.emit(IrOp::Sub, raw, za, zb, 0);
+                    let res = self.zext_width(raw, width)?;
+                    self.emit(IrOp::Copy, dst_val, res, 0, 0);
+                    self.emit(IrOp::CmpLt, dst_ov, za, zb, 0);
+                } else {
+                    self.emit(IrOp::Sub, dst_val, a, b, 0);
+                    self.emit_cmp_u64(dst_ov, IrOp::CmpLt, a, b)?;
+                }
+            }
+            OverflowOp::SAdd => {
+                if width < 64 {
+                    let sa = self.sext_width(a, width)?;
+                    let sb = self.sext_width(b, width)?;
+                    let raw = self.alloc_reg()?;
+                    self.emit(IrOp::Add, raw, sa, sb, 0);
+                    let res = self.zext_width(raw, width)?;
+                    let sres = self.sext_width(res, width)?;
+                    self.emit(IrOp::Copy, dst_val, res, 0, 0);
+                    self.emit(IrOp::CmpNe, dst_ov, sres, raw, 0);
+                } else {
+                    self.emit(IrOp::Add, dst_val, a, b, 0);
+                    let t1 = self.alloc_reg()?;
+                    self.emit(IrOp::BitXor, t1, a, dst_val, 0);
+                    let t2 = self.alloc_reg()?;
+                    self.emit(IrOp::BitXor, t2, b, dst_val, 0);
+                    let t3 = self.alloc_reg()?;
+                    self.emit(IrOp::BitAnd, t3, t1, t2, 0);
+                    let zero = self.emit_const(0)?;
+                    self.emit(IrOp::CmpLt, dst_ov, t3, zero, 0);
+                }
+            }
+            OverflowOp::SSub => {
+                if width < 64 {
+                    let sa = self.sext_width(a, width)?;
+                    let sb = self.sext_width(b, width)?;
+                    let raw = self.alloc_reg()?;
+                    self.emit(IrOp::Sub, raw, sa, sb, 0);
+                    let res = self.zext_width(raw, width)?;
+                    let sres = self.sext_width(res, width)?;
+                    self.emit(IrOp::Copy, dst_val, res, 0, 0);
+                    self.emit(IrOp::CmpNe, dst_ov, sres, raw, 0);
+                } else {
+                    self.emit(IrOp::Sub, dst_val, a, b, 0);
+                    let t1 = self.alloc_reg()?;
+                    self.emit(IrOp::BitXor, t1, a, b, 0);
+                    let t2 = self.alloc_reg()?;
+                    self.emit(IrOp::BitXor, t2, a, dst_val, 0);
+                    let t3 = self.alloc_reg()?;
+                    self.emit(IrOp::BitAnd, t3, t1, t2, 0);
+                    let zero = self.emit_const(0)?;
+                    self.emit(IrOp::CmpLt, dst_ov, t3, zero, 0);
+                }
+            }
+            OverflowOp::UMul => {
+                if width <= 32 {
+                    let za = self.zext_width(a, width)?;
+                    let zb = self.zext_width(b, width)?;
+                    let raw = self.alloc_reg()?;
+                    self.emit(IrOp::Mul, raw, za, zb, 0);
+                    let res = self.zext_width(raw, width)?;
+                    self.emit(IrOp::Copy, dst_val, res, 0, 0);
+                    self.emit(IrOp::CmpNe, dst_ov, raw, res, 0);
+                } else if width < 64 {
+                    let za = self.zext_width(a, width)?;
+                    let zb = self.zext_width(b, width)?;
+                    let raw = self.alloc_reg()?;
+                    self.emit(IrOp::Mul, raw, za, zb, 0);
+                    let res = self.zext_width(raw, width)?;
+                    self.emit(IrOp::Copy, dst_val, res, 0, 0);
+                    let hi = self.alloc_reg()?;
+                    self.emit_umul_hi_u64(hi, za, zb)?;
+                    let zero = self.emit_const(0)?;
+                    let hi_nz = self.alloc_reg()?;
+                    self.emit(IrOp::CmpNe, hi_nz, hi, zero, 0);
+                    let lo_ov = self.alloc_reg()?;
+                    self.emit(IrOp::CmpNe, lo_ov, raw, res, 0);
+                    self.emit(IrOp::BitOr, dst_ov, hi_nz, lo_ov, 0);
+                } else {
+                    self.emit(IrOp::Mul, dst_val, a, b, 0);
+                    let hi = self.alloc_reg()?;
+                    self.emit_umul_hi_u64(hi, a, b)?;
+                    let zero = self.emit_const(0)?;
+                    self.emit(IrOp::CmpNe, dst_ov, hi, zero, 0);
+                }
+            }
+            OverflowOp::SMul => {
+                if width <= 32 {
+                    let sa = self.sext_width(a, width)?;
+                    let sb = self.sext_width(b, width)?;
+                    let raw = self.alloc_reg()?;
+                    self.emit(IrOp::Mul, raw, sa, sb, 0);
+                    let res = self.zext_width(raw, width)?;
+                    let sres = self.sext_width(res, width)?;
+                    self.emit(IrOp::Copy, dst_val, res, 0, 0);
+                    self.emit(IrOp::CmpNe, dst_ov, sres, raw, 0);
+                } else {
+                    let sa = self.sext_width(a, width)?;
+                    let sb = self.sext_width(b, width)?;
+                    let raw = self.alloc_reg()?;
+                    self.emit(IrOp::Mul, raw, sa, sb, 0);
+                    let res = self.zext_width(raw, width)?;
+                    self.emit(IrOp::Copy, dst_val, res, 0, 0);
+
+                    let zero = self.emit_const(0)?;
+                    let neg_a = self.alloc_reg()?;
+                    self.emit(IrOp::CmpLt, neg_a, sa, zero, 0);
+                    let neg_b = self.alloc_reg()?;
+                    self.emit(IrOp::CmpLt, neg_b, sb, zero, 0);
+                    let neg_res = self.alloc_reg()?;
+                    self.emit(IrOp::BitXor, neg_res, neg_a, neg_b, 0);
+
+                    let na = self.alloc_reg()?;
+                    self.emit(IrOp::Neg, na, sa, 0, 0);
+                    let ua = self.alloc_reg()?;
+                    self.emit_select_bits(ua, neg_a, na, sa)?;
+
+                    let nb = self.alloc_reg()?;
+                    self.emit(IrOp::Neg, nb, sb, 0, 0);
+                    let ub = self.alloc_reg()?;
+                    self.emit_select_bits(ub, neg_b, nb, sb)?;
+
+                    let hi = self.alloc_reg()?;
+                    self.emit_umul_hi_u64(hi, ua, ub)?;
+                    let lo = self.alloc_reg()?;
+                    self.emit(IrOp::Mul, lo, ua, ub, 0);
+
+                    let hi_nz = self.alloc_reg()?;
+                    self.emit(IrOp::CmpNe, hi_nz, hi, zero, 0);
+
+                    // Signed limit: positive product <= (2^(w-1) - 1); negative product <= 2^(w-1).
+                    let limit_pos = self.emit_const(((1u64 << (width - 1)) - 1) as i64)?;
+                    let limit_neg = self.emit_const((1u64 << (width - 1)) as i64)?;
+                    let limit = self.alloc_reg()?;
+                    self.emit_select_bits(limit, neg_res, limit_neg, limit_pos)?;
+                    let lo_ov = self.alloc_reg()?;
+                    self.emit_cmp_u64(lo_ov, IrOp::CmpGt, lo, limit)?;
+                    self.emit(IrOp::BitOr, dst_ov, hi_nz, lo_ov, 0);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Branchless IEEE-754 f64 `trunc` / `floor` / `ceil` / `round`.
+    fn emit_f64_round_op(&mut self, dst: u16, x: u16, mode: RoundMode) -> Result<(), String> {
+        let abs_mask = self.emit_const(0x7FFF_FFFF_FFFF_FFFF)?;
+        let sign_mask = self.emit_const(i64::MIN)?;
+        let two52 = self.emit_const((4503599627370496.0f64).to_bits() as i64)?;
+        let one_f = self.emit_const((1.0f64).to_bits() as i64)?;
+        let zero_f = self.emit_const(0)?;
+
+        let ax = self.alloc_reg()?;
+        self.emit(IrOp::BitAnd, ax, x, abs_mask, 0);
+        let in_range = self.alloc_reg()?;
+        self.emit(IrOp::FCmpLt64, in_range, ax, two52, 0);
+
+        let sx = self.alloc_reg()?;
+        self.emit(IrOp::BitAnd, sx, x, sign_mask, 0);
+
+        let src_for_trunc = if mode == RoundMode::Round {
+            let half_f = self.emit_const((0.5f64).to_bits() as i64)?;
+            let shalf = self.alloc_reg()?;
+            self.emit(IrOp::BitOr, shalf, half_f, sx, 0);
+            let shifted = self.alloc_reg()?;
+            self.emit(IrOp::FAdd64, shifted, x, shalf, 0);
+            shifted
+        } else {
+            x
+        };
+
+        let ti = self.alloc_reg()?;
+        self.emit(IrOp::F64ToI64, ti, src_for_trunc, 0, 0);
+        let tf = self.alloc_reg()?;
+        self.emit(IrOp::I64ToF64, tf, ti, 0, 0);
+        // Preserve sign of -0.0.
+        let tf_mag = self.alloc_reg()?;
+        self.emit(IrOp::BitAnd, tf_mag, tf, abs_mask, 0);
+        let trunc_v = self.alloc_reg()?;
+        self.emit(IrOp::BitOr, trunc_v, tf_mag, sx, 0);
+
+        let core = match mode {
+            RoundMode::Trunc | RoundMode::Round => trunc_v,
+            RoundMode::Floor => {
+                // If x < trunc_v, subtract 1.0.
+                let need_sub = self.alloc_reg()?;
+                self.emit(IrOp::FCmpLt64, need_sub, x, trunc_v, 0);
+                let delta = self.alloc_reg()?;
+                self.emit_select_bits(delta, need_sub, one_f, zero_f)?;
+                let out = self.alloc_reg()?;
+                self.emit(IrOp::FSub64, out, trunc_v, delta, 0);
+                out
+            }
+            RoundMode::Ceil => {
+                // If trunc_v < x, add 1.0.
+                let need_add = self.alloc_reg()?;
+                self.emit(IrOp::FCmpLt64, need_add, trunc_v, x, 0);
+                let delta = self.alloc_reg()?;
+                self.emit_select_bits(delta, need_add, one_f, zero_f)?;
+                let out = self.alloc_reg()?;
+                self.emit(IrOp::FAdd64, out, trunc_v, delta, 0);
+                out
+            }
+        };
+        self.emit_select_bits(dst, in_range, core, x)
+    }
+
+    fn emit_load_bytes_by_size(&mut self, dst: u16, addr: u16, sz: u64) -> Result<(), String> {
+        match sz {
+            1 => {
+                self.emit(IrOp::Load8, dst, addr, 0, 0);
+                Ok(())
+            }
+            2 => {
+                let b0 = self.alloc_reg()?;
+                self.emit(IrOp::Load8, b0, addr, 0, 0);
+                let one = self.emit_const(1)?;
+                let addr1 = self.alloc_reg()?;
+                self.emit(IrOp::Add, addr1, addr, one, 0);
+                let b1 = self.alloc_reg()?;
+                self.emit(IrOp::Load8, b1, addr1, 0, 0);
+                let c8 = self.emit_const(8)?;
+                let hi = self.alloc_reg()?;
+                self.emit(IrOp::Shl, hi, b1, c8, 0);
+                self.emit(IrOp::BitOr, dst, b0, hi, 0);
+                Ok(())
+            }
+            4 => {
+                self.emit(IrOp::Load32, dst, addr, 0, 0);
+                Ok(())
+            }
+            8 => {
+                let zero = self.emit_const(0)?;
+                self.emit(IrOp::Load64, dst, addr, zero, 0);
+                Ok(())
+            }
+            _ => Err(format!("unsupported byte-size load {sz}")),
+        }
+    }
+
+    fn emit_store_bytes_by_size(&mut self, val: u16, addr: u16, sz: u64) -> Result<(), String> {
+        match sz {
+            1 => {
+                self.emit(IrOp::Store8, 0, addr, val, 0);
+                Ok(())
+            }
+            2 => {
+                self.emit(IrOp::Store8, 0, addr, val, 0);
+                let one = self.emit_const(1)?;
+                let addr1 = self.alloc_reg()?;
+                self.emit(IrOp::Add, addr1, addr, one, 0);
+                let c8 = self.emit_const(8)?;
+                let hi = self.alloc_reg()?;
+                self.emit(IrOp::Shr, hi, val, c8, 0);
+                self.emit(IrOp::Store8, 0, addr1, hi, 0);
+                Ok(())
+            }
+            4 => {
+                self.emit(IrOp::Store32, 0, addr, val, 0);
+                Ok(())
+            }
+            8 => {
+                let zero = self.emit_const(0)?;
+                self.emit(IrOp::Store64, val, addr, zero, 0);
+                Ok(())
+            }
+            _ => Err(format!("unsupported byte-size store {sz}")),
+        }
+    }
+
+    fn emit_scalar_load(&mut self, dst: u16, addr: u16, ty: &LlvmType) -> Result<(), String> {
+        match ty {
+            LlvmType::Int(1) => {
+                let raw = self.alloc_reg()?;
+                self.emit(IrOp::Load8, raw, addr, 0, 0);
+                let m = self.zext_width(raw, 1)?;
+                self.emit(IrOp::Copy, dst, m, 0, 0);
+            }
+            LlvmType::Int(w) if *w <= 8 => self.emit(IrOp::Load8, dst, addr, 0, 0),
+            LlvmType::Int(w) if *w <= 16 => self.emit_load_bytes_by_size(dst, addr, 2)?,
+            LlvmType::Int(w) if *w <= 32 => self.emit(IrOp::Load32, dst, addr, 0, 0),
+            LlvmType::Int(w) if *w <= 64 => {
+                let zero = self.emit_const(0)?;
+                self.emit(IrOp::Load64, dst, addr, zero, 0);
+            }
+            LlvmType::Ptr | LlvmType::Double => {
+                let zero = self.emit_const(0)?;
+                self.emit(IrOp::Load64, dst, addr, zero, 0);
+            }
+            LlvmType::Float => {
+                let raw = self.alloc_reg()?;
+                self.emit(IrOp::Load32, raw, addr, 0, 0);
+                self.emit_f32_bits_to_f64_bits(dst, raw)?;
+            }
+            _ => return Err(format!("unsupported load type `{ty:?}`")),
+        }
+        Ok(())
+    }
+
+    fn emit_scalar_store(&mut self, val: u16, addr: u16, ty: &LlvmType) -> Result<(), String> {
+        match ty {
+            LlvmType::Int(w) if *w <= 8 => self.emit(IrOp::Store8, 0, addr, val, 0),
+            LlvmType::Int(w) if *w <= 16 => self.emit_store_bytes_by_size(val, addr, 2)?,
+            LlvmType::Int(w) if *w <= 32 => self.emit(IrOp::Store32, 0, addr, val, 0),
+            LlvmType::Int(w) if *w <= 64 => {
+                let zero = self.emit_const(0)?;
+                self.emit(IrOp::Store64, val, addr, zero, 0);
+            }
+            LlvmType::Ptr | LlvmType::Double => {
+                let zero = self.emit_const(0)?;
+                self.emit(IrOp::Store64, val, addr, zero, 0);
+            }
+            LlvmType::Float => {
+                let f32_bits = self.alloc_reg()?;
+                self.emit_f64_bits_to_f32_bits(f32_bits, val)?;
+                self.emit(IrOp::Store32, 0, addr, f32_bits, 0);
+            }
+            _ => return Err(format!("unsupported store type `{ty:?}`")),
+        }
+        Ok(())
+    }
+
+    /// Inline `@llvm.memset.*` for SROA allocas, constant small lengths (unrolled 64/32/8),
+    /// constant large lengths (8-byte word loop + tail), and variable lengths (tight byte loop).
+    fn emit_memset(&mut self, args: &[(LlvmType, Val)]) -> Result<(), String> {
+        if args.len() < 3 {
+            return Err("malformed llvm.memset arguments".into());
+        }
+        let dst_val = &args[0].1;
+        let fill_val = &args[1].1;
+        let (len_ty, len_val) = (&args[2].0, &args[2].1);
+
+        // SROA-promoted alloca target?
+        if let Val::Local(dp) = dst_val {
+            if let Some((root, base_off)) = self.sroa.ptr_map.get(dp).cloned() {
+                let Val::Int(len_i) = *len_val else {
+                    return Err("non-constant memset on alloca".into());
+                };
+                if len_i <= 0 {
+                    return Ok(());
+                }
+                let end_off = base_off.saturating_add(len_i as i64);
+                let mut slots: Vec<(i64, u16, u64)> = self
+                    .sroa
+                    .slot_vregs
+                    .iter()
+                    .filter(|((r, off), _)| *r == root && *off >= base_off && *off < end_off)
+                    .map(|((_, off), &vreg)| {
+                        let sz = self.sroa.slot_sizes[&(root.clone(), *off)];
+                        (*off, vreg, sz)
+                    })
+                    .collect();
+                slots.sort_by_key(|&(off, _, _)| off);
+                let fill_reg = if let Val::Int(b) = *fill_val {
+                    let b8 = (b as u8) as u64;
+                    self.emit_const((b8.wrapping_mul(0x0101_0101_0101_0101u64)) as i64)?
+                } else {
+                    let raw = self.materialize_val(fill_val, &args[1].0)?;
+                    let b8 = self.zext_width(raw, 8)?;
+                    let mul_c = self.emit_const(0x0101_0101_0101_0101u64 as i64)?;
+                    let w64 = self.alloc_reg()?;
+                    self.emit(IrOp::Mul, w64, b8, mul_c, 0);
+                    w64
+                };
+                for (_, vreg, sz) in slots {
+                    if sz >= 8 {
+                        self.emit(IrOp::Copy, vreg, fill_reg, 0, 0);
+                    } else {
+                        let m = self.zext_width(fill_reg, (sz * 8) as u32)?;
+                        self.emit(IrOp::Copy, vreg, m, 0, 0);
+                    }
+                }
+                return Ok(());
+            }
+        }
+
+        let dst_ptr = self.materialize_val(dst_val, &LlvmType::Ptr)?;
+        let (byte_reg, word64_reg) = if let Val::Int(b) = *fill_val {
+            let b8 = (b as u8) as u64;
+            let br = self.emit_const(b8 as i64)?;
+            let wr = self.emit_const((b8.wrapping_mul(0x0101_0101_0101_0101u64)) as i64)?;
+            (br, wr)
+        } else {
+            let raw = self.materialize_val(fill_val, &args[1].0)?;
+            let br = self.zext_width(raw, 8)?;
+            let mul_c = self.emit_const(0x0101_0101_0101_0101u64 as i64)?;
+            let wr = self.alloc_reg()?;
+            self.emit(IrOp::Mul, wr, br, mul_c, 0);
+            (br, wr)
+        };
+
+        if let Val::Int(len_i) = *len_val {
+            let len = len_i.max(0) as u64;
+            if len == 0 {
+                return Ok(());
+            }
+            if len <= 64 {
+                let mut off = 0u64;
+                while off + 8 <= len {
+                    let k = self.emit_const((off / 8) as i64)?;
+                    self.emit(IrOp::Store64, word64_reg, dst_ptr, k, 0);
+                    off += 8;
+                }
+                if off + 4 <= len {
+                    let addr = if off == 0 {
+                        dst_ptr
+                    } else {
+                        let oc = self.emit_const(off as i64)?;
+                        let p = self.alloc_reg()?;
+                        self.emit(IrOp::Add, p, dst_ptr, oc, 0);
+                        p
+                    };
+                    self.emit(IrOp::Store32, 0, addr, word64_reg, 0);
+                    off += 4;
+                }
+                while off < len {
+                    let addr = if off == 0 {
+                        dst_ptr
+                    } else {
+                        let oc = self.emit_const(off as i64)?;
+                        let p = self.alloc_reg()?;
+                        self.emit(IrOp::Add, p, dst_ptr, oc, 0);
+                        p
+                    };
+                    self.emit(IrOp::Store8, 0, addr, byte_reg, 0);
+                    off += 1;
+                }
+                return Ok(());
+            }
+
+            // Large constant length (> 64): 8-byte word loop + unrolled <8B tail.
+            let words = len / 8;
+            let tail_start = words * 8;
+            self.mem_loop_counter += 1;
+            let cid = self.mem_loop_counter;
+            let lbl_loop = format!("__memset_loop_{cid}");
+            let lbl_done = format!("__memset_done_{cid}");
+            let idx = self.emit_const(0)?;
+            let limit = self.emit_const(words as i64)?;
+            let one = self.emit_const(1)?;
+
+            let lid_loop = self.get_or_alloc_label(&lbl_loop)?;
+            self.emit(IrOp::Label, 0, 0, 0, lid_loop);
+            let cond = self.alloc_reg()?;
+            self.emit(IrOp::CmpLt, cond, idx, limit, 0);
+            self.emit_br_if_zero(cond, &lbl_done)?;
+            self.emit(IrOp::Store64, word64_reg, dst_ptr, idx, 0);
+            let next_idx = self.alloc_reg()?;
+            self.emit(IrOp::Add, next_idx, idx, one, 0);
+            self.emit(IrOp::Copy, idx, next_idx, 0, 0);
+            self.emit_jmp(&lbl_loop)?;
+            let lid_done = self.get_or_alloc_label(&lbl_done)?;
+            self.emit(IrOp::Label, 0, 0, 0, lid_done);
+
+            let mut off = tail_start;
+            if off + 4 <= len {
+                let oc = self.emit_const(off as i64)?;
+                let p = self.alloc_reg()?;
+                self.emit(IrOp::Add, p, dst_ptr, oc, 0);
+                self.emit(IrOp::Store32, 0, p, word64_reg, 0);
+                off += 4;
+            }
+            while off < len {
+                let oc = self.emit_const(off as i64)?;
+                let p = self.alloc_reg()?;
+                self.emit(IrOp::Add, p, dst_ptr, oc, 0);
+                self.emit(IrOp::Store8, 0, p, byte_reg, 0);
+                off += 1;
+            }
+            return Ok(());
+        }
+
+        // Variable-length memset: tight byte loop `for idx in 0..len { dst[idx] = byte; }`.
+        let len_w = len_ty.int_width().unwrap_or(64);
+        let len_raw = self.materialize_val(len_val, len_ty)?;
+        let len_reg = self.zext_width(len_raw, len_w)?;
+        self.mem_loop_counter += 1;
+        let cid = self.mem_loop_counter;
+        let lbl_loop = format!("__memset_vloop_{cid}");
+        let lbl_done = format!("__memset_vdone_{cid}");
+        let idx = self.emit_const(0)?;
+        let one = self.emit_const(1)?;
+
+        let lid_loop = self.get_or_alloc_label(&lbl_loop)?;
+        self.emit(IrOp::Label, 0, 0, 0, lid_loop);
+        let cond = self.alloc_reg()?;
+        self.emit_cmp_u64(cond, IrOp::CmpLt, idx, len_reg)?;
+        self.emit_br_if_zero(cond, &lbl_done)?;
+        let addr = self.alloc_reg()?;
+        self.emit(IrOp::Add, addr, dst_ptr, idx, 0);
+        self.emit(IrOp::Store8, 0, addr, byte_reg, 0);
+        let next_idx = self.alloc_reg()?;
+        self.emit(IrOp::Add, next_idx, idx, one, 0);
+        self.emit(IrOp::Copy, idx, next_idx, 0, 0);
+        self.emit_jmp(&lbl_loop)?;
+        let lid_done = self.get_or_alloc_label(&lbl_done)?;
+        self.emit(IrOp::Label, 0, 0, 0, lid_done);
+        Ok(())
+    }
+
+    /// Inline `@llvm.memcpy.*` and `@llvm.memmove.*` (SROA alloca, unrolled `<=64B`, word loop,
+    /// or variable-length byte loop with overlap-safe backward copy for `memmove`).
+    fn emit_memcpy_or_memmove(
+        &mut self,
+        is_memmove: bool,
+        args: &[(LlvmType, Val)],
+    ) -> Result<(), String> {
+        if args.len() < 3 {
+            return Err("malformed llvm.memcpy/memmove arguments".into());
+        }
+        let dst_val = &args[0].1;
+        let src_val = &args[1].1;
+        let (len_ty, len_val) = (&args[2].0, &args[2].1);
+
+        let dst_alloca = match dst_val {
+            Val::Local(p) => self.sroa.ptr_map.get(p).cloned(),
+            _ => None,
+        };
+        let src_alloca = match src_val {
+            Val::Local(p) => self.sroa.ptr_map.get(p).cloned(),
+            _ => None,
+        };
+
+        // SROA-integrated alloca copy paths.
+        match (dst_alloca, src_alloca) {
+            (Some((dr, doff)), None) => {
+                let Val::Int(len_i) = *len_val else {
+                    return Err("non-constant memcpy into alloca".into());
+                };
+                if len_i <= 0 {
+                    return Ok(());
+                }
+                let src_ptr = self.materialize_val(src_val, &LlvmType::Ptr)?;
+                let end_off = doff.saturating_add(len_i as i64);
+                let mut slots: Vec<(i64, u16, u64)> = self
+                    .sroa
+                    .slot_vregs
+                    .iter()
+                    .filter(|((r, off), _)| *r == dr && *off >= doff && *off < end_off)
+                    .map(|((_, off), &vreg)| (*off, vreg, self.sroa.slot_sizes[&(dr.clone(), *off)]))
+                    .collect();
+                slots.sort_by_key(|&(off, _, _)| off);
+                for (off, vreg, sz) in slots {
+                    let rel = off - doff;
+                    let addr = if rel == 0 {
+                        src_ptr
+                    } else {
+                        let c = self.emit_const(rel)?;
+                        let p = self.alloc_reg()?;
+                        self.emit(IrOp::Add, p, src_ptr, c, 0);
+                        p
+                    };
+                    self.emit_load_bytes_by_size(vreg, addr, sz)?;
+                }
+                return Ok(());
+            }
+            (None, Some((sr, soff))) => {
+                let Val::Int(len_i) = *len_val else {
+                    return Err("non-constant memcpy from alloca".into());
+                };
+                if len_i <= 0 {
+                    return Ok(());
+                }
+                let dst_ptr = self.materialize_val(dst_val, &LlvmType::Ptr)?;
+                let end_off = soff.saturating_add(len_i as i64);
+                let mut slots: Vec<(i64, u16, u64)> = self
+                    .sroa
+                    .slot_vregs
+                    .iter()
+                    .filter(|((r, off), _)| *r == sr && *off >= soff && *off < end_off)
+                    .map(|((_, off), &vreg)| (*off, vreg, self.sroa.slot_sizes[&(sr.clone(), *off)]))
+                    .collect();
+                slots.sort_by_key(|&(off, _, _)| off);
+                for (off, vreg, sz) in slots {
+                    let rel = off - soff;
+                    let addr = if rel == 0 {
+                        dst_ptr
+                    } else {
+                        let c = self.emit_const(rel)?;
+                        let p = self.alloc_reg()?;
+                        self.emit(IrOp::Add, p, dst_ptr, c, 0);
+                        p
+                    };
+                    self.emit_store_bytes_by_size(vreg, addr, sz)?;
+                }
+                return Ok(());
+            }
+            (Some((dr, doff)), Some((sr, soff))) => {
+                let Val::Int(len_i) = *len_val else {
+                    return Err("non-constant alloca-to-alloca memcpy".into());
+                };
+                if len_i <= 0 {
+                    return Ok(());
+                }
+                let end_off = doff.saturating_add(len_i as i64);
+                let mut pairs: Vec<(u16, u16)> = Vec::new();
+                let mut dslots: Vec<(i64, u16)> = self
+                    .sroa
+                    .slot_vregs
+                    .iter()
+                    .filter(|((r, off), _)| *r == dr && *off >= doff && *off < end_off)
+                    .map(|((_, off), &vreg)| (*off, vreg))
+                    .collect();
+                dslots.sort_by_key(|&(off, _)| off);
+                for (off, dvreg) in dslots {
+                    let svreg = self.sroa.slot_vregs[&(sr.clone(), soff + (off - doff))];
+                    let tmp = self.alloc_reg()?;
+                    self.emit(IrOp::Copy, tmp, svreg, 0, 0);
+                    pairs.push((dvreg, tmp));
+                }
+                for (dvreg, tmp) in pairs {
+                    self.emit(IrOp::Copy, dvreg, tmp, 0, 0);
+                }
+                return Ok(());
+            }
+            (None, None) => {}
+        }
+
+        let dst_ptr = self.materialize_val(dst_val, &LlvmType::Ptr)?;
+        let src_ptr = self.materialize_val(src_val, &LlvmType::Ptr)?;
+
+        if let Val::Int(len_i) = *len_val {
+            let len = len_i.max(0) as u64;
+            if len == 0 {
+                return Ok(());
+            }
+            if len <= 64 {
+                // Unroll in 8/4/1 chunks. For `memmove`, load ALL chunks first into temp vregs
+                // so overlapping regions never clobber unread source bytes!
+                let mut chunks: Vec<(u64, u64, u16)> = Vec::new();
+                let mut off = 0u64;
+                while off + 8 <= len {
+                    let k = self.emit_const((off / 8) as i64)?;
+                    let tmp = self.alloc_reg()?;
+                    self.emit(IrOp::Load64, tmp, src_ptr, k, 0);
+                    if is_memmove {
+                        chunks.push((off, 8, tmp));
+                    } else {
+                        self.emit(IrOp::Store64, tmp, dst_ptr, k, 0);
+                    }
+                    off += 8;
+                }
+                if off + 4 <= len {
+                    let s_addr = if off == 0 {
+                        src_ptr
+                    } else {
+                        let oc = self.emit_const(off as i64)?;
+                        let p = self.alloc_reg()?;
+                        self.emit(IrOp::Add, p, src_ptr, oc, 0);
+                        p
+                    };
+                    let tmp = self.alloc_reg()?;
+                    self.emit(IrOp::Load32, tmp, s_addr, 0, 0);
+                    if is_memmove {
+                        chunks.push((off, 4, tmp));
+                    } else {
+                        let d_addr = if off == 0 {
+                            dst_ptr
+                        } else {
+                            let oc = self.emit_const(off as i64)?;
+                            let p = self.alloc_reg()?;
+                            self.emit(IrOp::Add, p, dst_ptr, oc, 0);
+                            p
+                        };
+                        self.emit(IrOp::Store32, 0, d_addr, tmp, 0);
+                    }
+                    off += 4;
+                }
+                while off < len {
+                    let s_addr = if off == 0 {
+                        src_ptr
+                    } else {
+                        let oc = self.emit_const(off as i64)?;
+                        let p = self.alloc_reg()?;
+                        self.emit(IrOp::Add, p, src_ptr, oc, 0);
+                        p
+                    };
+                    let tmp = self.alloc_reg()?;
+                    self.emit(IrOp::Load8, tmp, s_addr, 0, 0);
+                    if is_memmove {
+                        chunks.push((off, 1, tmp));
+                    } else {
+                        let d_addr = if off == 0 {
+                            dst_ptr
+                        } else {
+                            let oc = self.emit_const(off as i64)?;
+                            let p = self.alloc_reg()?;
+                            self.emit(IrOp::Add, p, dst_ptr, oc, 0);
+                            p
+                        };
+                        self.emit(IrOp::Store8, 0, d_addr, tmp, 0);
+                    }
+                    off += 1;
+                }
+                if is_memmove {
+                    for (coff, sz, tmp) in chunks {
+                        match sz {
+                            8 => {
+                                let k = self.emit_const((coff / 8) as i64)?;
+                                self.emit(IrOp::Store64, tmp, dst_ptr, k, 0);
+                            }
+                            4 => {
+                                let d_addr = if coff == 0 {
+                                    dst_ptr
+                                } else {
+                                    let oc = self.emit_const(coff as i64)?;
+                                    let p = self.alloc_reg()?;
+                                    self.emit(IrOp::Add, p, dst_ptr, oc, 0);
+                                    p
+                                };
+                                self.emit(IrOp::Store32, 0, d_addr, tmp, 0);
+                            }
+                            _ => {
+                                let d_addr = if coff == 0 {
+                                    dst_ptr
+                                } else {
+                                    let oc = self.emit_const(coff as i64)?;
+                                    let p = self.alloc_reg()?;
+                                    self.emit(IrOp::Add, p, dst_ptr, oc, 0);
+                                    p
+                                };
+                                self.emit(IrOp::Store8, 0, d_addr, tmp, 0);
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
+
+            if !is_memmove {
+                // Large constant memcpy (> 64): 8-byte word loop + unrolled <8B tail.
+                let words = len / 8;
+                let tail_start = words * 8;
+                self.mem_loop_counter += 1;
+                let cid = self.mem_loop_counter;
+                let lbl_loop = format!("__memcpy_loop_{cid}");
+                let lbl_done = format!("__memcpy_done_{cid}");
+                let idx = self.emit_const(0)?;
+                let limit = self.emit_const(words as i64)?;
+                let one = self.emit_const(1)?;
+
+                let lid_loop = self.get_or_alloc_label(&lbl_loop)?;
+                self.emit(IrOp::Label, 0, 0, 0, lid_loop);
+                let cond = self.alloc_reg()?;
+                self.emit(IrOp::CmpLt, cond, idx, limit, 0);
+                self.emit_br_if_zero(cond, &lbl_done)?;
+                let w = self.alloc_reg()?;
+                self.emit(IrOp::Load64, w, src_ptr, idx, 0);
+                self.emit(IrOp::Store64, w, dst_ptr, idx, 0);
+                let next_idx = self.alloc_reg()?;
+                self.emit(IrOp::Add, next_idx, idx, one, 0);
+                self.emit(IrOp::Copy, idx, next_idx, 0, 0);
+                self.emit_jmp(&lbl_loop)?;
+                let lid_done = self.get_or_alloc_label(&lbl_done)?;
+                self.emit(IrOp::Label, 0, 0, 0, lid_done);
+
+                let mut off = tail_start;
+                if off + 4 <= len {
+                    let oc = self.emit_const(off as i64)?;
+                    let sp = self.alloc_reg()?;
+                    self.emit(IrOp::Add, sp, src_ptr, oc, 0);
+                    let dp = self.alloc_reg()?;
+                    self.emit(IrOp::Add, dp, dst_ptr, oc, 0);
+                    let tmp = self.alloc_reg()?;
+                    self.emit(IrOp::Load32, tmp, sp, 0, 0);
+                    self.emit(IrOp::Store32, 0, dp, tmp, 0);
+                    off += 4;
+                }
+                while off < len {
+                    let oc = self.emit_const(off as i64)?;
+                    let sp = self.alloc_reg()?;
+                    self.emit(IrOp::Add, sp, src_ptr, oc, 0);
+                    let dp = self.alloc_reg()?;
+                    self.emit(IrOp::Add, dp, dst_ptr, oc, 0);
+                    let tmp = self.alloc_reg()?;
+                    self.emit(IrOp::Load8, tmp, sp, 0, 0);
+                    self.emit(IrOp::Store8, 0, dp, tmp, 0);
+                    off += 1;
+                }
+                return Ok(());
+            }
+        }
+
+        // Variable-length memcpy OR large/variable memmove: tight byte loop(s).
+        let len_w = len_ty.int_width().unwrap_or(64);
+        let len_raw = self.materialize_val(len_val, len_ty)?;
+        let len_reg = self.zext_width(len_raw, len_w)?;
+        self.mem_loop_counter += 1;
+        let cid = self.mem_loop_counter;
+        let one = self.emit_const(1)?;
+
+        if !is_memmove {
+            let lbl_loop = format!("__memcpy_vloop_{cid}");
+            let lbl_done = format!("__memcpy_vdone_{cid}");
+            let idx = self.emit_const(0)?;
+            let lid_loop = self.get_or_alloc_label(&lbl_loop)?;
+            self.emit(IrOp::Label, 0, 0, 0, lid_loop);
+            let cond = self.alloc_reg()?;
+            self.emit_cmp_u64(cond, IrOp::CmpLt, idx, len_reg)?;
+            self.emit_br_if_zero(cond, &lbl_done)?;
+            let sp = self.alloc_reg()?;
+            self.emit(IrOp::Add, sp, src_ptr, idx, 0);
+            let dp = self.alloc_reg()?;
+            self.emit(IrOp::Add, dp, dst_ptr, idx, 0);
+            let b = self.alloc_reg()?;
+            self.emit(IrOp::Load8, b, sp, 0, 0);
+            self.emit(IrOp::Store8, 0, dp, b, 0);
+            let next_idx = self.alloc_reg()?;
+            self.emit(IrOp::Add, next_idx, idx, one, 0);
+            self.emit(IrOp::Copy, idx, next_idx, 0, 0);
+            self.emit_jmp(&lbl_loop)?;
+            let lid_done = self.get_or_alloc_label(&lbl_done)?;
+            self.emit(IrOp::Label, 0, 0, 0, lid_done);
+        } else {
+            // Overlap-safe memmove: if dst <=u src copy forward, else copy backward.
+            let lbl_fwd = format!("__memmove_fwd_{cid}");
+            let lbl_bwd_init = format!("__memmove_bwd_init_{cid}");
+            let lbl_bwd = format!("__memmove_bwd_{cid}");
+            let lbl_done = format!("__memmove_done_{cid}");
+            let go_fwd = self.alloc_reg()?;
+            self.emit_cmp_u64(go_fwd, IrOp::CmpLe, dst_ptr, src_ptr)?;
+            self.emit_br_if_zero(go_fwd, &lbl_bwd_init)?;
+
+            let idx = self.emit_const(0)?;
+            let lid_fwd = self.get_or_alloc_label(&lbl_fwd)?;
+            self.emit(IrOp::Label, 0, 0, 0, lid_fwd);
+            let fcond = self.alloc_reg()?;
+            self.emit_cmp_u64(fcond, IrOp::CmpLt, idx, len_reg)?;
+            self.emit_br_if_zero(fcond, &lbl_done)?;
+            let sp = self.alloc_reg()?;
+            self.emit(IrOp::Add, sp, src_ptr, idx, 0);
+            let dp = self.alloc_reg()?;
+            self.emit(IrOp::Add, dp, dst_ptr, idx, 0);
+            let b = self.alloc_reg()?;
+            self.emit(IrOp::Load8, b, sp, 0, 0);
+            self.emit(IrOp::Store8, 0, dp, b, 0);
+            let nidx = self.alloc_reg()?;
+            self.emit(IrOp::Add, nidx, idx, one, 0);
+            self.emit(IrOp::Copy, idx, nidx, 0, 0);
+            self.emit_jmp(&lbl_fwd)?;
+
+            let lid_bwd_init = self.get_or_alloc_label(&lbl_bwd_init)?;
+            self.emit(IrOp::Label, 0, 0, 0, lid_bwd_init);
+            let bidx = self.alloc_reg()?;
+            self.emit(IrOp::Copy, bidx, len_reg, 0, 0);
+            let zero = self.emit_const(0)?;
+            let lid_bwd = self.get_or_alloc_label(&lbl_bwd)?;
+            self.emit(IrOp::Label, 0, 0, 0, lid_bwd);
+            let bcond = self.alloc_reg()?;
+            self.emit(IrOp::CmpNe, bcond, bidx, zero, 0);
+            self.emit_br_if_zero(bcond, &lbl_done)?;
+            let dec = self.alloc_reg()?;
+            self.emit(IrOp::Sub, dec, bidx, one, 0);
+            self.emit(IrOp::Copy, bidx, dec, 0, 0);
+            let bsp = self.alloc_reg()?;
+            self.emit(IrOp::Add, bsp, src_ptr, bidx, 0);
+            let bdp = self.alloc_reg()?;
+            self.emit(IrOp::Add, bdp, dst_ptr, bidx, 0);
+            let bb = self.alloc_reg()?;
+            self.emit(IrOp::Load8, bb, bsp, 0, 0);
+            self.emit(IrOp::Store8, 0, bdp, bb, 0);
+            self.emit_jmp(&lbl_bwd)?;
+
+            let lid_done = self.get_or_alloc_label(&lbl_done)?;
+            self.emit(IrOp::Label, 0, 0, 0, lid_done);
+        }
+        Ok(())
+    }
+
+    fn emit_parallel_phi_copies(&mut self, copies: &[PhiCopyEntry]) -> Result<(), String> {
         let mut reg_copies: Vec<(u16, u16)> = Vec::new();
         let mut const_copies: Vec<(u16, i64)> = Vec::new();
 
-        for (dst, val, ty) in copies {
-            match val {
-                Val::Local(name) => {
-                    let src = self
-                        .ssa_vreg
-                        .get(name)
-                        .copied()
-                        .ok_or_else(|| format!("undefined PHI value `%{name}`"))?;
-                    if *dst != src {
-                        reg_copies.push((*dst, src));
+        for entry in copies {
+            match entry {
+                PhiCopyEntry::Scalar(dst, val, ty) => match val {
+                    Val::Local(name) => {
+                        let src = self
+                            .ssa_vreg
+                            .get(name)
+                            .copied()
+                            .ok_or_else(|| format!("undefined PHI value `%{name}`"))?;
+                        if *dst != src {
+                            reg_copies.push((*dst, src));
+                        }
                     }
-                }
-                Val::Int(n) => {
-                    let imm = if ty.is_float_ty() {
-                        (*n as f64).to_bits() as i64
-                    } else {
-                        *n as i64
-                    };
-                    const_copies.push((*dst, imm));
-                }
-                Val::Float(f) => const_copies.push((*dst, f.to_bits() as i64)),
-                Val::Undef => const_copies.push((*dst, 0)),
-                Val::Global(g) => {
-                    return Err(format!("unsupported global symbol @{g} in phi"));
+                    Val::Int(n) => {
+                        let imm = if ty.is_float_ty() {
+                            (*n as f64).to_bits() as i64
+                        } else {
+                            *n as i64
+                        };
+                        const_copies.push((*dst, imm));
+                    }
+                    Val::Float(f) => const_copies.push((*dst, f.to_bits() as i64)),
+                    Val::Undef => const_copies.push((*dst, 0)),
+                    Val::Global(g) => {
+                        return Err(format!("unsupported global symbol @{g} in phi"));
+                    }
+                    _ => return Err(format!("unsupported scalar phi value `{val:?}`")),
+                },
+                PhiCopyEntry::Agg(dst_lanes, val, ty) => {
+                    let src_lanes = self.materialize_agg_val(val, ty)?;
+                    if src_lanes.len() != dst_lanes.len() {
+                        return Err("aggregate phi lane mismatch".into());
+                    }
+                    for (&d, &s) in dst_lanes.iter().zip(src_lanes.iter()) {
+                        if d != s {
+                            reg_copies.push((d, s));
+                        }
+                    }
                 }
             }
         }
@@ -3384,6 +5772,357 @@ impl<'a> FnEmitter<'a> {
         Ok(())
     }
 
+    fn emit_scalar_binop(
+        &mut self,
+        d: u16,
+        op: BinOpKind,
+        ty: &LlvmType,
+        l: u16,
+        r: u16,
+        rhs_const: Option<i128>,
+    ) -> Result<(), String> {
+        let w = ty.int_width().unwrap_or(64);
+        match op {
+            BinOpKind::Add => self.emit(IrOp::Add, d, l, r, 0),
+            BinOpKind::Sub => self.emit(IrOp::Sub, d, l, r, 0),
+            BinOpKind::Mul => self.emit(IrOp::Mul, d, l, r, 0),
+            BinOpKind::And => self.emit(IrOp::BitAnd, d, l, r, 0),
+            BinOpKind::Or => self.emit(IrOp::BitOr, d, l, r, 0),
+            BinOpKind::Xor => self.emit(IrOp::BitXor, d, l, r, 0),
+            BinOpKind::Shl => self.emit(IrOp::Shl, d, l, r, 0),
+            BinOpKind::AShr => {
+                let sl = self.sext_width(l, w)?;
+                self.emit(IrOp::Shr, d, sl, r, 0);
+            }
+            BinOpKind::LShr => {
+                self.emit_lshr(d, l, r, w)?;
+            }
+            BinOpKind::SDiv => {
+                let sl = self.sext_width(l, w)?;
+                let sr = self.sext_width(r, w)?;
+                self.emit(IrOp::Div, d, sl, sr, 0);
+            }
+            BinOpKind::SRem => {
+                let sl = self.sext_width(l, w)?;
+                let sr = self.sext_width(r, w)?;
+                self.emit(IrOp::Rem, d, sl, sr, 0);
+            }
+            BinOpKind::UDiv => {
+                if w < 64 {
+                    let zl = self.zext_width(l, w)?;
+                    let zr = self.zext_width(r, w)?;
+                    self.emit(IrOp::Div, d, zl, zr, 0);
+                } else if let Some(c) = rhs_const {
+                    let cu = c as u64;
+                    if cu > 0 && cu.is_power_of_two() {
+                        let sh = self.emit_const(cu.trailing_zeros() as i64)?;
+                        self.emit_lshr(d, l, sh, 64)?;
+                    } else {
+                        self.emit_udiv_urem_64(d, l, r, false)?;
+                    }
+                } else {
+                    self.emit_udiv_urem_64(d, l, r, false)?;
+                }
+            }
+            BinOpKind::URem => {
+                if w < 64 {
+                    let zl = self.zext_width(l, w)?;
+                    let zr = self.zext_width(r, w)?;
+                    self.emit(IrOp::Rem, d, zl, zr, 0);
+                } else if let Some(c) = rhs_const {
+                    let cu = c as u64;
+                    if cu > 0 && cu.is_power_of_two() {
+                        let mask = self.emit_const((cu - 1) as i64)?;
+                        self.emit(IrOp::BitAnd, d, l, mask, 0);
+                    } else {
+                        self.emit_udiv_urem_64(d, l, r, true)?;
+                    }
+                } else {
+                    self.emit_udiv_urem_64(d, l, r, true)?;
+                }
+            }
+            BinOpKind::FAdd => self.emit(IrOp::FAdd64, d, l, r, 0),
+            BinOpKind::FSub => self.emit(IrOp::FSub64, d, l, r, 0),
+            BinOpKind::FMul => self.emit(IrOp::FMul64, d, l, r, 0),
+            BinOpKind::FDiv => self.emit(IrOp::FDiv64, d, l, r, 0),
+        }
+        Ok(())
+    }
+
+    fn emit_scalar_icmp(
+        &mut self,
+        d: u16,
+        pred: ICmpPred,
+        w: u32,
+        l: u16,
+        r: u16,
+    ) -> Result<(), String> {
+        match pred {
+            ICmpPred::Eq | ICmpPred::Ne => {
+                let zl = self.zext_width(l, w)?;
+                let zr = self.zext_width(r, w)?;
+                let op = if pred == ICmpPred::Eq {
+                    IrOp::CmpEq
+                } else {
+                    IrOp::CmpNe
+                };
+                self.emit(op, d, zl, zr, 0);
+            }
+            ICmpPred::Slt | ICmpPred::Sle | ICmpPred::Sgt | ICmpPred::Sge => {
+                let sl = self.sext_width(l, w)?;
+                let sr = self.sext_width(r, w)?;
+                let op = match pred {
+                    ICmpPred::Slt => IrOp::CmpLt,
+                    ICmpPred::Sle => IrOp::CmpLe,
+                    ICmpPred::Sgt => IrOp::CmpGt,
+                    _ => IrOp::CmpGe,
+                };
+                self.emit(op, d, sl, sr, 0);
+            }
+            ICmpPred::Ult | ICmpPred::Ule | ICmpPred::Ugt | ICmpPred::Uge => {
+                let op = match pred {
+                    ICmpPred::Ult => IrOp::CmpLt,
+                    ICmpPred::Ule => IrOp::CmpLe,
+                    ICmpPred::Ugt => IrOp::CmpGt,
+                    _ => IrOp::CmpGe,
+                };
+                if w < 64 {
+                    let zl = self.zext_width(l, w)?;
+                    let zr = self.zext_width(r, w)?;
+                    self.emit(op, d, zl, zr, 0);
+                } else {
+                    self.emit_cmp_u64(d, op, l, r)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_scalar_fcmp(
+        &mut self,
+        d: u16,
+        pred: FCmpPred,
+        a: u16,
+        b: u16,
+    ) -> Result<(), String> {
+        let one = self.emit_const(1)?;
+        match pred {
+            FCmpPred::False => self.emit(IrOp::ConstI64, d, 0, 0, 0),
+            FCmpPred::True => self.emit(IrOp::ConstI64, d, 0, 0, 1),
+            FCmpPred::Olt => self.emit(IrOp::FCmpLt64, d, a, b, 0),
+            FCmpPred::Ogt => self.emit(IrOp::FCmpLt64, d, b, a, 0),
+            FCmpPred::One => {
+                let lt = self.alloc_reg()?;
+                self.emit(IrOp::FCmpLt64, lt, a, b, 0);
+                let gt = self.alloc_reg()?;
+                self.emit(IrOp::FCmpLt64, gt, b, a, 0);
+                self.emit(IrOp::BitOr, d, lt, gt, 0);
+            }
+            FCmpPred::Ule => {
+                let gt = self.alloc_reg()?;
+                self.emit(IrOp::FCmpLt64, gt, b, a, 0);
+                self.emit(IrOp::BitXor, d, gt, one, 0);
+            }
+            FCmpPred::Uge => {
+                let lt = self.alloc_reg()?;
+                self.emit(IrOp::FCmpLt64, lt, a, b, 0);
+                self.emit(IrOp::BitXor, d, lt, one, 0);
+            }
+            FCmpPred::Ueq => {
+                let lt = self.alloc_reg()?;
+                self.emit(IrOp::FCmpLt64, lt, a, b, 0);
+                let gt = self.alloc_reg()?;
+                self.emit(IrOp::FCmpLt64, gt, b, a, 0);
+                let ne = self.alloc_reg()?;
+                self.emit(IrOp::BitOr, ne, lt, gt, 0);
+                self.emit(IrOp::BitXor, d, ne, one, 0);
+            }
+            FCmpPred::Ord
+            | FCmpPred::Uno
+            | FCmpPred::Ole
+            | FCmpPred::Oge
+            | FCmpPred::Oeq
+            | FCmpPred::Ult
+            | FCmpPred::Ugt
+            | FCmpPred::Une => {
+                let na = self.emit_f64_is_nan(a)?;
+                let nb = self.emit_f64_is_nan(b)?;
+                let uno = self.alloc_reg()?;
+                self.emit(IrOp::BitOr, uno, na, nb, 0);
+                match pred {
+                    FCmpPred::Uno => self.emit(IrOp::Copy, d, uno, 0, 0),
+                    FCmpPred::Ord => self.emit(IrOp::BitXor, d, uno, one, 0),
+                    FCmpPred::Ole => {
+                        let ord = self.alloc_reg()?;
+                        self.emit(IrOp::BitXor, ord, uno, one, 0);
+                        let gt = self.alloc_reg()?;
+                        self.emit(IrOp::FCmpLt64, gt, b, a, 0);
+                        let ngt = self.alloc_reg()?;
+                        self.emit(IrOp::BitXor, ngt, gt, one, 0);
+                        self.emit(IrOp::BitAnd, d, ord, ngt, 0);
+                    }
+                    FCmpPred::Oge => {
+                        let ord = self.alloc_reg()?;
+                        self.emit(IrOp::BitXor, ord, uno, one, 0);
+                        let lt = self.alloc_reg()?;
+                        self.emit(IrOp::FCmpLt64, lt, a, b, 0);
+                        let nlt = self.alloc_reg()?;
+                        self.emit(IrOp::BitXor, nlt, lt, one, 0);
+                        self.emit(IrOp::BitAnd, d, ord, nlt, 0);
+                    }
+                    FCmpPred::Oeq => {
+                        let ord = self.alloc_reg()?;
+                        self.emit(IrOp::BitXor, ord, uno, one, 0);
+                        let lt = self.alloc_reg()?;
+                        self.emit(IrOp::FCmpLt64, lt, a, b, 0);
+                        let gt = self.alloc_reg()?;
+                        self.emit(IrOp::FCmpLt64, gt, b, a, 0);
+                        let ne = self.alloc_reg()?;
+                        self.emit(IrOp::BitOr, ne, lt, gt, 0);
+                        let nne = self.alloc_reg()?;
+                        self.emit(IrOp::BitXor, nne, ne, one, 0);
+                        self.emit(IrOp::BitAnd, d, ord, nne, 0);
+                    }
+                    FCmpPred::Ult => {
+                        let lt = self.alloc_reg()?;
+                        self.emit(IrOp::FCmpLt64, lt, a, b, 0);
+                        self.emit(IrOp::BitOr, d, lt, uno, 0);
+                    }
+                    FCmpPred::Ugt => {
+                        let gt = self.alloc_reg()?;
+                        self.emit(IrOp::FCmpLt64, gt, b, a, 0);
+                        self.emit(IrOp::BitOr, d, gt, uno, 0);
+                    }
+                    FCmpPred::Une => {
+                        let lt = self.alloc_reg()?;
+                        self.emit(IrOp::FCmpLt64, lt, a, b, 0);
+                        let gt = self.alloc_reg()?;
+                        self.emit(IrOp::FCmpLt64, gt, b, a, 0);
+                        let ne = self.alloc_reg()?;
+                        self.emit(IrOp::BitOr, ne, lt, gt, 0);
+                        self.emit(IrOp::BitOr, d, ne, uno, 0);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_scalar_cast(
+        &mut self,
+        d: u16,
+        kind: CastKind,
+        src_ty: &LlvmType,
+        v: u16,
+        dst_ty: &LlvmType,
+    ) -> Result<(), String> {
+        match kind {
+            CastKind::SExt => {
+                let sw = src_ty.int_width().unwrap_or(64);
+                let res = self.sext_width(v, sw)?;
+                self.emit(IrOp::Copy, d, res, 0, 0);
+            }
+            CastKind::ZExt => {
+                let sw = src_ty.int_width().unwrap_or(64);
+                let res = self.zext_width(v, sw)?;
+                self.emit(IrOp::Copy, d, res, 0, 0);
+            }
+            CastKind::Trunc => {
+                let dw = dst_ty.int_width().unwrap_or(64);
+                let res = self.zext_width(v, dw)?;
+                self.emit(IrOp::Copy, d, res, 0, 0);
+            }
+            CastKind::Bitcast => match (src_ty, dst_ty) {
+                (LlvmType::Int(32), LlvmType::Float) => {
+                    self.emit_f32_bits_to_f64_bits(d, v)?;
+                }
+                (LlvmType::Float, LlvmType::Int(32)) => {
+                    self.emit_f64_bits_to_f32_bits(d, v)?;
+                }
+                _ => self.emit(IrOp::Copy, d, v, 0, 0),
+            },
+            CastKind::PtrToInt => {
+                let dw = dst_ty.int_width().unwrap_or(64);
+                let res = self.zext_width(v, dw)?;
+                self.emit(IrOp::Copy, d, res, 0, 0);
+            }
+            CastKind::IntToPtr => {
+                let sw = src_ty.int_width().unwrap_or(64);
+                let res = self.zext_width(v, sw)?;
+                self.emit(IrOp::Copy, d, res, 0, 0);
+            }
+            CastKind::SIToFP => {
+                let sw = src_ty.int_width().unwrap_or(64);
+                let sv = self.sext_width(v, sw)?;
+                self.emit(IrOp::I64ToF64, d, sv, 0, 0);
+            }
+            CastKind::UIToFP => {
+                let sw = src_ty.int_width().unwrap_or(64);
+                if sw < 64 {
+                    let zv = self.zext_width(v, sw)?;
+                    self.emit(IrOp::I64ToF64, d, zv, 0, 0);
+                } else {
+                    let f_pos = self.alloc_reg()?;
+                    self.emit(IrOp::I64ToF64, f_pos, v, 0, 0);
+                    let one = self.emit_const(1)?;
+                    let half = self.alloc_reg()?;
+                    self.emit_lshr(half, v, one, 64)?;
+                    let lsb = self.alloc_reg()?;
+                    self.emit(IrOp::BitAnd, lsb, v, one, 0);
+                    let hi = self.alloc_reg()?;
+                    self.emit(IrOp::BitOr, hi, half, lsb, 0);
+                    let f_half = self.alloc_reg()?;
+                    self.emit(IrOp::I64ToF64, f_half, hi, 0, 0);
+                    let f_neg = self.alloc_reg()?;
+                    self.emit(IrOp::FAdd64, f_neg, f_half, f_half, 0);
+                    let zero = self.emit_const(0)?;
+                    let is_neg = self.alloc_reg()?;
+                    self.emit(IrOp::CmpLt, is_neg, v, zero, 0);
+                    self.emit_select_bits(d, is_neg, f_neg, f_pos)?;
+                }
+            }
+            CastKind::FPToSI => {
+                let tmp = self.alloc_reg()?;
+                self.emit(IrOp::F64ToI64, tmp, v, 0, 0);
+                let dw = dst_ty.int_width().unwrap_or(64);
+                if dw < 64 {
+                    let masked = self.zext_width(tmp, dw)?;
+                    self.emit(IrOp::Copy, d, masked, 0, 0);
+                } else {
+                    self.emit(IrOp::Copy, d, tmp, 0, 0);
+                }
+            }
+            CastKind::FPToUI => {
+                let dw = dst_ty.int_width().unwrap_or(64);
+                if dw < 64 {
+                    let tmp = self.alloc_reg()?;
+                    self.emit(IrOp::F64ToI64, tmp, v, 0, 0);
+                    let masked = self.zext_width(tmp, dw)?;
+                    self.emit(IrOp::Copy, d, masked, 0, 0);
+                } else {
+                    let two63 = self.emit_const(0x43E0_0000_0000_0000u64 as i64)?;
+                    let is_lo = self.alloc_reg()?;
+                    self.emit(IrOp::FCmpLt64, is_lo, v, two63, 0);
+                    let lo = self.alloc_reg()?;
+                    self.emit(IrOp::F64ToI64, lo, v, 0, 0);
+                    let sub_v = self.alloc_reg()?;
+                    self.emit(IrOp::FSub64, sub_v, v, two63, 0);
+                    let hi_raw = self.alloc_reg()?;
+                    self.emit(IrOp::F64ToI64, hi_raw, sub_v, 0, 0);
+                    let sign = self.emit_const(i64::MIN)?;
+                    let hi = self.alloc_reg()?;
+                    self.emit(IrOp::BitXor, hi, hi_raw, sign, 0);
+                    self.emit_select_bits(d, is_lo, lo, hi)?;
+                }
+            }
+            CastKind::FPExt | CastKind::FPTrunc => {
+                self.emit(IrOp::Copy, d, v, 0, 0);
+            }
+        }
+        Ok(())
+    }
+
     fn lower_inst(&mut self, inst: &ParsedInst) -> Result<(), String> {
         match inst {
             ParsedInst::Alloca { .. } | ParsedInst::Phi { .. } => Ok(()),
@@ -3395,89 +6134,62 @@ impl<'a> FnEmitter<'a> {
                 lhs,
                 rhs,
             } => {
-                if !ty.is_scalar_value() {
-                    return Err(format!("unsupported binop type `{ty:?}`"));
+                if ty.is_scalar_value() {
+                    let d = self.ssa_vreg[dst];
+                    let l = self.materialize_val(lhs, ty)?;
+                    let r = self.materialize_val(rhs, ty)?;
+                    let rc = match rhs {
+                        Val::Int(c) => Some(*c),
+                        _ => None,
+                    };
+                    return self.emit_scalar_binop(d, *op, ty, l, r, rc);
                 }
-                let d = self.ssa_vreg[dst];
-                let l = self.materialize_val(lhs, ty)?;
-                let r = self.materialize_val(rhs, ty)?;
-                let w = ty.int_width().unwrap_or(64);
-
-                match op {
-                    BinOpKind::Add => self.emit(IrOp::Add, d, l, r, 0),
-                    BinOpKind::Sub => self.emit(IrOp::Sub, d, l, r, 0),
-                    BinOpKind::Mul => self.emit(IrOp::Mul, d, l, r, 0),
-                    BinOpKind::And => self.emit(IrOp::BitAnd, d, l, r, 0),
-                    BinOpKind::Or => self.emit(IrOp::BitOr, d, l, r, 0),
-                    BinOpKind::Xor => self.emit(IrOp::BitXor, d, l, r, 0),
-                    BinOpKind::Shl => self.emit(IrOp::Shl, d, l, r, 0),
-                    BinOpKind::AShr => {
-                        let sl = self.sext_width(l, w)?;
-                        self.emit(IrOp::Shr, d, sl, r, 0);
-                    }
-                    BinOpKind::LShr => {
-                        self.emit_lshr(d, l, r, w)?;
-                    }
-                    BinOpKind::SDiv => {
-                        let sl = self.sext_width(l, w)?;
-                        let sr = self.sext_width(r, w)?;
-                        self.emit(IrOp::Div, d, sl, sr, 0);
-                    }
-                    BinOpKind::SRem => {
-                        let sl = self.sext_width(l, w)?;
-                        let sr = self.sext_width(r, w)?;
-                        self.emit(IrOp::Rem, d, sl, sr, 0);
-                    }
-                    BinOpKind::UDiv => {
-                        if w < 64 {
-                            let zl = self.zext_width(l, w)?;
-                            let zr = self.zext_width(r, w)?;
-                            self.emit(IrOp::Div, d, zl, zr, 0);
-                        } else if let Val::Int(c) = rhs {
-                            let cu = *c as u64;
-                            if cu > 0 && cu.is_power_of_two() {
-                                let sh = self.emit_const(cu.trailing_zeros() as i64)?;
-                                self.emit_lshr(d, l, sh, 64)?;
-                            } else {
-                                self.emit_udiv_urem_64(d, l, r, false)?;
-                            }
-                        } else {
-                            self.emit_udiv_urem_64(d, l, r, false)?;
+                if let LlvmType::Vector(n, elem) = ty {
+                    if *n <= MAX_VEC_LANES as u64 && elem.is_scalar_value() {
+                        let d_lanes = self.ssa_agg_vregs[dst].clone();
+                        let l_lanes = self.materialize_agg_val(lhs, ty)?;
+                        let r_lanes = self.materialize_agg_val(rhs, ty)?;
+                        for i in 0..(d_lanes.len()) {
+                            let rc = match rhs {
+                                Val::Splat(_, inner) => match **inner {
+                                    Val::Int(c) => Some(c),
+                                    _ => None,
+                                },
+                                Val::Vector(elems) => match elems.get(i) {
+                                    Some((_, Val::Int(c))) => Some(*c),
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                            self.emit_scalar_binop(
+                                d_lanes[i], *op, elem, l_lanes[i], r_lanes[i], rc,
+                            )?;
                         }
+                        return Ok(());
                     }
-                    BinOpKind::URem => {
-                        if w < 64 {
-                            let zl = self.zext_width(l, w)?;
-                            let zr = self.zext_width(r, w)?;
-                            self.emit(IrOp::Rem, d, zl, zr, 0);
-                        } else if let Val::Int(c) = rhs {
-                            let cu = *c as u64;
-                            if cu > 0 && cu.is_power_of_two() {
-                                let mask = self.emit_const((cu - 1) as i64)?;
-                                self.emit(IrOp::BitAnd, d, l, mask, 0);
-                            } else {
-                                self.emit_udiv_urem_64(d, l, r, true)?;
-                            }
-                        } else {
-                            self.emit_udiv_urem_64(d, l, r, true)?;
-                        }
-                    }
-                    BinOpKind::FAdd => self.emit(IrOp::FAdd64, d, l, r, 0),
-                    BinOpKind::FSub => self.emit(IrOp::FSub64, d, l, r, 0),
-                    BinOpKind::FMul => self.emit(IrOp::FMul64, d, l, r, 0),
-                    BinOpKind::FDiv => self.emit(IrOp::FDiv64, d, l, r, 0),
                 }
-                Ok(())
+                Err(format!("unsupported binop type `{ty:?}`"))
             }
             ParsedInst::FNeg { dst, ty, val } => {
-                if !ty.is_float_ty() {
-                    return Err(format!("unsupported fneg type `{ty:?}`"));
+                if ty.is_float_ty() {
+                    let d = self.ssa_vreg[dst];
+                    let v = self.materialize_val(val, ty)?;
+                    let sign = self.emit_const(i64::MIN)?;
+                    self.emit(IrOp::BitXor, d, v, sign, 0);
+                    return Ok(());
                 }
-                let d = self.ssa_vreg[dst];
-                let v = self.materialize_val(val, ty)?;
-                let sign = self.emit_const(i64::MIN)?;
-                self.emit(IrOp::BitXor, d, v, sign, 0);
-                Ok(())
+                if let LlvmType::Vector(n, elem) = ty {
+                    if *n <= MAX_VEC_LANES as u64 && elem.is_float_ty() {
+                        let d_lanes = self.ssa_agg_vregs[dst].clone();
+                        let v_lanes = self.materialize_agg_val(val, ty)?;
+                        let sign = self.emit_const(i64::MIN)?;
+                        for (&d, &v) in d_lanes.iter().zip(v_lanes.iter()) {
+                            self.emit(IrOp::BitXor, d, v, sign, 0);
+                        }
+                        return Ok(());
+                    }
+                }
+                Err(format!("unsupported fneg type `{ty:?}`"))
             }
             ParsedInst::ICmp {
                 dst,
@@ -3486,55 +6198,85 @@ impl<'a> FnEmitter<'a> {
                 lhs,
                 rhs,
             } => {
-                let Some(w) = ty.int_width() else {
-                    return Err(format!("unsupported icmp type `{ty:?}`"));
-                };
-                if w > 64 {
-                    return Err(format!("unsupported icmp width i{w}"));
+                if *ty == LlvmType::Int(128) {
+                    let d = self.ssa_vreg[dst];
+                    let l_lanes = self.materialize_agg_val(lhs, ty)?;
+                    let r_lanes = self.materialize_agg_val(rhs, ty)?;
+                    let (l_lo, l_hi) = (l_lanes[0], l_lanes[1]);
+                    let (r_lo, r_hi) = (r_lanes[0], r_lanes[1]);
+                    match pred {
+                        ICmpPred::Eq => {
+                            let eq_lo = self.alloc_reg()?;
+                            self.emit(IrOp::CmpEq, eq_lo, l_lo, r_lo, 0);
+                            let eq_hi = self.alloc_reg()?;
+                            self.emit(IrOp::CmpEq, eq_hi, l_hi, r_hi, 0);
+                            self.emit(IrOp::BitAnd, d, eq_lo, eq_hi, 0);
+                        }
+                        ICmpPred::Ne => {
+                            let ne_lo = self.alloc_reg()?;
+                            self.emit(IrOp::CmpNe, ne_lo, l_lo, r_lo, 0);
+                            let ne_hi = self.alloc_reg()?;
+                            self.emit(IrOp::CmpNe, ne_hi, l_hi, r_hi, 0);
+                            self.emit(IrOp::BitOr, d, ne_lo, ne_hi, 0);
+                        }
+                        ICmpPred::Ult
+                        | ICmpPred::Ule
+                        | ICmpPred::Ugt
+                        | ICmpPred::Uge
+                        | ICmpPred::Slt
+                        | ICmpPred::Sle
+                        | ICmpPred::Sgt
+                        | ICmpPred::Sge => {
+                            let hi_strict_pred = match pred {
+                                ICmpPred::Ult | ICmpPred::Ule => ICmpPred::Ult,
+                                ICmpPred::Ugt | ICmpPred::Uge => ICmpPred::Ugt,
+                                ICmpPred::Slt | ICmpPred::Sle => ICmpPred::Slt,
+                                _ => ICmpPred::Sgt,
+                            };
+                            let lo_pred = match pred {
+                                ICmpPred::Ult | ICmpPred::Slt => ICmpPred::Ult,
+                                ICmpPred::Ule | ICmpPred::Sle => ICmpPred::Ule,
+                                ICmpPred::Ugt | ICmpPred::Sgt => ICmpPred::Ugt,
+                                _ => ICmpPred::Uge,
+                            };
+                            let hi_eq = self.alloc_reg()?;
+                            self.emit(IrOp::CmpEq, hi_eq, l_hi, r_hi, 0);
+                            let hi_cmp = self.alloc_reg()?;
+                            self.emit_scalar_icmp(hi_cmp, hi_strict_pred, 64, l_hi, r_hi)?;
+                            let lo_cmp = self.alloc_reg()?;
+                            self.emit_scalar_icmp(lo_cmp, lo_pred, 64, l_lo, r_lo)?;
+                            self.emit_select_bits(d, hi_eq, lo_cmp, hi_cmp)?;
+                        }
+                    }
+                    return Ok(());
                 }
-                let d = self.ssa_vreg[dst];
-                let l = self.materialize_val(lhs, ty)?;
-                let r = self.materialize_val(rhs, ty)?;
-
-                match pred {
-                    ICmpPred::Eq | ICmpPred::Ne => {
-                        let zl = self.zext_width(l, w)?;
-                        let zr = self.zext_width(r, w)?;
-                        let op = if *pred == ICmpPred::Eq {
-                            IrOp::CmpEq
-                        } else {
-                            IrOp::CmpNe
-                        };
-                        self.emit(op, d, zl, zr, 0);
+                if let Some(w) = ty.int_width() {
+                    if w > 64 {
+                        return Err(format!("unsupported icmp width i{w}"));
                     }
-                    ICmpPred::Slt | ICmpPred::Sle | ICmpPred::Sgt | ICmpPred::Sge => {
-                        let sl = self.sext_width(l, w)?;
-                        let sr = self.sext_width(r, w)?;
-                        let op = match pred {
-                            ICmpPred::Slt => IrOp::CmpLt,
-                            ICmpPred::Sle => IrOp::CmpLe,
-                            ICmpPred::Sgt => IrOp::CmpGt,
-                            _ => IrOp::CmpGe,
-                        };
-                        self.emit(op, d, sl, sr, 0);
-                    }
-                    ICmpPred::Ult | ICmpPred::Ule | ICmpPred::Ugt | ICmpPred::Uge => {
-                        let op = match pred {
-                            ICmpPred::Ult => IrOp::CmpLt,
-                            ICmpPred::Ule => IrOp::CmpLe,
-                            ICmpPred::Ugt => IrOp::CmpGt,
-                            _ => IrOp::CmpGe,
-                        };
-                        if w < 64 {
-                            let zl = self.zext_width(l, w)?;
-                            let zr = self.zext_width(r, w)?;
-                            self.emit(op, d, zl, zr, 0);
-                        } else {
-                            self.emit_cmp_u64(d, op, l, r)?;
+                    let d = self.ssa_vreg[dst];
+                    let l = self.materialize_val(lhs, ty)?;
+                    let r = self.materialize_val(rhs, ty)?;
+                    return self.emit_scalar_icmp(d, *pred, w, l, r);
+                }
+                if let LlvmType::Vector(n, elem) = ty {
+                    if *n <= MAX_VEC_LANES as u64 {
+                        if let Some(w) = elem.int_width() {
+                            if w <= 64 {
+                                let d_lanes = self.ssa_agg_vregs[dst].clone();
+                                let l_lanes = self.materialize_agg_val(lhs, ty)?;
+                                let r_lanes = self.materialize_agg_val(rhs, ty)?;
+                                for i in 0..d_lanes.len() {
+                                    self.emit_scalar_icmp(
+                                        d_lanes[i], *pred, w, l_lanes[i], r_lanes[i],
+                                    )?;
+                                }
+                                return Ok(());
+                            }
                         }
                     }
                 }
-                Ok(())
+                Err(format!("unsupported icmp type `{ty:?}`"))
             }
             ParsedInst::FCmp {
                 dst,
@@ -3543,109 +6285,24 @@ impl<'a> FnEmitter<'a> {
                 lhs,
                 rhs,
             } => {
-                if !ty.is_float_ty() {
-                    return Err(format!("unsupported fcmp type `{ty:?}`"));
+                if ty.is_float_ty() {
+                    let d = self.ssa_vreg[dst];
+                    let a = self.materialize_val(lhs, ty)?;
+                    let b = self.materialize_val(rhs, ty)?;
+                    return self.emit_scalar_fcmp(d, *pred, a, b);
                 }
-                let d = self.ssa_vreg[dst];
-                let a = self.materialize_val(lhs, ty)?;
-                let b = self.materialize_val(rhs, ty)?;
-                let one = self.emit_const(1)?;
-
-                match pred {
-                    FCmpPred::False => self.emit(IrOp::ConstI64, d, 0, 0, 0),
-                    FCmpPred::True => self.emit(IrOp::ConstI64, d, 0, 0, 1),
-                    FCmpPred::Olt => self.emit(IrOp::FCmpLt64, d, a, b, 0),
-                    FCmpPred::Ogt => self.emit(IrOp::FCmpLt64, d, b, a, 0),
-                    FCmpPred::One => {
-                        let lt = self.alloc_reg()?;
-                        self.emit(IrOp::FCmpLt64, lt, a, b, 0);
-                        let gt = self.alloc_reg()?;
-                        self.emit(IrOp::FCmpLt64, gt, b, a, 0);
-                        self.emit(IrOp::BitOr, d, lt, gt, 0);
-                    }
-                    FCmpPred::Ule => {
-                        let gt = self.alloc_reg()?;
-                        self.emit(IrOp::FCmpLt64, gt, b, a, 0);
-                        self.emit(IrOp::BitXor, d, gt, one, 0);
-                    }
-                    FCmpPred::Uge => {
-                        let lt = self.alloc_reg()?;
-                        self.emit(IrOp::FCmpLt64, lt, a, b, 0);
-                        self.emit(IrOp::BitXor, d, lt, one, 0);
-                    }
-                    FCmpPred::Ueq => {
-                        let lt = self.alloc_reg()?;
-                        self.emit(IrOp::FCmpLt64, lt, a, b, 0);
-                        let gt = self.alloc_reg()?;
-                        self.emit(IrOp::FCmpLt64, gt, b, a, 0);
-                        let ne = self.alloc_reg()?;
-                        self.emit(IrOp::BitOr, ne, lt, gt, 0);
-                        self.emit(IrOp::BitXor, d, ne, one, 0);
-                    }
-                    FCmpPred::Ord | FCmpPred::Uno | FCmpPred::Ole | FCmpPred::Oge
-                    | FCmpPred::Oeq | FCmpPred::Ult | FCmpPred::Ugt | FCmpPred::Une => {
-                        let na = self.emit_f64_is_nan(a)?;
-                        let nb = self.emit_f64_is_nan(b)?;
-                        let uno = self.alloc_reg()?;
-                        self.emit(IrOp::BitOr, uno, na, nb, 0);
-                        match pred {
-                            FCmpPred::Uno => self.emit(IrOp::Copy, d, uno, 0, 0),
-                            FCmpPred::Ord => self.emit(IrOp::BitXor, d, uno, one, 0),
-                            FCmpPred::Ole => {
-                                let ord = self.alloc_reg()?;
-                                self.emit(IrOp::BitXor, ord, uno, one, 0);
-                                let gt = self.alloc_reg()?;
-                                self.emit(IrOp::FCmpLt64, gt, b, a, 0);
-                                let ngt = self.alloc_reg()?;
-                                self.emit(IrOp::BitXor, ngt, gt, one, 0);
-                                self.emit(IrOp::BitAnd, d, ord, ngt, 0);
-                            }
-                            FCmpPred::Oge => {
-                                let ord = self.alloc_reg()?;
-                                self.emit(IrOp::BitXor, ord, uno, one, 0);
-                                let lt = self.alloc_reg()?;
-                                self.emit(IrOp::FCmpLt64, lt, a, b, 0);
-                                let nlt = self.alloc_reg()?;
-                                self.emit(IrOp::BitXor, nlt, lt, one, 0);
-                                self.emit(IrOp::BitAnd, d, ord, nlt, 0);
-                            }
-                            FCmpPred::Oeq => {
-                                let ord = self.alloc_reg()?;
-                                self.emit(IrOp::BitXor, ord, uno, one, 0);
-                                let lt = self.alloc_reg()?;
-                                self.emit(IrOp::FCmpLt64, lt, a, b, 0);
-                                let gt = self.alloc_reg()?;
-                                self.emit(IrOp::FCmpLt64, gt, b, a, 0);
-                                let ne = self.alloc_reg()?;
-                                self.emit(IrOp::BitOr, ne, lt, gt, 0);
-                                let nne = self.alloc_reg()?;
-                                self.emit(IrOp::BitXor, nne, ne, one, 0);
-                                self.emit(IrOp::BitAnd, d, ord, nne, 0);
-                            }
-                            FCmpPred::Ult => {
-                                let lt = self.alloc_reg()?;
-                                self.emit(IrOp::FCmpLt64, lt, a, b, 0);
-                                self.emit(IrOp::BitOr, d, lt, uno, 0);
-                            }
-                            FCmpPred::Ugt => {
-                                let gt = self.alloc_reg()?;
-                                self.emit(IrOp::FCmpLt64, gt, b, a, 0);
-                                self.emit(IrOp::BitOr, d, gt, uno, 0);
-                            }
-                            FCmpPred::Une => {
-                                let lt = self.alloc_reg()?;
-                                self.emit(IrOp::FCmpLt64, lt, a, b, 0);
-                                let gt = self.alloc_reg()?;
-                                self.emit(IrOp::FCmpLt64, gt, b, a, 0);
-                                let ne = self.alloc_reg()?;
-                                self.emit(IrOp::BitOr, ne, lt, gt, 0);
-                                self.emit(IrOp::BitOr, d, ne, uno, 0);
-                            }
-                            _ => unreachable!(),
+                if let LlvmType::Vector(n, elem) = ty {
+                    if *n <= MAX_VEC_LANES as u64 && elem.is_float_ty() {
+                        let d_lanes = self.ssa_agg_vregs[dst].clone();
+                        let a_lanes = self.materialize_agg_val(lhs, ty)?;
+                        let b_lanes = self.materialize_agg_val(rhs, ty)?;
+                        for i in 0..d_lanes.len() {
+                            self.emit_scalar_fcmp(d_lanes[i], *pred, a_lanes[i], b_lanes[i])?;
                         }
+                        return Ok(());
                     }
                 }
-                Ok(())
+                Err(format!("unsupported fcmp type `{ty:?}`"))
             }
             ParsedInst::Select {
                 dst,
@@ -3655,15 +6312,38 @@ impl<'a> FnEmitter<'a> {
                 tval,
                 fval,
             } => {
-                if *cond_ty != LlvmType::Int(1) || !ty.is_scalar_value() {
-                    return Err(format!("unsupported select `{cond_ty:?}` / `{ty:?}`"));
+                if *cond_ty == LlvmType::Int(1) && ty.is_scalar_value() {
+                    let d = self.ssa_vreg[dst];
+                    let c = self.materialize_val(cond, cond_ty)?;
+                    let c1 = self.zext_width(c, 1)?;
+                    let tv = self.materialize_val(tval, ty)?;
+                    let fv = self.materialize_val(fval, ty)?;
+                    return self.emit_select_bits(d, c1, tv, fv);
                 }
-                let d = self.ssa_vreg[dst];
-                let c = self.materialize_val(cond, cond_ty)?;
-                let c1 = self.zext_width(c, 1)?;
-                let tv = self.materialize_val(tval, ty)?;
-                let fv = self.materialize_val(fval, ty)?;
-                self.emit_select_bits(d, c1, tv, fv)
+                if agg_lane_types(ty, self.structs).is_some() {
+                    let d_lanes = self.ssa_agg_vregs[dst].clone();
+                    let t_lanes = self.materialize_agg_val(tval, ty)?;
+                    let f_lanes = self.materialize_agg_val(fval, ty)?;
+                    if *cond_ty == LlvmType::Int(1) {
+                        let c = self.materialize_val(cond, cond_ty)?;
+                        let c1 = self.zext_width(c, 1)?;
+                        for i in 0..d_lanes.len() {
+                            self.emit_select_bits(d_lanes[i], c1, t_lanes[i], f_lanes[i])?;
+                        }
+                        return Ok(());
+                    }
+                    if let LlvmType::Vector(cn, celem) = cond_ty {
+                        if **celem == LlvmType::Int(1) && *cn as usize == d_lanes.len() {
+                            let c_lanes = self.materialize_agg_val(cond, cond_ty)?;
+                            for i in 0..d_lanes.len() {
+                                let c1 = self.zext_width(c_lanes[i], 1)?;
+                                self.emit_select_bits(d_lanes[i], c1, t_lanes[i], f_lanes[i])?;
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+                Err(format!("unsupported select `{cond_ty:?}` / `{ty:?}`"))
             }
             ParsedInst::Cast {
                 dst,
@@ -3672,9 +6352,6 @@ impl<'a> FnEmitter<'a> {
                 val,
                 dst_ty,
             } => {
-                if !src_ty.is_scalar_value() || !dst_ty.is_scalar_value() {
-                    return Err(format!("unsupported cast `{src_ty:?}` -> `{dst_ty:?}`"));
-                }
                 // Transparent pointer-alloca bitcast needs no IR emission.
                 if *kind == CastKind::Bitcast
                     && *dst_ty == LlvmType::Ptr
@@ -3682,130 +6359,285 @@ impl<'a> FnEmitter<'a> {
                 {
                     return Ok(());
                 }
-                let d = self.ssa_vreg[dst];
-                let v = self.materialize_val(val, src_ty)?;
-                match kind {
-                    CastKind::SExt => {
-                        let sw = src_ty.int_width().unwrap_or(64);
-                        let res = self.sext_width(v, sw)?;
-                        self.emit(IrOp::Copy, d, res, 0, 0);
-                    }
-                    CastKind::ZExt => {
-                        let sw = src_ty.int_width().unwrap_or(64);
-                        let res = self.zext_width(v, sw)?;
-                        self.emit(IrOp::Copy, d, res, 0, 0);
-                    }
-                    CastKind::Trunc => {
-                        let dw = dst_ty.int_width().unwrap_or(64);
-                        let res = self.zext_width(v, dw)?;
-                        self.emit(IrOp::Copy, d, res, 0, 0);
-                    }
-                    CastKind::Bitcast => {
-                        match (src_ty, dst_ty) {
-                            (LlvmType::Int(32), LlvmType::Float) => {
-                                self.emit_f32_bits_to_f64_bits(d, v)?;
-                            }
-                            (LlvmType::Float, LlvmType::Int(32)) => {
-                                self.emit_f64_bits_to_f32_bits(d, v)?;
-                            }
-                            _ => self.emit(IrOp::Copy, d, v, 0, 0),
+                if src_ty.is_scalar_value() && dst_ty.is_scalar_value() {
+                    let d = self.ssa_vreg[dst];
+                    let v = self.materialize_val(val, src_ty)?;
+                    return self.emit_scalar_cast(d, *kind, src_ty, v, dst_ty);
+                }
+                // Elementwise vector-to-vector casts of identical lane count.
+                if let (LlvmType::Vector(sn, se), LlvmType::Vector(dn, de)) = (src_ty, dst_ty) {
+                    if *sn == *dn
+                        && *sn <= MAX_VEC_LANES as u64
+                        && se.is_scalar_value()
+                        && de.is_scalar_value()
+                    {
+                        let d_lanes = self.ssa_agg_vregs[dst].clone();
+                        let v_lanes = self.materialize_agg_val(val, src_ty)?;
+                        for i in 0..d_lanes.len() {
+                            self.emit_scalar_cast(d_lanes[i], *kind, se, v_lanes[i], de)?;
                         }
-                    }
-                    CastKind::PtrToInt => {
-                        let dw = dst_ty.int_width().unwrap_or(64);
-                        let res = self.zext_width(v, dw)?;
-                        self.emit(IrOp::Copy, d, res, 0, 0);
-                    }
-                    CastKind::IntToPtr => {
-                        let sw = src_ty.int_width().unwrap_or(64);
-                        let res = self.zext_width(v, sw)?;
-                        self.emit(IrOp::Copy, d, res, 0, 0);
-                    }
-                    CastKind::SIToFP => {
-                        let sw = src_ty.int_width().unwrap_or(64);
-                        let sv = self.sext_width(v, sw)?;
-                        self.emit(IrOp::I64ToF64, d, sv, 0, 0);
-                    }
-                    CastKind::UIToFP => {
-                        let sw = src_ty.int_width().unwrap_or(64);
-                        if sw < 64 {
-                            let zv = self.zext_width(v, sw)?;
-                            self.emit(IrOp::I64ToF64, d, zv, 0, 0);
-                        } else {
-                            // Full 64-bit unsigned -> f64 (branchless):
-                            // if x >= 0: I64ToF64(x)
-                            // else: hi = (x lshr 1) | (x & 1); f = I64ToF64(hi); f + f
-                            let f_pos = self.alloc_reg()?;
-                            self.emit(IrOp::I64ToF64, f_pos, v, 0, 0);
-                            let one = self.emit_const(1)?;
-                            let half = self.alloc_reg()?;
-                            self.emit_lshr(half, v, one, 64)?;
-                            let lsb = self.alloc_reg()?;
-                            self.emit(IrOp::BitAnd, lsb, v, one, 0);
-                            let hi = self.alloc_reg()?;
-                            self.emit(IrOp::BitOr, hi, half, lsb, 0);
-                            let f_half = self.alloc_reg()?;
-                            self.emit(IrOp::I64ToF64, f_half, hi, 0, 0);
-                            let f_neg = self.alloc_reg()?;
-                            self.emit(IrOp::FAdd64, f_neg, f_half, f_half, 0);
-                            let zero = self.emit_const(0)?;
-                            let is_neg = self.alloc_reg()?;
-                            self.emit(IrOp::CmpLt, is_neg, v, zero, 0);
-                            self.emit_select_bits(d, is_neg, f_neg, f_pos)?;
-                        }
-                    }
-                    CastKind::FPToSI => {
-                        let tmp = self.alloc_reg()?;
-                        self.emit(IrOp::F64ToI64, tmp, v, 0, 0);
-                        let dw = dst_ty.int_width().unwrap_or(64);
-                        if dw < 64 {
-                            let masked = self.zext_width(tmp, dw)?;
-                            self.emit(IrOp::Copy, d, masked, 0, 0);
-                        } else {
-                            self.emit(IrOp::Copy, d, tmp, 0, 0);
-                        }
-                    }
-                    CastKind::FPToUI => {
-                        let dw = dst_ty.int_width().unwrap_or(64);
-                        if dw < 64 {
-                            let tmp = self.alloc_reg()?;
-                            self.emit(IrOp::F64ToI64, tmp, v, 0, 0);
-                            let masked = self.zext_width(tmp, dw)?;
-                            self.emit(IrOp::Copy, d, masked, 0, 0);
-                        } else {
-                            // Full f64 -> u64: if v < 2^63 then F64ToI64(v) else F64ToI64(v - 2^63) ^ MIN
-                            let two63 = self.emit_const(0x43E0_0000_0000_0000u64 as i64)?;
-                            let is_lo = self.alloc_reg()?;
-                            self.emit(IrOp::FCmpLt64, is_lo, v, two63, 0);
-                            let lo = self.alloc_reg()?;
-                            self.emit(IrOp::F64ToI64, lo, v, 0, 0);
-                            let sub_v = self.alloc_reg()?;
-                            self.emit(IrOp::FSub64, sub_v, v, two63, 0);
-                            let hi_raw = self.alloc_reg()?;
-                            self.emit(IrOp::F64ToI64, hi_raw, sub_v, 0, 0);
-                            let sign = self.emit_const(i64::MIN)?;
-                            let hi = self.alloc_reg()?;
-                            self.emit(IrOp::BitXor, hi, hi_raw, sign, 0);
-                            self.emit_select_bits(d, is_lo, lo, hi)?;
-                        }
-                    }
-                    CastKind::FPExt | CastKind::FPTrunc => {
-                        // Both `float` and `double` live in vregs as f64 payloads.
-                        self.emit(IrOp::Copy, d, v, 0, 0);
+                        return Ok(());
                     }
                 }
-                Ok(())
+                // Vector <-> integer bitcasts (e.g., `<4 x i1> -> i4`, `<2 x i32> <-> i64`, `<2 x float> <-> i64`).
+                if *kind == CastKind::Bitcast {
+                    if let (LlvmType::Vector(n, se), LlvmType::Int(dw)) = (src_ty, dst_ty) {
+                        let lane_bits = match se.as_ref() {
+                            LlvmType::Int(w) => Some(*w),
+                            LlvmType::Float => Some(32),
+                            LlvmType::Double | LlvmType::Ptr => Some(64),
+                            _ => None,
+                        };
+                        if let Some(lw) = lane_bits {
+                            if *n <= MAX_VEC_LANES as u64 && (*n as u32) * lw == *dw && *dw <= 64 {
+                                let d = self.ssa_vreg[dst];
+                                let v_lanes = self.materialize_agg_val(val, src_ty)?;
+                                let mut acc = self.emit_const(0)?;
+                                for (i, &lv) in v_lanes.iter().enumerate() {
+                                    let raw_bits = if **se == LlvmType::Float {
+                                        let f32b = self.alloc_reg()?;
+                                        self.emit_f64_bits_to_f32_bits(f32b, lv)?;
+                                        f32b
+                                    } else {
+                                        self.zext_width(lv, lw)?
+                                    };
+                                    let shifted = if i == 0 {
+                                        raw_bits
+                                    } else {
+                                        let sh = self.emit_const((i as u32 * lw) as i64)?;
+                                        let s = self.alloc_reg()?;
+                                        self.emit(IrOp::Shl, s, raw_bits, sh, 0);
+                                        s
+                                    };
+                                    let next = self.alloc_reg()?;
+                                    self.emit(IrOp::BitOr, next, acc, shifted, 0);
+                                    acc = next;
+                                }
+                                self.emit(IrOp::Copy, d, acc, 0, 0);
+                                return Ok(());
+                            }
+                        }
+                    }
+                    if let (LlvmType::Int(sw), LlvmType::Vector(n, de)) = (src_ty, dst_ty) {
+                        let lane_bits = match de.as_ref() {
+                            LlvmType::Int(w) => Some(*w),
+                            LlvmType::Float => Some(32),
+                            LlvmType::Double | LlvmType::Ptr => Some(64),
+                            _ => None,
+                        };
+                        if let Some(lw) = lane_bits {
+                            if *n <= MAX_VEC_LANES as u64 && (*n as u32) * lw == *sw && *sw <= 64 {
+                                let v = self.materialize_val(val, src_ty)?;
+                                let d_lanes = self.ssa_agg_vregs[dst].clone();
+                                for (i, &dl) in d_lanes.iter().enumerate() {
+                                    let shifted = if i == 0 {
+                                        v
+                                    } else {
+                                        let sh = self.emit_const((i as u32 * lw) as i64)?;
+                                        let s = self.alloc_reg()?;
+                                        self.emit_lshr(s, v, sh, 64)?;
+                                        s
+                                    };
+                                    let bits = self.zext_width(shifted, lw)?;
+                                    if **de == LlvmType::Float {
+                                        self.emit_f32_bits_to_f64_bits(dl, bits)?;
+                                    } else {
+                                        self.emit(IrOp::Copy, dl, bits, 0, 0);
+                                    }
+                                }
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                Err(format!("unsupported cast `{src_ty:?}` -> `{dst_ty:?}`"))
             }
             ParsedInst::Freeze { dst, ty, val } => {
                 if *ty == LlvmType::Ptr && self.sroa.ptr_map.contains_key(dst) {
                     return Ok(());
                 }
-                if !ty.is_scalar_value() {
-                    return Err(format!("unsupported freeze type `{ty:?}`"));
+                if ty.is_scalar_value() {
+                    let d = self.ssa_vreg[dst];
+                    let v = self.materialize_val(val, ty)?;
+                    self.emit(IrOp::Copy, d, v, 0, 0);
+                    return Ok(());
+                }
+                if agg_lane_types(ty, self.structs).is_some() {
+                    let d_lanes = self.ssa_agg_vregs[dst].clone();
+                    let v_lanes = self.materialize_agg_val(val, ty)?;
+                    for (&d, &v) in d_lanes.iter().zip(v_lanes.iter()) {
+                        self.emit(IrOp::Copy, d, v, 0, 0);
+                    }
+                    return Ok(());
+                }
+                Err(format!("unsupported freeze type `{ty:?}`"))
+            }
+            ParsedInst::ExtractValue {
+                dst,
+                agg_ty,
+                agg,
+                indices,
+            } => {
+                let (lane_start, lane_cnt, sub_ty) =
+                    resolve_agg_index_path(agg_ty, indices, self.structs)?;
+                let src_lanes = self.materialize_agg_val(agg, agg_ty)?;
+                if sub_ty.is_scalar_value() {
+                    let d = self.ssa_vreg[dst];
+                    self.emit(IrOp::Copy, d, src_lanes[lane_start], 0, 0);
+                } else {
+                    let d_lanes = self.ssa_agg_vregs[dst].clone();
+                    for i in 0..lane_cnt {
+                        self.emit(IrOp::Copy, d_lanes[i], src_lanes[lane_start + i], 0, 0);
+                    }
+                }
+                Ok(())
+            }
+            ParsedInst::InsertValue {
+                dst,
+                agg_ty,
+                agg,
+                elt_ty,
+                elt,
+                indices,
+            } => {
+                let (lane_start, lane_cnt, _) =
+                    resolve_agg_index_path(agg_ty, indices, self.structs)?;
+                let mut lanes = self.materialize_agg_val(agg, agg_ty)?;
+                if elt_ty.is_scalar_value() {
+                    let ev = self.materialize_val(elt, elt_ty)?;
+                    lanes[lane_start] = ev;
+                } else {
+                    let evs = self.materialize_agg_val(elt, elt_ty)?;
+                    for i in 0..lane_cnt {
+                        lanes[lane_start + i] = evs[i];
+                    }
+                }
+                let d_lanes = self.ssa_agg_vregs[dst].clone();
+                for (&d, &s) in d_lanes.iter().zip(lanes.iter()) {
+                    self.emit(IrOp::Copy, d, s, 0, 0);
+                }
+                Ok(())
+            }
+            ParsedInst::ExtractElement {
+                dst,
+                vec_ty,
+                vec,
+                idx_ty,
+                idx,
+            } => {
+                let LlvmType::Vector(n, elem) = vec_ty else {
+                    return Err(format!("extractelement on non-vector `{vec_ty:?}`"));
+                };
+                if *n > MAX_VEC_LANES as u64 || !elem.is_scalar_value() {
+                    return Err(format!("unsupported extractelement type `{vec_ty:?}`"));
                 }
                 let d = self.ssa_vreg[dst];
-                let v = self.materialize_val(val, ty)?;
-                self.emit(IrOp::Copy, d, v, 0, 0);
+                let v_lanes = self.materialize_agg_val(vec, vec_ty)?;
+                if let Val::Int(k) = *idx {
+                    if k >= 0 && (k as usize) < v_lanes.len() {
+                        self.emit(IrOp::Copy, d, v_lanes[k as usize], 0, 0);
+                        return Ok(());
+                    }
+                    let z = self.emit_const(0)?;
+                    self.emit(IrOp::Copy, d, z, 0, 0);
+                    return Ok(());
+                }
+                // Dynamic index for small vector (N <= 4): branchless select chain.
+                let idx_w = idx_ty.int_width().unwrap_or(64);
+                let idx_r = self.materialize_val(idx, idx_ty)?;
+                let idx_z = self.zext_width(idx_r, idx_w)?;
+                let mut cur = v_lanes[0];
+                for (i, &lv) in v_lanes.iter().enumerate().skip(1) {
+                    let ic = self.emit_const(i as i64)?;
+                    let eq = self.alloc_reg()?;
+                    self.emit(IrOp::CmpEq, eq, idx_z, ic, 0);
+                    let next = self.alloc_reg()?;
+                    self.emit_select_bits(next, eq, lv, cur)?;
+                    cur = next;
+                }
+                self.emit(IrOp::Copy, d, cur, 0, 0);
+                Ok(())
+            }
+            ParsedInst::InsertElement {
+                dst,
+                vec_ty,
+                vec,
+                elt_ty,
+                elt,
+                idx_ty,
+                idx,
+            } => {
+                let LlvmType::Vector(n, elem) = vec_ty else {
+                    return Err(format!("insertelement on non-vector `{vec_ty:?}`"));
+                };
+                if *n > MAX_VEC_LANES as u64 || !elem.is_scalar_value() {
+                    return Err(format!("unsupported insertelement type `{vec_ty:?}`"));
+                }
+                let d_lanes = self.ssa_agg_vregs[dst].clone();
+                let v_lanes = self.materialize_agg_val(vec, vec_ty)?;
+                let ev = self.materialize_val(elt, elt_ty)?;
+                if let Val::Int(k) = *idx {
+                    for (i, (&dl, &vl)) in d_lanes.iter().zip(v_lanes.iter()).enumerate() {
+                        let src = if i as i128 == k { ev } else { vl };
+                        self.emit(IrOp::Copy, dl, src, 0, 0);
+                    }
+                    return Ok(());
+                }
+                let idx_w = idx_ty.int_width().unwrap_or(64);
+                let idx_r = self.materialize_val(idx, idx_ty)?;
+                let idx_z = self.zext_width(idx_r, idx_w)?;
+                for (i, (&dl, &vl)) in d_lanes.iter().zip(v_lanes.iter()).enumerate() {
+                    let ic = self.emit_const(i as i64)?;
+                    let eq = self.alloc_reg()?;
+                    self.emit(IrOp::CmpEq, eq, idx_z, ic, 0);
+                    self.emit_select_bits(dl, eq, ev, vl)?;
+                }
+                Ok(())
+            }
+            ParsedInst::ShuffleVector {
+                dst,
+                vec_ty,
+                v1,
+                v2,
+                mask_ty,
+                mask,
+            } => {
+                let (LlvmType::Vector(n, elem), LlvmType::Vector(m, _)) = (vec_ty, mask_ty) else {
+                    return Err(format!("unsupported shufflevector `{vec_ty:?}` / `{mask_ty:?}`"));
+                };
+                if *n > MAX_VEC_LANES as u64 || *m > MAX_VEC_LANES as u64 || !elem.is_scalar_value() {
+                    return Err(format!("unsupported shufflevector `{vec_ty:?}` -> <{m} x ...>"));
+                }
+                let d_lanes = self.ssa_agg_vregs[dst].clone();
+                let l1 = self.materialize_agg_val(v1, vec_ty)?;
+                let l2 = self.materialize_agg_val(v2, vec_ty)?;
+                let mask_indices: Vec<Option<usize>> = match mask {
+                    Val::Int(0) => vec![Some(0); *m as usize],
+                    Val::Undef => vec![None; *m as usize],
+                    Val::Splat(_, inner) => match **inner {
+                        Val::Int(k) if k >= 0 => vec![Some(k as usize); *m as usize],
+                        _ => vec![None; *m as usize],
+                    },
+                    Val::Vector(elems) => elems
+                        .iter()
+                        .map(|(_, ev)| match *ev {
+                            Val::Int(k) if k >= 0 => Some(k as usize),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => return Err(format!("unsupported shufflevector mask `{mask:?}`")),
+                };
+                if mask_indices.len() != d_lanes.len() {
+                    return Err("shufflevector mask length mismatch".into());
+                }
+                let n_us = *n as usize;
+                for (&dl, m_idx) in d_lanes.iter().zip(mask_indices.iter()) {
+                    match m_idx {
+                        Some(k) if *k < n_us => self.emit(IrOp::Copy, dl, l1[*k], 0, 0),
+                        Some(k) if *k < 2 * n_us => self.emit(IrOp::Copy, dl, l2[*k - n_us], 0, 0),
+                        _ => self.emit(IrOp::ConstI64, dl, 0, 0, 0),
+                    }
+                }
                 Ok(())
             }
             ParsedInst::Gep {
@@ -3818,6 +6650,34 @@ impl<'a> FnEmitter<'a> {
                 if self.sroa.ptr_map.contains_key(dst) {
                     return Ok(());
                 }
+                // Vector GEP: `getelementptr T, ptr %base, <N x i64> %idxs`
+                if indices.len() == 1 {
+                    if let LlvmType::Vector(n, idx_elem) = &indices[0].0 {
+                        if *n <= MAX_VEC_LANES as u64 {
+                            let iw = idx_elem
+                                .int_width()
+                                .ok_or_else(|| format!("non-integer vector GEP index `{idx_elem:?}`"))?;
+                            let (bsz, bal) = type_size_align(base_ty, self.structs, 0)?;
+                            let stride = align_up(bsz, bal) as i64;
+                            let base_r = self.materialize_val(base, &LlvmType::Ptr)?;
+                            let idx_lanes = self.materialize_agg_val(&indices[0].1, &indices[0].0)?;
+                            let d_lanes = self.ssa_agg_vregs[dst].clone();
+                            for (&dl, &iv_raw) in d_lanes.iter().zip(idx_lanes.iter()) {
+                                let iv = self.sext_width(iv_raw, iw)?;
+                                let scaled = if stride == 1 {
+                                    iv
+                                } else {
+                                    let sc = self.emit_const(stride)?;
+                                    let prod = self.alloc_reg()?;
+                                    self.emit(IrOp::Mul, prod, iv, sc, 0);
+                                    prod
+                                };
+                                self.emit(IrOp::Add, dl, base_r, scaled, 0);
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
                 let d = self.ssa_vreg[dst];
                 let mut cur_addr = self.materialize_val(base, &LlvmType::Ptr)?;
                 if indices.is_empty() {
@@ -3825,10 +6685,10 @@ impl<'a> FnEmitter<'a> {
                     return Ok(());
                 }
 
-                // First index scales by `sizeof(base_ty)`.
                 let (bsz, bal) = type_size_align(base_ty, self.structs, 0)?;
                 let base_stride = align_up(bsz, bal) as i64;
-                cur_addr = self.add_scaled_index(cur_addr, &indices[0].0, &indices[0].1, base_stride)?;
+                cur_addr =
+                    self.add_scaled_index(cur_addr, &indices[0].0, &indices[0].1, base_stride)?;
 
                 let mut cur_ty = base_ty.clone();
                 for (ity, ival) in &indices[1..] {
@@ -3868,118 +6728,102 @@ impl<'a> FnEmitter<'a> {
                 Ok(())
             }
             ParsedInst::Load { dst, ty, ptr } => {
-                if !ty.is_scalar_value() {
-                    return Err(format!("unsupported load type `{ty:?}`"));
+                if ty.is_scalar_value() {
+                    let d = self.ssa_vreg[dst];
+                    if let Val::Local(p) = ptr {
+                        if let Some(key) = self.sroa.ptr_map.get(p) {
+                            let slot = self.sroa.slot_vregs[key];
+                            self.emit(IrOp::Copy, d, slot, 0, 0);
+                            return Ok(());
+                        }
+                    }
+                    let addr = self.materialize_val(ptr, &LlvmType::Ptr)?;
+                    return self.emit_scalar_load(d, addr, ty);
                 }
-                let d = self.ssa_vreg[dst];
-                // Promoted alloca / SROA slot?
-                if let Val::Local(p) = ptr {
-                    if let Some(key) = self.sroa.ptr_map.get(p) {
-                        let slot = self.sroa.slot_vregs[key];
-                        self.emit(IrOp::Copy, d, slot, 0, 0);
-                        return Ok(());
+                if let Ok(lane_offs) = agg_lane_byte_offsets(ty, self.structs) {
+                    let d_lanes = self.ssa_agg_vregs[dst].clone();
+                    if let Val::Local(p) = ptr {
+                        if let Some((root, base_off)) = self.sroa.ptr_map.get(p).cloned() {
+                            for (&dl, (loff, _)) in d_lanes.iter().zip(lane_offs.iter()) {
+                                let slot = self.sroa.slot_vregs[&(root.clone(), base_off + *loff as i64)];
+                                self.emit(IrOp::Copy, dl, slot, 0, 0);
+                            }
+                            return Ok(());
+                        }
                     }
+                    let base_addr = self.materialize_val(ptr, &LlvmType::Ptr)?;
+                    for (&dl, (loff, lty)) in d_lanes.iter().zip(lane_offs.iter()) {
+                        let addr = if *loff == 0 {
+                            base_addr
+                        } else {
+                            let oc = self.emit_const(*loff as i64)?;
+                            let p = self.alloc_reg()?;
+                            self.emit(IrOp::Add, p, base_addr, oc, 0);
+                            p
+                        };
+                        self.emit_scalar_load(dl, addr, lty)?;
+                    }
+                    return Ok(());
                 }
-                let addr = self.materialize_val(ptr, &LlvmType::Ptr)?;
-                match ty {
-                    LlvmType::Int(1) => {
-                        let raw = self.alloc_reg()?;
-                        self.emit(IrOp::Load8, raw, addr, 0, 0);
-                        let m = self.zext_width(raw, 1)?;
-                        self.emit(IrOp::Copy, d, m, 0, 0);
-                    }
-                    LlvmType::Int(w) if *w <= 8 => {
-                        self.emit(IrOp::Load8, d, addr, 0, 0);
-                    }
-                    LlvmType::Int(w) if *w <= 16 => {
-                        let b0 = self.alloc_reg()?;
-                        self.emit(IrOp::Load8, b0, addr, 0, 0);
-                        let one = self.emit_const(1)?;
-                        let addr1 = self.alloc_reg()?;
-                        self.emit(IrOp::Add, addr1, addr, one, 0);
-                        let b1 = self.alloc_reg()?;
-                        self.emit(IrOp::Load8, b1, addr1, 0, 0);
-                        let c8 = self.emit_const(8)?;
-                        let hi = self.alloc_reg()?;
-                        self.emit(IrOp::Shl, hi, b1, c8, 0);
-                        self.emit(IrOp::BitOr, d, b0, hi, 0);
-                    }
-                    LlvmType::Int(w) if *w <= 32 => {
-                        self.emit(IrOp::Load32, d, addr, 0, 0);
-                    }
-                    LlvmType::Int(w) if *w <= 64 => {
-                        let zero = self.emit_const(0)?;
-                        self.emit(IrOp::Load64, d, addr, zero, 0);
-                    }
-                    LlvmType::Ptr | LlvmType::Double => {
-                        let zero = self.emit_const(0)?;
-                        self.emit(IrOp::Load64, d, addr, zero, 0);
-                    }
-                    LlvmType::Float => {
-                        let raw = self.alloc_reg()?;
-                        self.emit(IrOp::Load32, raw, addr, 0, 0);
-                        self.emit_f32_bits_to_f64_bits(d, raw)?;
-                    }
-                    _ => return Err(format!("unsupported load type `{ty:?}`")),
-                }
-                Ok(())
+                Err(format!("unsupported load type `{ty:?}`"))
             }
             ParsedInst::Store { ty, val, ptr } => {
-                if !ty.is_scalar_value() {
-                    return Err(format!("unsupported store type `{ty:?}`"));
-                }
-                let v = self.materialize_val(val, ty)?;
-                // Promoted alloca / SROA slot?
-                if let Val::Local(p) = ptr {
-                    if let Some(key) = self.sroa.ptr_map.get(p) {
-                        let slot = self.sroa.slot_vregs[key];
-                        let stored = if let LlvmType::Int(w) = ty {
-                            if *w < 64 {
-                                self.zext_width(v, *w)?
+                if ty.is_scalar_value() {
+                    let v = self.materialize_val(val, ty)?;
+                    if let Val::Local(p) = ptr {
+                        if let Some(key) = self.sroa.ptr_map.get(p) {
+                            let slot = self.sroa.slot_vregs[key];
+                            let stored = if let LlvmType::Int(w) = ty {
+                                if *w < 64 {
+                                    self.zext_width(v, *w)?
+                                } else {
+                                    v
+                                }
                             } else {
                                 v
+                            };
+                            self.emit(IrOp::Copy, slot, stored, 0, 0);
+                            return Ok(());
+                        }
+                    }
+                    let addr = self.materialize_val(ptr, &LlvmType::Ptr)?;
+                    return self.emit_scalar_store(v, addr, ty);
+                }
+                if let Ok(lane_offs) = agg_lane_byte_offsets(ty, self.structs) {
+                    let v_lanes = self.materialize_agg_val(val, ty)?;
+                    if let Val::Local(p) = ptr {
+                        if let Some((root, base_off)) = self.sroa.ptr_map.get(p).cloned() {
+                            for (&vl, (loff, lty)) in v_lanes.iter().zip(lane_offs.iter()) {
+                                let slot = self.sroa.slot_vregs[&(root.clone(), base_off + *loff as i64)];
+                                let stored = if let LlvmType::Int(w) = lty {
+                                    if *w < 64 {
+                                        self.zext_width(vl, *w)?
+                                    } else {
+                                        vl
+                                    }
+                                } else {
+                                    vl
+                                };
+                                self.emit(IrOp::Copy, slot, stored, 0, 0);
                             }
+                            return Ok(());
+                        }
+                    }
+                    let base_addr = self.materialize_val(ptr, &LlvmType::Ptr)?;
+                    for (&vl, (loff, lty)) in v_lanes.iter().zip(lane_offs.iter()) {
+                        let addr = if *loff == 0 {
+                            base_addr
                         } else {
-                            v
+                            let oc = self.emit_const(*loff as i64)?;
+                            let p = self.alloc_reg()?;
+                            self.emit(IrOp::Add, p, base_addr, oc, 0);
+                            p
                         };
-                        self.emit(IrOp::Copy, slot, stored, 0, 0);
-                        return Ok(());
+                        self.emit_scalar_store(vl, addr, lty)?;
                     }
+                    return Ok(());
                 }
-                let addr = self.materialize_val(ptr, &LlvmType::Ptr)?;
-                match ty {
-                    LlvmType::Int(w) if *w <= 8 => {
-                        self.emit(IrOp::Store8, 0, addr, v, 0);
-                    }
-                    LlvmType::Int(w) if *w <= 16 => {
-                        self.emit(IrOp::Store8, 0, addr, v, 0);
-                        let one = self.emit_const(1)?;
-                        let addr1 = self.alloc_reg()?;
-                        self.emit(IrOp::Add, addr1, addr, one, 0);
-                        let c8 = self.emit_const(8)?;
-                        let hi = self.alloc_reg()?;
-                        self.emit(IrOp::Shr, hi, v, c8, 0);
-                        self.emit(IrOp::Store8, 0, addr1, hi, 0);
-                    }
-                    LlvmType::Int(w) if *w <= 32 => {
-                        self.emit(IrOp::Store32, 0, addr, v, 0);
-                    }
-                    LlvmType::Int(w) if *w <= 64 => {
-                        let zero = self.emit_const(0)?;
-                        self.emit(IrOp::Store64, v, addr, zero, 0);
-                    }
-                    LlvmType::Ptr | LlvmType::Double => {
-                        let zero = self.emit_const(0)?;
-                        self.emit(IrOp::Store64, v, addr, zero, 0);
-                    }
-                    LlvmType::Float => {
-                        let f32_bits = self.alloc_reg()?;
-                        self.emit_f64_bits_to_f32_bits(f32_bits, v)?;
-                        self.emit(IrOp::Store32, 0, addr, f32_bits, 0);
-                    }
-                    _ => return Err(format!("unsupported store type `{ty:?}`")),
-                }
-                Ok(())
+                Err(format!("unsupported store type `{ty:?}`"))
             }
             ParsedInst::Call {
                 dst,
@@ -4036,6 +6880,9 @@ impl<'a> FnEmitter<'a> {
                         }
                     }
                     self.emit(IrOp::Ret, 0, reg, 0, 0);
+                } else if let Some(sret_r) = self.sret_vreg {
+                    // Win64 & SysV AMD64 ABI require `sret` functions to return the sret ptr in RAX.
+                    self.emit(IrOp::Ret, 0, sret_r, 0, 0);
                 } else {
                     let z = self.emit_const(0)?;
                     self.emit(IrOp::Ret, 0, z, 0, 0);
@@ -4092,21 +6939,19 @@ impl<'a> FnEmitter<'a> {
         Ok(next)
     }
 
-    fn lower_intrinsic(
+    fn emit_scalar_intrinsic(
         &mut self,
-        dst: Option<&str>,
+        d: u16,
         ret_ty: &LlvmType,
+        arg0_ty: &LlvmType,
         callee: &str,
-        args: &[(LlvmType, Val)],
+        args: &[u16],
     ) -> Result<(), String> {
-        let d = match dst {
-            Some(name) => self.ssa_vreg[name],
-            None => return Ok(()),
-        };
-
-        if callee.starts_with("llvm.expect.") && !args.is_empty() {
-            let v = self.materialize_val(&args[0].1, &args[0].0)?;
-            self.emit(IrOp::Copy, d, v, 0, 0);
+        if (callee.starts_with("llvm.expect.")
+            || callee.starts_with("llvm.expect.with.probability."))
+            && !args.is_empty()
+        {
+            self.emit(IrOp::Copy, d, args[0], 0, 0);
             return Ok(());
         }
 
@@ -4119,8 +6964,7 @@ impl<'a> FnEmitter<'a> {
             let w = ret_ty
                 .int_width()
                 .ok_or_else(|| format!("unsupported {callee} type"))?;
-            let a = self.materialize_val(&args[0].1, &args[0].0)?;
-            let b = self.materialize_val(&args[1].1, &args[1].0)?;
+            let (a, b) = (args[0], args[1]);
             let cmp = self.alloc_reg()?;
             if callee.starts_with("llvm.smin.") || callee.starts_with("llvm.smax.") {
                 let sa = self.sext_width(a, w)?;
@@ -4148,12 +6992,47 @@ impl<'a> FnEmitter<'a> {
             return self.emit_select_bits(d, cmp, a, b);
         }
 
+        if (callee.starts_with("llvm.uadd.sat.")
+            || callee.starts_with("llvm.usub.sat.")
+            || callee.starts_with("llvm.sadd.sat.")
+            || callee.starts_with("llvm.ssub.sat."))
+            && args.len() == 2
+        {
+            let w = ret_ty
+                .int_width()
+                .ok_or_else(|| format!("unsupported {callee} type"))?;
+            return self.emit_sat_op(d, callee, args[0], args[1], w);
+        }
+
+        if (callee.starts_with("llvm.scmp.") || callee.starts_with("llvm.ucmp.")) && args.len() == 2
+        {
+            let aw = arg0_ty
+                .int_width()
+                .ok_or_else(|| format!("unsupported {callee} arg type"))?;
+            let rw = ret_ty
+                .int_width()
+                .ok_or_else(|| format!("unsupported {callee} ret type"))?;
+            let lt = self.alloc_reg()?;
+            let gt = self.alloc_reg()?;
+            if callee.starts_with("llvm.scmp.") {
+                self.emit_scalar_icmp(lt, ICmpPred::Slt, aw, args[0], args[1])?;
+                self.emit_scalar_icmp(gt, ICmpPred::Sgt, aw, args[0], args[1])?;
+            } else {
+                self.emit_scalar_icmp(lt, ICmpPred::Ult, aw, args[0], args[1])?;
+                self.emit_scalar_icmp(gt, ICmpPred::Ugt, aw, args[0], args[1])?;
+            }
+            let diff = self.alloc_reg()?;
+            self.emit(IrOp::Sub, diff, gt, lt, 0);
+            let res = self.zext_width(diff, rw)?;
+            self.emit(IrOp::Copy, d, res, 0, 0);
+            return Ok(());
+        }
+
         if callee.starts_with("llvm.abs.") && !args.is_empty() {
             let w = ret_ty
                 .int_width()
                 .ok_or_else(|| format!("unsupported {callee} type"))?;
-            let a = self.materialize_val(&args[0].1, &args[0].0)?;
-            let sa = self.sext_width(a, w)?;
+            let sa = self.sext_width(args[0], w)?;
             let neg = self.alloc_reg()?;
             self.emit(IrOp::Neg, neg, sa, 0, 0);
             let zero = self.emit_const(0)?;
@@ -4171,9 +7050,7 @@ impl<'a> FnEmitter<'a> {
             if !matches!(w, 8 | 16 | 32 | 64) {
                 return Err(format!("unsupported funnel-shift width i{w}"));
             }
-            let a = self.materialize_val(&args[0].1, &args[0].0)?;
-            let b = self.materialize_val(&args[1].1, &args[1].0)?;
-            let c = self.materialize_val(&args[2].1, &args[2].0)?;
+            let (a, b, c) = (args[0], args[1], args[2]);
             let mask_w = self.emit_const((w - 1) as i64)?;
             let s = self.alloc_reg()?;
             self.emit(IrOp::BitAnd, s, c, mask_w, 0);
@@ -4209,24 +7086,28 @@ impl<'a> FnEmitter<'a> {
             let w = ret_ty
                 .int_width()
                 .ok_or_else(|| format!("unsupported {callee} type"))?;
-            let x = self.materialize_val(&args[0].1, &args[0].0)?;
-            return self.emit_bswap(d, x, w);
+            return self.emit_bswap(d, args[0], w);
+        }
+
+        if callee.starts_with("llvm.bitreverse.") && args.len() == 1 {
+            let w = ret_ty
+                .int_width()
+                .ok_or_else(|| format!("unsupported {callee} type"))?;
+            return self.emit_bitreverse(d, args[0], w);
         }
 
         if callee.starts_with("llvm.ctpop.") && args.len() == 1 {
             let w = ret_ty
                 .int_width()
                 .ok_or_else(|| format!("unsupported {callee} type"))?;
-            let x = self.materialize_val(&args[0].1, &args[0].0)?;
-            return self.emit_ctpop(d, x, w);
+            return self.emit_ctpop(d, args[0], w);
         }
 
         if callee.starts_with("llvm.cttz.") && !args.is_empty() {
             let w = ret_ty
                 .int_width()
                 .ok_or_else(|| format!("unsupported {callee} type"))?;
-            let x = self.materialize_val(&args[0].1, &args[0].0)?;
-            let zx = self.zext_width(x, w)?;
+            let zx = self.zext_width(args[0], w)?;
             let nx = self.alloc_reg()?;
             self.emit(IrOp::Neg, nx, zx, 0, 0);
             let lowbit = self.alloc_reg()?;
@@ -4241,8 +7122,7 @@ impl<'a> FnEmitter<'a> {
             let w = ret_ty
                 .int_width()
                 .ok_or_else(|| format!("unsupported {callee} type"))?;
-            let x = self.materialize_val(&args[0].1, &args[0].0)?;
-            let mut y = self.zext_width(x, w)?;
+            let mut y = self.zext_width(args[0], w)?;
             let mut shift = 1u32;
             while shift < w {
                 let sh = self.emit_const(shift as i64)?;
@@ -4264,31 +7144,25 @@ impl<'a> FnEmitter<'a> {
             && args.len() == 3
             && ret_ty.is_float_ty()
         {
-            let a = self.materialize_val(&args[0].1, &args[0].0)?;
-            let b = self.materialize_val(&args[1].1, &args[1].0)?;
-            let c = self.materialize_val(&args[2].1, &args[2].0)?;
             let prod = self.alloc_reg()?;
-            self.emit(IrOp::FMul64, prod, a, b, 0);
-            self.emit(IrOp::FAdd64, d, prod, c, 0);
+            self.emit(IrOp::FMul64, prod, args[0], args[1], 0);
+            self.emit(IrOp::FAdd64, d, prod, args[2], 0);
             return Ok(());
         }
 
         if callee.starts_with("llvm.fabs.") && args.len() == 1 && ret_ty.is_float_ty() {
-            let x = self.materialize_val(&args[0].1, &args[0].0)?;
             let mask = self.emit_const(0x7FFF_FFFF_FFFF_FFFF)?;
-            self.emit(IrOp::BitAnd, d, x, mask, 0);
+            self.emit(IrOp::BitAnd, d, args[0], mask, 0);
             return Ok(());
         }
 
         if callee.starts_with("llvm.copysign.") && args.len() == 2 && ret_ty.is_float_ty() {
-            let mag = self.materialize_val(&args[0].1, &args[0].0)?;
-            let sgn = self.materialize_val(&args[1].1, &args[1].0)?;
             let mag_mask = self.emit_const(0x7FFF_FFFF_FFFF_FFFF)?;
             let sgn_mask = self.emit_const(i64::MIN)?;
             let a = self.alloc_reg()?;
-            self.emit(IrOp::BitAnd, a, mag, mag_mask, 0);
+            self.emit(IrOp::BitAnd, a, args[0], mag_mask, 0);
             let b = self.alloc_reg()?;
-            self.emit(IrOp::BitAnd, b, sgn, sgn_mask, 0);
+            self.emit(IrOp::BitAnd, b, args[1], sgn_mask, 0);
             self.emit(IrOp::BitOr, d, a, b, 0);
             return Ok(());
         }
@@ -4300,18 +7174,198 @@ impl<'a> FnEmitter<'a> {
             && args.len() == 2
             && ret_ty.is_float_ty()
         {
-            let a = self.materialize_val(&args[0].1, &args[0].0)?;
-            let b = self.materialize_val(&args[1].1, &args[1].0)?;
             let lt = self.alloc_reg()?;
             if callee.starts_with("llvm.min") {
-                self.emit(IrOp::FCmpLt64, lt, a, b, 0);
+                self.emit(IrOp::FCmpLt64, lt, args[0], args[1], 0);
             } else {
-                self.emit(IrOp::FCmpLt64, lt, b, a, 0);
+                self.emit(IrOp::FCmpLt64, lt, args[1], args[0], 0);
             }
-            return self.emit_select_bits(d, lt, a, b);
+            return self.emit_select_bits(d, lt, args[0], args[1]);
+        }
+
+        if args.len() == 1 && ret_ty.is_float_ty() {
+            let mode = if callee.starts_with("llvm.trunc.") {
+                Some(RoundMode::Trunc)
+            } else if callee.starts_with("llvm.floor.") {
+                Some(RoundMode::Floor)
+            } else if callee.starts_with("llvm.ceil.") {
+                Some(RoundMode::Ceil)
+            } else if callee.starts_with("llvm.round.")
+                || callee.starts_with("llvm.rint.")
+                || callee.starts_with("llvm.nearbyint.")
+                || callee.starts_with("llvm.roundeven.")
+            {
+                Some(RoundMode::Round)
+            } else {
+                None
+            };
+            if let Some(m) = mode {
+                return self.emit_f64_round_op(d, args[0], m);
+            }
         }
 
         Err(format!("unsupported LLVM intrinsic @{callee}"))
+    }
+
+    fn lower_intrinsic(
+        &mut self,
+        dst: Option<&str>,
+        ret_ty: &LlvmType,
+        callee: &str,
+        args: &[(LlvmType, Val)],
+    ) -> Result<(), String> {
+        // Handle void memory intrinsics FIRST (before checking `dst`)!
+        if is_memset_intrinsic(callee) {
+            return self.emit_memset(args);
+        }
+        if is_memcpy_intrinsic(callee) {
+            return self.emit_memcpy_or_memmove(false, args);
+        }
+        if is_memmove_intrinsic(callee) {
+            return self.emit_memcpy_or_memmove(true, args);
+        }
+
+        let Some(dst_name) = dst else {
+            return Err(format!("unsupported LLVM intrinsic @{callee}"));
+        };
+
+        // Overflow-checked arithmetic returning `{iN, i1}`.
+        let ov_op = if callee.starts_with("llvm.uadd.with.overflow.") {
+            Some(OverflowOp::UAdd)
+        } else if callee.starts_with("llvm.usub.with.overflow.") {
+            Some(OverflowOp::USub)
+        } else if callee.starts_with("llvm.sadd.with.overflow.") {
+            Some(OverflowOp::SAdd)
+        } else if callee.starts_with("llvm.ssub.with.overflow.") {
+            Some(OverflowOp::SSub)
+        } else if callee.starts_with("llvm.umul.with.overflow.") {
+            Some(OverflowOp::UMul)
+        } else if callee.starts_with("llvm.smul.with.overflow.") {
+            Some(OverflowOp::SMul)
+        } else {
+            None
+        };
+        if let Some(op) = ov_op {
+            if args.len() == 2 && args[0].0.is_scalar_value() {
+                let w = args[0]
+                    .0
+                    .int_width()
+                    .ok_or_else(|| format!("unsupported {callee} type"))?;
+                let a = self.materialize_val(&args[0].1, &args[0].0)?;
+                let b = self.materialize_val(&args[1].1, &args[1].0)?;
+                let d_lanes = self
+                    .ssa_agg_vregs
+                    .get(dst_name)
+                    .cloned()
+                    .ok_or_else(|| format!("missing aggregate vregs for `%{dst_name}`"))?;
+                if d_lanes.len() != 2 {
+                    return Err(format!("unexpected overflow return lanes for @{callee}"));
+                }
+                return self.emit_overflow_op(op, d_lanes[0], d_lanes[1], a, b, w);
+            }
+        }
+
+        // Vector reduction intrinsics (`llvm.vector.reduce.{add,mul,and,or,xor,smin,smax,umin,umax,fadd,fmin,fmax}`).
+        if let Some(rest) = callee.strip_prefix("llvm.vector.reduce.") {
+            if let Some(vec_arg) = args.last() {
+                if let LlvmType::Vector(n, elem) = &vec_arg.0 {
+                    if *n <= MAX_VEC_LANES as u64 && elem.is_scalar_value() && ret_ty.is_scalar_value() {
+                        let d = self.ssa_vreg[dst_name];
+                        let lanes = self.materialize_agg_val(&vec_arg.1, &vec_arg.0)?;
+                        let mut acc = if rest.starts_with("fadd.") && args.len() == 2 {
+                            self.materialize_val(&args[0].1, &args[0].0)?
+                        } else {
+                            lanes[0]
+                        };
+                        let start_idx = if rest.starts_with("fadd.") && args.len() == 2 {
+                            0
+                        } else {
+                            1
+                        };
+                        for &lv in &lanes[start_idx..] {
+                            let next = self.alloc_reg()?;
+                            if rest.starts_with("add.") {
+                                self.emit(IrOp::Add, next, acc, lv, 0);
+                            } else if rest.starts_with("mul.") {
+                                self.emit(IrOp::Mul, next, acc, lv, 0);
+                            } else if rest.starts_with("and.") {
+                                self.emit(IrOp::BitAnd, next, acc, lv, 0);
+                            } else if rest.starts_with("or.") {
+                                self.emit(IrOp::BitOr, next, acc, lv, 0);
+                            } else if rest.starts_with("xor.") {
+                                self.emit(IrOp::BitXor, next, acc, lv, 0);
+                            } else if rest.starts_with("fadd.") {
+                                self.emit(IrOp::FAdd64, next, acc, lv, 0);
+                            } else if rest.starts_with("smin.") {
+                                self.emit_scalar_intrinsic(next, elem, elem, "llvm.smin.", &[acc, lv])?;
+                            } else if rest.starts_with("smax.") {
+                                self.emit_scalar_intrinsic(next, elem, elem, "llvm.smax.", &[acc, lv])?;
+                            } else if rest.starts_with("umin.") {
+                                self.emit_scalar_intrinsic(next, elem, elem, "llvm.umin.", &[acc, lv])?;
+                            } else if rest.starts_with("umax.") {
+                                self.emit_scalar_intrinsic(next, elem, elem, "llvm.umax.", &[acc, lv])?;
+                            } else if rest.starts_with("fmin.") {
+                                self.emit_scalar_intrinsic(next, elem, elem, "llvm.minnum.", &[acc, lv])?;
+                            } else if rest.starts_with("fmax.") {
+                                self.emit_scalar_intrinsic(next, elem, elem, "llvm.maxnum.", &[acc, lv])?;
+                            } else {
+                                return Err(format!("unsupported LLVM intrinsic @{callee}"));
+                            }
+                            acc = next;
+                        }
+                        self.emit(IrOp::Copy, d, acc, 0, 0);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        // Elementwise small-vector intrinsics (`<N x T>` where `N <= MAX_VEC_LANES`).
+        if let LlvmType::Vector(n, ret_elem) = ret_ty {
+            if *n <= MAX_VEC_LANES as u64 && ret_elem.is_scalar_value() {
+                let d_lanes = self.ssa_agg_vregs[dst_name].clone();
+                let mut arg_lanes: Vec<Vec<u16>> = Vec::with_capacity(args.len());
+                for (aty, aval) in args {
+                    if let LlvmType::Vector(an, _) = aty {
+                        if *an == *n {
+                            arg_lanes.push(self.materialize_agg_val(aval, aty)?);
+                        } else {
+                            return Err(format!("unsupported vector intrinsic arg `{aty:?}` in @{callee}"));
+                        }
+                    } else if aty.is_scalar_value() {
+                        let s = self.materialize_val(aval, aty)?;
+                        arg_lanes.push(vec![s; *n as usize]);
+                    } else {
+                        return Err(format!("unsupported intrinsic arg `{aty:?}` in @{callee}"));
+                    }
+                }
+                let arg0_elem = match args.first() {
+                    Some((LlvmType::Vector(_, e), _)) => e.as_ref(),
+                    Some((t, _)) => t,
+                    None => ret_elem.as_ref(),
+                };
+                for i in 0..d_lanes.len() {
+                    let lane_args: Vec<u16> = arg_lanes.iter().map(|v| v[i]).collect();
+                    self.emit_scalar_intrinsic(d_lanes[i], ret_elem, arg0_elem, callee, &lane_args)?;
+                }
+                return Ok(());
+            }
+        }
+
+        // Standard scalar intrinsic.
+        if !ret_ty.is_scalar_value() {
+            return Err(format!("unsupported LLVM intrinsic @{callee}"));
+        }
+        let d = self.ssa_vreg[dst_name];
+        let mut scalar_args = Vec::with_capacity(args.len());
+        for (aty, aval) in args {
+            if !aty.is_scalar_value() {
+                return Err(format!("unsupported LLVM intrinsic @{callee}"));
+            }
+            scalar_args.push(self.materialize_val(aval, aty)?);
+        }
+        let arg0_ty = args.first().map(|(t, _)| t).unwrap_or(ret_ty);
+        self.emit_scalar_intrinsic(d, ret_ty, arg0_ty, callee, &scalar_args)
     }
 }
 
@@ -4345,9 +7399,12 @@ fn lower_single_function(
         return Err("empty function body".into());
     }
 
-    // Clone and run LLVM-level pre-passes: `-O0` ptr-alloca propagation + alloca-escaping inlining.
+    // Clone and run LLVM-level pre-passes:
+    // 1. `-O0` ptr-alloca propagation + alloca-escaping inlining.
+    // 2. CFG simplification & jump-threading (folds empty trampolines / linear chains / dead blocks).
     let mut func = orig.clone();
     inline_alloca_escaping_calls(&mut func, all_funcs);
+    simplify_cfg(&mut func);
 
     // Quick scan for parse-time unsupported instructions before doing heavier work.
     for b in &func.blocks {
@@ -4358,9 +7415,10 @@ fn lower_single_function(
         }
     }
 
-    // Pre-assign vregs: params first, then SROA slots, then all non-alloca SSA defs.
+    // Pre-assign vregs: params first, then SROA slots, then all non-alloca SSA defs (scalar & agg).
     let mut next_reg: u16 = 0;
     let mut ssa_vreg: HashMap<String, u16> = HashMap::new();
+    let mut ssa_agg_vregs: HashMap<String, Vec<u16>> = HashMap::new();
 
     for (_, pname) in &func.params {
         let r = next_reg;
@@ -4374,16 +7432,30 @@ fn lower_single_function(
 
     for b in &func.blocks {
         for inst in &b.insts {
-            if let Some((dst, _)) = inst.dst_and_type() {
+            if let Some((dst, ty)) = inst.dst_and_type(structs) {
                 if sroa.ptr_map.contains_key(dst) {
                     continue;
                 }
-                if !ssa_vreg.contains_key(dst) {
-                    let r = next_reg;
-                    next_reg = next_reg
-                        .checked_add(1)
-                        .ok_or_else(|| "vreg overflow".to_string())?;
-                    ssa_vreg.insert(dst.to_string(), r);
+                if ty.is_scalar_value() {
+                    if !ssa_vreg.contains_key(dst) {
+                        let r = next_reg;
+                        next_reg = next_reg
+                            .checked_add(1)
+                            .ok_or_else(|| "vreg overflow".to_string())?;
+                        ssa_vreg.insert(dst.to_string(), r);
+                    }
+                } else if let Some(lanes) = agg_lane_types(&ty, structs) {
+                    if !ssa_agg_vregs.contains_key(dst) {
+                        let mut regs = Vec::with_capacity(lanes.len());
+                        for _ in 0..lanes.len() {
+                            let r = next_reg;
+                            next_reg = next_reg
+                                .checked_add(1)
+                                .ok_or_else(|| "vreg overflow".to_string())?;
+                            regs.push(r);
+                        }
+                        ssa_agg_vregs.insert(dst.to_string(), regs);
+                    }
                 }
             }
         }
@@ -4391,23 +7463,38 @@ fn lower_single_function(
 
     // Collect PHI nodes per `(pred_block_label, target_block_label)`.
     // Also record which blocks use each PHI dst so we know when a critical edge must be split.
-    let mut edge_phis: HashMap<(String, String), Vec<(u16, Val, LlvmType)>> = HashMap::new();
+    let mut edge_phis: HashMap<(String, String), Vec<PhiCopyEntry>> = HashMap::new();
     let mut phi_dst_owner_block: HashMap<String, String> = HashMap::new();
     for b in &func.blocks {
         for inst in &b.insts {
             if let ParsedInst::Phi { dst, ty, incoming } = inst {
-                if !ty.is_scalar_value() {
-                    return Err(format!("unsupported phi type `{ty:?}`"));
-                }
-                let d_reg = ssa_vreg[dst];
                 phi_dst_owner_block.insert(dst.clone(), b.label.clone());
-                for (val, pred) in incoming {
-                    let entries = edge_phis
-                        .entry((pred.clone(), b.label.clone()))
-                        .or_default();
-                    if !entries.iter().any(|(existing_dst, _, _)| *existing_dst == d_reg) {
-                        entries.push((d_reg, val.clone(), ty.clone()));
+                if ty.is_scalar_value() {
+                    let d_reg = ssa_vreg[dst];
+                    for (val, pred) in incoming {
+                        let entries = edge_phis
+                            .entry((pred.clone(), b.label.clone()))
+                            .or_default();
+                        if !entries.iter().any(|e| e.dst_regs() == [d_reg]) {
+                            entries.push(PhiCopyEntry::Scalar(d_reg, val.clone(), ty.clone()));
+                        }
                     }
+                } else if agg_lane_types(ty, structs).is_some() {
+                    let d_lanes = ssa_agg_vregs[dst].clone();
+                    for (val, pred) in incoming {
+                        let entries = edge_phis
+                            .entry((pred.clone(), b.label.clone()))
+                            .or_default();
+                        if !entries.iter().any(|e| e.dst_regs() == d_lanes.as_slice()) {
+                            entries.push(PhiCopyEntry::Agg(
+                                d_lanes.clone(),
+                                val.clone(),
+                                ty.clone(),
+                            ));
+                        }
+                    }
+                } else {
+                    return Err(format!("unsupported phi type `{ty:?}`"));
                 }
             }
         }
@@ -4431,13 +7518,17 @@ fn lower_single_function(
             }
         }
     }
-    let phi_vreg_used_outside: HashSet<u16> = phi_used_outside
-        .iter()
-        .filter_map(|n| ssa_vreg.get(n).copied())
-        .collect();
+    let mut phi_vreg_used_outside: HashSet<u16> = HashSet::new();
+    for n in &phi_used_outside {
+        if let Some(&r) = ssa_vreg.get(n) {
+            phi_vreg_used_outside.insert(r);
+        }
+        if let Some(rs) = ssa_agg_vregs.get(n) {
+            phi_vreg_used_outside.extend(rs.iter().copied());
+        }
+    }
 
-    // Determine which blocks need labels (any block jumped to by a branch/switch/trampoline).
-    // We'll allocate labels lazily via `get_or_alloc_label` and check targeted blocks first.
+    // Determine which blocks need labels (any block jumped to by a non-fallthrough branch/switch).
     let mut targeted_blocks: HashSet<String> = HashSet::new();
     for (bi, b) in func.blocks.iter().enumerate() {
         let next_lbl = func.blocks.get(bi + 1).map(|nb| nb.label.as_str());
@@ -4453,8 +7544,12 @@ fn lower_single_function(
                     false_target,
                     ..
                 } => {
-                    targeted_blocks.insert(false_target.clone());
-                    if Some(true_target.as_str()) != next_lbl {
+                    if Some(true_target.as_str()) == next_lbl {
+                        targeted_blocks.insert(false_target.clone());
+                    } else if Some(false_target.as_str()) == next_lbl {
+                        targeted_blocks.insert(true_target.clone());
+                    } else {
+                        targeted_blocks.insert(false_target.clone());
                         targeted_blocks.insert(true_target.clone());
                     }
                 }
@@ -4463,7 +7558,9 @@ fn lower_single_function(
                     cases,
                     ..
                 } => {
-                    targeted_blocks.insert(default_target.clone());
+                    if Some(default_target.as_str()) != next_lbl {
+                        targeted_blocks.insert(default_target.clone());
+                    }
                     for (_, t) in cases {
                         targeted_blocks.insert(t.clone());
                     }
@@ -4473,6 +7570,11 @@ fn lower_single_function(
         }
     }
 
+    let sret_vreg = func
+        .sret_param_idx
+        .and_then(|idx| func.params.get(idx))
+        .and_then(|(_, pname)| ssa_vreg.get(pname).copied());
+
     let mut em = FnEmitter {
         structs,
         defined_names,
@@ -4480,10 +7582,13 @@ fn lower_single_function(
         call_sites: Vec::new(),
         next_reg,
         ssa_vreg,
+        ssa_agg_vregs,
+        sret_vreg,
         sroa,
         label_ids: HashMap::new(),
         next_label: 0,
         branch_count: 0,
+        mem_loop_counter: 0,
     };
 
     // Emit Param instructions at function entry.
@@ -4504,13 +7609,13 @@ fn lower_single_function(
     }
 
     // Pending critical-edge trampolines: `(trampoline_label, real_target_label, phi_copies)`.
-    let mut trampolines: Vec<(String, String, Vec<(u16, Val, LlvmType)>)> = Vec::new();
+    let mut trampolines: Vec<(String, String, Vec<PhiCopyEntry>)> = Vec::new();
     let mut tramp_counter = 0usize;
 
     let mut make_trampoline = |pred: &str,
                                target: &str,
-                               copies: Vec<(u16, Val, LlvmType)>,
-                               tramps: &mut Vec<(String, String, Vec<(u16, Val, LlvmType)>)>|
+                               copies: Vec<PhiCopyEntry>,
+                               tramps: &mut Vec<(String, String, Vec<PhiCopyEntry>)>|
      -> String {
         tramp_counter += 1;
         let lbl = format!("__edge_{tramp_counter}_{pred}_{target}");
@@ -4556,67 +7661,128 @@ fn lower_single_function(
                     let t_copies = edge_phis.get(&(block.label.clone(), true_target.clone()));
                     let f_copies = edge_phis.get(&(block.label.clone(), false_target.clone()));
 
-                    // Decide if each edge's PHI copies can be placed inline safely or need a trampoline.
-                    let conflict_between_edges = match (t_copies, f_copies) {
-                        (Some(tc), Some(fc)) => tc
-                            .iter()
-                            .any(|(td, _, _)| fc.iter().any(|(fd, _, _)| fd == td)),
-                        _ => false,
-                    };
-                    let t_needs_tramp = t_copies.is_some_and(|tc| {
-                        conflict_between_edges
-                            || tc.iter().any(|(d, _, _)| {
-                                *d == cond_reg || phi_vreg_used_outside.contains(d)
-                            })
-                    });
-                    let f_needs_tramp = f_copies.is_some_and(|fc| {
-                        conflict_between_edges
-                            || fc.iter().any(|(d, _, _)| {
-                                *d == cond_reg || phi_vreg_used_outside.contains(d)
-                            })
-                    });
+                    let true_falls_through = Some(true_target.as_str()) == next_lbl;
+                    let false_falls_through =
+                        !true_falls_through && Some(false_target.as_str()) == next_lbl;
 
-                    // Emit safe inline copies before branch (note: cond_reg is already computed!).
-                    if !t_needs_tramp {
+                    if true_falls_through {
+                        // Branch to `false_target` when cond == 0, then emit `t_copies` inline
+                        // on the fallthrough path into `true_target` (zero trampoline for true edge!).
+                        let f_needs_tramp = f_copies.is_some_and(|fc| {
+                            let conflicts_t = t_copies.is_some_and(|tc| {
+                                fc.iter().any(|fe| {
+                                    fe.dst_regs().iter().any(|fd| {
+                                        tc.iter().any(|te| te.dst_regs().contains(fd))
+                                    })
+                                })
+                            });
+                            conflicts_t
+                                || fc.iter().any(|fe| {
+                                    fe.dst_regs().iter().any(|d| {
+                                        *d == cond_reg || phi_vreg_used_outside.contains(d)
+                                    })
+                                })
+                        });
+                        let eff_false = if f_needs_tramp {
+                            targeted_blocks.insert(false_target.clone());
+                            make_trampoline(
+                                &block.label,
+                                false_target,
+                                f_copies.unwrap().clone(),
+                                &mut trampolines,
+                            )
+                        } else {
+                            if let Some(fc) = f_copies {
+                                em.emit_parallel_phi_copies(fc)?;
+                            }
+                            false_target.clone()
+                        };
+                        em.emit_br_if_zero(cond_reg, &eff_false)?;
                         if let Some(tc) = t_copies {
                             em.emit_parallel_phi_copies(tc)?;
                         }
-                    }
-                    if !f_needs_tramp {
+                    } else if false_falls_through {
+                        // Invert condition so `BrIfZero(not_cond, eff_true)` jumps when cond != 0,
+                        // and falls through directly into `false_target` (saves 1 Jmp + 1 label!).
+                        let c1 = em.zext_width(cond_reg, 1)?;
+                        let one = em.emit_const(1)?;
+                        let not_cond = em.alloc_reg()?;
+                        em.emit(IrOp::BitXor, not_cond, c1, one, 0);
+
+                        let t_needs_tramp = t_copies.is_some_and(|tc| {
+                            let conflicts_f = f_copies.is_some_and(|fc| {
+                                tc.iter().any(|te| {
+                                    te.dst_regs().iter().any(|td| {
+                                        fc.iter().any(|fe| fe.dst_regs().contains(td))
+                                    })
+                                })
+                            });
+                            conflicts_f
+                                || tc.iter().any(|te| {
+                                    te.dst_regs().iter().any(|d| {
+                                        *d == not_cond
+                                            || *d == cond_reg
+                                            || phi_vreg_used_outside.contains(d)
+                                    })
+                                })
+                        });
+                        let eff_true = if t_needs_tramp {
+                            targeted_blocks.insert(true_target.clone());
+                            make_trampoline(
+                                &block.label,
+                                true_target,
+                                t_copies.unwrap().clone(),
+                                &mut trampolines,
+                            )
+                        } else {
+                            if let Some(tc) = t_copies {
+                                em.emit_parallel_phi_copies(tc)?;
+                            }
+                            true_target.clone()
+                        };
+                        em.emit_br_if_zero(not_cond, &eff_true)?;
                         if let Some(fc) = f_copies {
                             em.emit_parallel_phi_copies(fc)?;
                         }
-                    }
-
-                    let eff_false = if f_needs_tramp {
-                        let lbl = make_trampoline(
-                            &block.label,
-                            false_target,
-                            f_copies.unwrap().clone(),
-                            &mut trampolines,
-                        );
-                        targeted_blocks.insert(false_target.clone());
-                        lbl
                     } else {
-                        false_target.clone()
-                    };
-
-                    let eff_true = if t_needs_tramp {
-                        let lbl = make_trampoline(
-                            &block.label,
-                            true_target,
-                            t_copies.unwrap().clone(),
-                            &mut trampolines,
-                        );
-                        targeted_blocks.insert(true_target.clone());
-                        lbl
-                    } else {
-                        true_target.clone()
-                    };
-
-                    em.emit_br_if_zero(cond_reg, &eff_false)?;
-                    if Some(eff_true.as_str()) != next_lbl {
-                        em.emit_jmp(&eff_true)?;
+                        // Neither target is next_lbl: standard `BrIfZero(cond, eff_false); Jmp(eff_true)`.
+                        let conflict_between_edges = match (t_copies, f_copies) {
+                            (Some(tc), Some(fc)) => tc.iter().any(|te| {
+                                te.dst_regs()
+                                    .iter()
+                                    .any(|td| fc.iter().any(|fe| fe.dst_regs().contains(td)))
+                            }),
+                            _ => false,
+                        };
+                        let f_needs_tramp = f_copies.is_some_and(|fc| {
+                            conflict_between_edges
+                                || fc.iter().any(|fe| {
+                                    fe.dst_regs().iter().any(|d| {
+                                        *d == cond_reg || phi_vreg_used_outside.contains(d)
+                                    })
+                                })
+                        });
+                        let eff_false = if f_needs_tramp {
+                            targeted_blocks.insert(false_target.clone());
+                            make_trampoline(
+                                &block.label,
+                                false_target,
+                                f_copies.unwrap().clone(),
+                                &mut trampolines,
+                            )
+                        } else {
+                            if let Some(fc) = f_copies {
+                                em.emit_parallel_phi_copies(fc)?;
+                            }
+                            false_target.clone()
+                        };
+                        em.emit_br_if_zero(cond_reg, &eff_false)?;
+                        // After `BrIfZero`, we are exclusively on the true edge: emit `t_copies`
+                        // inline before `Jmp(true_target)` with ZERO trampoline needed!
+                        if let Some(tc) = t_copies {
+                            em.emit_parallel_phi_copies(tc)?;
+                        }
+                        em.emit_jmp(true_target)?;
                     }
                 }
                 ParsedInst::Switch {
@@ -4664,9 +7830,7 @@ fn lower_single_function(
                 ParsedInst::Ret { .. } | ParsedInst::Unreachable => {
                     em.lower_inst(term)?;
                 }
-                _ => {
-                    // Block had no explicit terminator (unlikely in valid LLVM IR).
-                }
+                _ => {}
             }
         }
     }
@@ -4707,6 +7871,7 @@ fn lower_single_function(
 // ============================================================================
 
 #[cfg(test)]
+#[allow(unused_variables)]
 mod tests {
     use super::*;
     use gpucxx_codegen::{codegen_module_cpu, optimize_ir_module};
@@ -5237,6 +8402,634 @@ entry:
                 gpucxx_codegen::jit_exec_i64(&res, "test_bits", &[0]).unwrap(),
                 128
             );
+        }
+    }
+
+    #[test]
+    fn clang_memcpy_memmove_memset_jit() {
+        let cpp = r#"
+#include <cstdint>
+#include <cstring>
+
+extern "C" void copy_small(uint8_t* dst, const uint8_t* src) {
+    std::memcpy(dst, src, 19);
+}
+
+extern "C" void copy_large(uint8_t* dst, const uint8_t* src) {
+    std::memcpy(dst, src, 100);
+}
+
+extern "C" void copy_var(uint8_t* dst, const uint8_t* src, uint64_t n) {
+    std::memcpy(dst, src, n);
+}
+
+extern "C" void move_small(uint8_t* dst, const uint8_t* src) {
+    std::memmove(dst, src, 21);
+}
+
+extern "C" void move_var(uint8_t* dst, const uint8_t* src, uint64_t n) {
+    std::memmove(dst, src, n);
+}
+
+extern "C" void fill_small(uint8_t* dst, uint8_t v) {
+    std::memset(dst, v, 21);
+}
+
+extern "C" void fill_large(uint8_t* dst, uint8_t v) {
+    std::memset(dst, v, 100);
+}
+
+extern "C" void fill_var(uint8_t* dst, uint8_t v, uint64_t n) {
+    std::memset(dst, v, n);
+}
+"#;
+        for opt in ["-O1", "-O2"] {
+            let Some(ll) = emit_ll_with_clang(cpp, opt) else {
+                return;
+            };
+            let (mut module, report) = parse_llvm_ir_with_report(&ll).expect("parse mem ops IR");
+            assert_eq!(
+                report.imported_fns, 8,
+                "[{opt}] expected all 8 mem functions imported, report={report:?}"
+            );
+            optimize_ir_module(&mut module);
+            let res = codegen_module_cpu(&module, TargetAbi::host_default())
+                .unwrap_or_else(|e| panic!("[{opt}] codegen failed: {e}"));
+
+            #[cfg(windows)]
+            {
+                let mut src = [0u8; 128];
+                for (i, b) in src.iter_mut().enumerate() {
+                    *b = ((i * 7 + 13) & 0xFF) as u8;
+                }
+
+                // Small constant memcpy (19B)
+                let mut dst = [0xAAu8; 32];
+                gpucxx_codegen::jit_exec_i64(
+                    &res,
+                    "copy_small",
+                    &[dst.as_mut_ptr() as i64, src.as_ptr() as i64],
+                )
+                .unwrap();
+                assert_eq!(&dst[..19], &src[..19], "[{opt}] copy_small body");
+                assert_eq!(dst[19], 0xAA, "[{opt}] copy_small sentinel");
+
+                // Large constant memcpy (100B word loop + 4B tail)
+                let mut dst_l = [0xBBu8; 110];
+                gpucxx_codegen::jit_exec_i64(
+                    &res,
+                    "copy_large",
+                    &[dst_l.as_mut_ptr() as i64, src.as_ptr() as i64],
+                )
+                .unwrap();
+                assert_eq!(&dst_l[..100], &src[..100], "[{opt}] copy_large body");
+                assert_eq!(dst_l[100], 0xBB, "[{opt}] copy_large sentinel");
+
+                // Variable memcpy
+                let mut dst_v = [0xCCu8; 64];
+                gpucxx_codegen::jit_exec_i64(
+                    &res,
+                    "copy_var",
+                    &[dst_v.as_mut_ptr() as i64, src.as_ptr() as i64, 37],
+                )
+                .unwrap();
+                assert_eq!(&dst_v[..37], &src[..37], "[{opt}] copy_var body");
+                assert_eq!(dst_v[37], 0xCC, "[{opt}] copy_var sentinel");
+
+                // Small overlapping memmove backward (dst > src)
+                let mut ov1 = [0u8; 32];
+                for i in 0..32 {
+                    ov1[i] = i as u8;
+                }
+                gpucxx_codegen::jit_exec_i64(
+                    &res,
+                    "move_small",
+                    &[unsafe { ov1.as_mut_ptr().add(5) } as i64, ov1.as_ptr() as i64],
+                )
+                .unwrap();
+                let expected_ov1: Vec<u8> = (0u8..21).collect();
+                assert_eq!(&ov1[5..26], &expected_ov1[..], "[{opt}] move_small overlap bwd");
+
+                // Large overlapping memmove backward AND forward (dst > src and dst < src)
+                let mut ov2: Vec<u8> = (0u8..120).collect();
+                gpucxx_codegen::jit_exec_i64(
+                    &res,
+                    "move_var",
+                    &[unsafe { ov2.as_mut_ptr().add(11) } as i64, ov2.as_ptr() as i64, 75],
+                )
+                .unwrap();
+                let expected_bwd: Vec<u8> = (0u8..75).collect();
+                assert_eq!(&ov2[11..86], &expected_bwd[..], "[{opt}] move_var overlap bwd");
+
+                let mut ov3: Vec<u8> = (0u8..120).collect();
+                gpucxx_codegen::jit_exec_i64(
+                    &res,
+                    "move_var",
+                    &[ov3.as_mut_ptr() as i64, unsafe { ov3.as_ptr().add(9) } as i64, 75],
+                )
+                .unwrap();
+                let expected_fwd: Vec<u8> = (9u8..84).collect();
+                assert_eq!(&ov3[..75], &expected_fwd[..], "[{opt}] move_var overlap fwd");
+
+                // Small, large, and variable memset
+                let mut f1 = [0u8; 32];
+                gpucxx_codegen::jit_exec_i64(&res, "fill_small", &[f1.as_mut_ptr() as i64, 0x5A])
+                    .unwrap();
+                assert!(f1[..21].iter().all(|&b| b == 0x5A), "[{opt}] fill_small");
+                assert_eq!(f1[21], 0, "[{opt}] fill_small sentinel");
+
+                let mut f2 = [0u8; 110];
+                gpucxx_codegen::jit_exec_i64(&res, "fill_large", &[f2.as_mut_ptr() as i64, 0x3C])
+                    .unwrap();
+                assert!(f2[..100].iter().all(|&b| b == 0x3C), "[{opt}] fill_large");
+                assert_eq!(f2[100], 0, "[{opt}] fill_large sentinel");
+
+                let mut f3 = [0u8; 64];
+                gpucxx_codegen::jit_exec_i64(
+                    &res,
+                    "fill_var",
+                    &[f3.as_mut_ptr() as i64, 0x7E, 29],
+                )
+                .unwrap();
+                assert!(f3[..29].iter().all(|&b| b == 0x7E), "[{opt}] fill_var");
+                assert_eq!(f3[29], 0, "[{opt}] fill_var sentinel");
+            }
+        }
+    }
+
+    #[test]
+    fn unit_aggregate_ssa_overflow_saturating_bitreverse_and_round() {
+        let ll = r#"
+define dso_local i64 @test_agg_pair(i64 %a, i64 %b, i64 %flag) {
+entry:
+  %p0 = insertvalue { i64, i64 } undef, i64 %a, 0
+  %p1 = insertvalue { i64, i64 } %p0, i64 %b, 1
+  %q0 = insertvalue { i64, i64 } zeroinitializer, i64 %b, 0
+  %q1 = insertvalue { i64, i64 } %q0, i64 %a, 1
+  %c = icmp ne i64 %flag, 0
+  %sel = select i1 %c, { i64, i64 } %p1, { i64, i64 } %q1
+  %x = extractvalue { i64, i64 } %sel, 0
+  %y = extractvalue { i64, i64 } %sel, 1
+  %d = sub i64 %x, %y
+  ret i64 %d
+}
+
+define dso_local i64 @test_sat_ops(i64 %mode, i64 %a, i64 %b) {
+entry:
+  switch i64 %mode, label %def [
+    i64 0, label %c0
+    i64 1, label %c1
+    i64 2, label %c2
+    i64 3, label %c3
+    i64 4, label %c4
+  ]
+c0:
+  %r0 = call i64 @llvm.uadd.sat.i64(i64 %a, i64 %b)
+  ret i64 %r0
+c1:
+  %r1 = call i64 @llvm.usub.sat.i64(i64 %a, i64 %b)
+  ret i64 %r1
+c2:
+  %r2 = call i64 @llvm.sadd.sat.i64(i64 %a, i64 %b)
+  ret i64 %r2
+c3:
+  %r3 = call i64 @llvm.ssub.sat.i64(i64 %a, i64 %b)
+  ret i64 %r3
+c4:
+  %a32 = trunc i64 %a to i32
+  %b32 = trunc i64 %b to i32
+  %r4 = call i32 @llvm.usub.sat.i32(i32 %a32, i32 %b32)
+  %z4 = zext i32 %r4 to i64
+  ret i64 %z4
+def:
+  ret i64 0
+}
+
+define dso_local i64 @test_overflow_ops(i64 %mode, i64 %a, i64 %b, ptr %out_val) {
+entry:
+  switch i64 %mode, label %def [
+    i64 0, label %c0
+    i64 1, label %c1
+    i64 2, label %c2
+    i64 3, label %c3
+    i64 4, label %c4
+    i64 5, label %c5
+  ]
+c0:
+  %o0 = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 %a, i64 %b)
+  %v0 = extractvalue { i64, i1 } %o0, 0
+  %f0 = extractvalue { i64, i1 } %o0, 1
+  store i64 %v0, ptr %out_val
+  %z0 = zext i1 %f0 to i64
+  ret i64 %z0
+c1:
+  %o1 = call { i64, i1 } @llvm.usub.with.overflow.i64(i64 %a, i64 %b)
+  %v1 = extractvalue { i64, i1 } %o1, 0
+  %f1 = extractvalue { i64, i1 } %o1, 1
+  store i64 %v1, ptr %out_val
+  %z1 = zext i1 %f1 to i64
+  ret i64 %z1
+c2:
+  %o2 = call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 %a, i64 %b)
+  %v2 = extractvalue { i64, i1 } %o2, 0
+  %f2 = extractvalue { i64, i1 } %o2, 1
+  store i64 %v2, ptr %out_val
+  %z2 = zext i1 %f2 to i64
+  ret i64 %z2
+c3:
+  %o3 = call { i64, i1 } @llvm.ssub.with.overflow.i64(i64 %a, i64 %b)
+  %v3 = extractvalue { i64, i1 } %o3, 0
+  %f3 = extractvalue { i64, i1 } %o3, 1
+  store i64 %v3, ptr %out_val
+  %z3 = zext i1 %f3 to i64
+  ret i64 %z3
+c4:
+  %o4 = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 %a, i64 %b)
+  %v4 = extractvalue { i64, i1 } %o4, 0
+  %f4 = extractvalue { i64, i1 } %o4, 1
+  store i64 %v4, ptr %out_val
+  %z4 = zext i1 %f4 to i64
+  ret i64 %z4
+c5:
+  %o5 = call { i64, i1 } @llvm.smul.with.overflow.i64(i64 %a, i64 %b)
+  %v5 = extractvalue { i64, i1 } %o5, 0
+  %f5 = extractvalue { i64, i1 } %o5, 1
+  store i64 %v5, ptr %out_val
+  %z5 = zext i1 %f5 to i64
+  ret i64 %z5
+def:
+  ret i64 -1
+}
+
+define dso_local i64 @test_bitrev_scmp_round_i128(i64 %x, ptr %p1, ptr %p2) {
+entry:
+  %r8 = trunc i64 %x to i8
+  %br8 = call i8 @llvm.bitreverse.i8(i8 %r8)
+  %br8_64 = zext i8 %br8 to i64
+  %a128 = load i128, ptr %p1
+  %b128 = load i128, ptr %p2
+  %eq128 = icmp eq i128 %a128, %b128
+  %eq64 = zext i1 %eq128 to i64
+  %fd = sitofp i64 %x to double
+  %half = fmul double %fd, f0x3FE0000000000000
+  %fl = call double @llvm.floor.f64(double %half)
+  %cl = call double @llvm.ceil.f64(double %half)
+  %sumf = fadd double %fl, %cl
+  %sumi = fptosi double %sumf to i64
+  %s1 = shl i64 %eq64, 16
+  %s2 = add i64 %br8_64, %s1
+  %out = add i64 %s2, %sumi
+  ret i64 %out
+}
+
+define dso_local void @reject_unknown_void_intrinsic() {
+entry:
+  call void @llvm.definitely.unsupported.void.intrinsic()
+  ret void
+}
+"#;
+        let (mut module, report) = parse_llvm_ir_with_report(ll).expect("parse Wave 3 unit IR");
+        assert_eq!(report.total_fns, 5);
+        assert_eq!(report.imported_fns, 4, "skips={:?}", report.skip_reasons);
+        assert_eq!(report.skipped_fns, 1);
+        assert_eq!(report.skip_reasons[0].0, "reject_unknown_void_intrinsic");
+
+        optimize_ir_module(&mut module);
+        let res = codegen_module_cpu(&module, TargetAbi::host_default()).expect("codegen");
+
+        #[cfg(windows)]
+        {
+            // test_agg_pair
+            assert_eq!(gpucxx_codegen::jit_exec_i64(&res, "test_agg_pair", &[50, 12, 1]).unwrap(), 38);
+            assert_eq!(gpucxx_codegen::jit_exec_i64(&res, "test_agg_pair", &[50, 12, 0]).unwrap(), -38);
+
+            // test_sat_ops
+            assert_eq!(gpucxx_codegen::jit_exec_i64(&res, "test_sat_ops", &[0, -2, 10]).unwrap(), -1);
+            assert_eq!(gpucxx_codegen::jit_exec_i64(&res, "test_sat_ops", &[0, 10, 20]).unwrap(), 30);
+            assert_eq!(gpucxx_codegen::jit_exec_i64(&res, "test_sat_ops", &[1, 5, 10]).unwrap(), 0);
+            assert_eq!(gpucxx_codegen::jit_exec_i64(&res, "test_sat_ops", &[1, 10, 3]).unwrap(), 7);
+            assert_eq!(
+                gpucxx_codegen::jit_exec_i64(&res, "test_sat_ops", &[2, i64::MAX - 5, 10]).unwrap(),
+                i64::MAX
+            );
+            assert_eq!(
+                gpucxx_codegen::jit_exec_i64(&res, "test_sat_ops", &[2, i64::MIN + 5, -10]).unwrap(),
+                i64::MIN
+            );
+            assert_eq!(
+                gpucxx_codegen::jit_exec_i64(&res, "test_sat_ops", &[3, i64::MAX - 2, -5]).unwrap(),
+                i64::MAX
+            );
+            assert_eq!(
+                gpucxx_codegen::jit_exec_i64(&res, "test_sat_ops", &[3, i64::MIN + 2, 5]).unwrap(),
+                i64::MIN
+            );
+            assert_eq!(gpucxx_codegen::jit_exec_i64(&res, "test_sat_ops", &[4, 3, 10]).unwrap(), 0);
+            assert_eq!(gpucxx_codegen::jit_exec_i64(&res, "test_sat_ops", &[4, 10, 3]).unwrap(), 7);
+
+            // test_overflow_ops
+            let mut out_val = 0i64;
+            let ov = |mode: i64, a: i64, b: i64, slot: &mut i64| -> (i64, i64) {
+                let flag = gpucxx_codegen::jit_exec_i64(
+                    &res,
+                    "test_overflow_ops",
+                    &[mode, a, b, slot as *mut i64 as i64],
+                )
+                .unwrap();
+                (*slot, flag)
+            };
+            assert_eq!(ov(0, -1, 1, &mut out_val), (0, 1)); // uadd overflow
+            assert_eq!(ov(0, 10, 20, &mut out_val), (30, 0));
+            assert_eq!(ov(1, 3, 5, &mut out_val), (-2, 1)); // usub underflow
+            assert_eq!(ov(2, i64::MAX, 1, &mut out_val), (i64::MIN, 1)); // sadd overflow
+            assert_eq!(ov(3, i64::MIN, 1, &mut out_val), (i64::MAX, 1)); // ssub overflow
+            assert_eq!(ov(4, 1i64 << 32, 1i64 << 32, &mut out_val), (0, 1)); // umul 2^64 overflow
+            assert_eq!(ov(4, 1_000_000, 2_000_000, &mut out_val), (2_000_000_000_000, 0));
+            assert_eq!(ov(5, i64::MIN, -1, &mut out_val), (i64::MIN, 1)); // smul MIN * -1 overflow
+            assert_eq!(ov(5, i64::MIN, 1, &mut out_val), (i64::MIN, 0)); // smul MIN * 1 ok
+            assert_eq!(ov(5, -(1i64 << 32), 1i64 << 31, &mut out_val), (i64::MIN, 0)); // -2^63 ok
+            assert_eq!(ov(5, 1i64 << 32, 1i64 << 31, &mut out_val), (i64::MIN, 1)); // +2^63 overflow
+
+            // test_bitrev_scmp_round_i128
+            let g1: [u64; 2] = [0x1122_3344_5566_7788, 0x99AA_BBCC_DDEE_FF00];
+            let g2: [u64; 2] = [0x1122_3344_5566_7788, 0x99AA_BBCC_DDEE_FF00];
+            let g3: [u64; 2] = [0x1122_3344_5566_7788, 0x99AA_BBCC_DDEE_FF01];
+            // x = -3: r8 = 0xFD (0b11111101) -> rev8 = 0b10111111 = 191;
+            // half = -1.5 -> floor=-2, ceil=-1 -> sum=-3; eq=1 -> (1<<16) + 191 - 3 = 65724
+            assert_eq!(
+                gpucxx_codegen::jit_exec_i64(
+                    &res,
+                    "test_bitrev_scmp_round_i128",
+                    &[-3, g1.as_ptr() as i64, g2.as_ptr() as i64]
+                )
+                .unwrap(),
+                (1 << 16) + 191 - 3
+            );
+            assert_eq!(
+                gpucxx_codegen::jit_exec_i64(
+                    &res,
+                    "test_bitrev_scmp_round_i128",
+                    &[-3, g1.as_ptr() as i64, g3.as_ptr() as i64]
+                )
+                .unwrap(),
+                191 - 3
+            );
+        }
+    }
+
+    #[test]
+    fn unit_cfg_jump_threading_unlocks_over_64_raw_blocks() {
+        // Build an LLVM IR function with 80 raw basic blocks (> MAX_LABELS=64!):
+        // - 35 empty jump-only trampoline blocks chained together
+        // - 20 linear single-pred blocks that merge directly
+        // - 10 unreachable dead blocks
+        // - 12 duplicate `ret i64 42` blocks
+        // - plus a real loop with PHI computing sum(1..=n)
+        let mut ll = String::from("define dso_local i64 @deep_cfg(i64 %n) {\nentry:\n  %is_zero = icmp eq i64 %n, 0\n  br i1 %is_zero, label %ret_dup_0, label %tramp_0\n");
+        for i in 0..35 {
+            let next = if i + 1 < 35 {
+                format!("tramp_{}", i + 1)
+            } else {
+                "lin_0".to_string()
+            };
+            ll.push_str(&format!("tramp_{i}:\n  br label %{next}\n"));
+        }
+        for i in 0..20 {
+            let next = if i + 1 < 20 {
+                format!("lin_{}", i + 1)
+            } else {
+                "loop_hdr".to_string()
+            };
+            ll.push_str(&format!("lin_{i}:\n  %t_{i} = add i64 %n, {i}\n  br label %{next}\n"));
+        }
+        ll.push_str(
+            "loop_hdr:\n\
+             %i = phi i64 [ 0, %lin_19 ], [ %i1, %loop_hdr ]\n\
+             %acc = phi i64 [ 0, %lin_19 ], [ %acc1, %loop_hdr ]\n\
+             %i1 = add i64 %i, 1\n\
+             %acc1 = add i64 %acc, %i1\n\
+             %done = icmp eq i64 %i1, %n\n\
+             br i1 %done, label %exit, label %loop_hdr\n\
+             exit:\n\
+             ret i64 %acc1\n",
+        );
+        for i in 0..10 {
+            ll.push_str(&format!("dead_{i}:\n  br label %ret_dup_{i}\n"));
+        }
+        for i in 0..12 {
+            ll.push_str(&format!("ret_dup_{i}:\n  ret i64 42\n"));
+        }
+        ll.push_str("}\n");
+
+        let (mut module, report) = parse_llvm_ir_with_report(&ll).expect("parse deep_cfg");
+        assert_eq!(
+            report.imported_fns, 1,
+            "CFG jump-threading should reduce 80 raw blocks well below MAX_LABELS=64: {report:?}"
+        );
+        let label_count = module
+            .insts
+            .iter()
+            .filter(|i| i.op == IrOp::Label as u16)
+            .count();
+        assert!(
+            label_count < 10,
+            "expected < 10 final labels after jump-threading, got {label_count}"
+        );
+
+        optimize_ir_module(&mut module);
+        let res = codegen_module_cpu(&module, TargetAbi::host_default()).expect("codegen deep_cfg");
+
+        #[cfg(windows)]
+        {
+            assert_eq!(gpucxx_codegen::jit_exec_i64(&res, "deep_cfg", &[0]).unwrap(), 42);
+            assert_eq!(gpucxx_codegen::jit_exec_i64(&res, "deep_cfg", &[10]).unwrap(), 55);
+            assert_eq!(gpucxx_codegen::jit_exec_i64(&res, "deep_cfg", &[100]).unwrap(), 5050);
+        }
+    }
+
+    #[test]
+    fn unit_small_vector_slp_bitcast_and_sret_jit() {
+        let ll = r#"
+%struct.Bounds = type { i64, i32, i32 }
+
+define dso_local void @make_bounds(ptr sret(%struct.Bounds) align 8 %out, i32 %lo, i32 %hi) {
+entry:
+  call void @llvm.memset.p0.i64(ptr %out, i8 0, i64 16, i1 false)
+  %p_lo = getelementptr inbounds nuw i8, ptr %out, i64 8
+  store i32 %lo, ptr %p_lo, align 4
+  %p_hi = getelementptr inbounds nuw i8, ptr %out, i64 12
+  store i32 %hi, ptr %p_hi, align 4
+  ret void
+}
+
+define dso_local i64 @check_bounds_sroa(i32 %x, i32 %lo, i32 %hi) {
+entry:
+  %b = alloca %struct.Bounds, align 8
+  call void @make_bounds(ptr sret(%struct.Bounds) align 8 %b, i32 %lo, i32 %hi)
+  %p_lo = getelementptr inbounds nuw i8, ptr %b, i64 8
+  %v_lo = load i32, ptr %p_lo, align 4
+  %p_hi = getelementptr inbounds nuw i8, ptr %b, i64 12
+  %v_hi = load i32, ptr %p_hi, align 4
+  %ge = icmp sge i32 %x, %v_lo
+  %le = icmp sle i32 %x, %v_hi
+  %ok = and i1 %ge, %le
+  %res = zext i1 %ok to i64
+  ret i64 %res
+}
+
+define dso_local i64 @slp_vec4_check(ptr %p, i32 %seed) {
+entry:
+  %v0 = insertelement <4 x i32> poison, i32 %seed, i64 0
+  %splat = shufflevector <4 x i32> %v0, <4 x i32> poison, <4 x i32> zeroinitializer
+  %added = add <4 x i32> %splat, <i32 1, i32 2, i32 3, i32 4>
+  store <4 x i32> %added, ptr %p, align 4
+  %loaded = load <4 x i32>, ptr %p, align 4
+  %cmp = icmp sgt <4 x i32> %loaded, splat (i32 10)
+  %mask = bitcast <4 x i1> %cmp to i4
+  %sum = call i32 @llvm.vector.reduce.add.v4i32(<4 x i32> %loaded)
+  %m64 = zext i4 %mask to i64
+  %s64 = zext i32 %sum to i64
+  %hi = shl i64 %m64, 32
+  %out = or i64 %hi, %s64
+  ret i64 %out
+}
+"#;
+        let (mut module, report) = parse_llvm_ir_with_report(ll).expect("parse vector/sret IR");
+        assert_eq!(report.imported_fns, 3, "skips={:?}", report.skip_reasons);
+        optimize_ir_module(&mut module);
+        let res = codegen_module_cpu(&module, TargetAbi::host_default()).expect("codegen");
+
+        #[cfg(windows)]
+        {
+            // Direct sret call returns sret ptr in RAX and writes struct fields.
+            #[repr(C)]
+            struct Bounds {
+                err: i64,
+                lo: i32,
+                hi: i32,
+            }
+            let mut b = Bounds {
+                err: 999,
+                lo: 0,
+                hi: 0,
+            };
+            let ret_ptr = gpucxx_codegen::jit_exec_i64(
+                &res,
+                "make_bounds",
+                &[&mut b as *mut Bounds as i64, -5, 25],
+            )
+            .unwrap();
+            assert_eq!(ret_ptr, &mut b as *mut Bounds as i64);
+            assert_eq!(b.err, 0);
+            assert_eq!(b.lo, -5);
+            assert_eq!(b.hi, 25);
+
+            // Caller inlining sret + SROA memset!
+            assert_eq!(
+                gpucxx_codegen::jit_exec_i64(&res, "check_bounds_sroa", &[10, -5, 25]).unwrap(),
+                1
+            );
+            assert_eq!(
+                gpucxx_codegen::jit_exec_i64(&res, "check_bounds_sroa", &[30, -5, 25]).unwrap(),
+                0
+            );
+
+            // SLP <4 x i32> + shufflevector + bitcast <4 x i1> to i4 + vector.reduce.add
+            let mut buf = [0i32; 4];
+            // seed = 8 -> [9, 10, 11, 12]; > 10 mask = 0b1100 = 12; sum = 42
+            let got = gpucxx_codegen::jit_exec_i64(
+                &res,
+                "slp_vec4_check",
+                &[buf.as_mut_ptr() as i64, 8],
+            )
+            .unwrap();
+            assert_eq!(buf, [9, 10, 11, 12]);
+            assert_eq!(got, (0b1100i64 << 32) | 42);
+        }
+    }
+
+    #[test]
+    fn clang_real_zstd_xxhash_o2_jit() {
+        let Some(clang) = find_clangxx() else {
+            return;
+        };
+        let xxhash_c = PathBuf::from(r"G:\gpucxx-test-corpus\zstd\lib\common\xxhash.c");
+        if !xxhash_c.is_file() {
+            return;
+        }
+        let out = Command::new(&clang)
+            .args([
+                "-x",
+                "c",
+                "-S",
+                "-emit-llvm",
+                "-O2",
+                "-I",
+                r"G:\gpucxx-test-corpus\zstd\lib",
+                "-I",
+                r"G:\gpucxx-test-corpus\zstd\lib\common",
+            ])
+            .arg(&xxhash_c)
+            .args(["-o", "-"])
+            .output()
+            .expect("run clang on xxhash.c");
+        assert!(out.status.success());
+        let ll = String::from_utf8(out.stdout).expect("UTF-8 LLVM IR");
+        let (mut module, report) = parse_llvm_ir_with_report(&ll).expect("parse xxhash.ll");
+        // All 15 non-malloc/free functions (including ZSTD_XXH32_reset & ZSTD_XXH32_copyState!) must import.
+        assert!(
+            report.imported_fns >= 15,
+            "expected >= 15 imported xxhash fns, got {report:?}"
+        );
+        optimize_ir_module(&mut module);
+        let res = codegen_module_cpu(&module, TargetAbi::host_default()).expect("codegen xxhash");
+
+        #[cfg(windows)]
+        {
+            // Verify ZSTD_XXH32("", 0, 0) == 0x02CC5D05 and ZSTD_XXH64("", 0, 0) == 0xEF46DB3751D8E999
+            let empty: [u8; 4] = [0; 4];
+            let h32 = gpucxx_codegen::jit_exec_i64(
+                &res,
+                "ZSTD_XXH32",
+                &[empty.as_ptr() as i64, 0, 0],
+            )
+            .unwrap() as u32;
+            assert_eq!(h32, 0x02CC_5D05, "XXH32 empty hash mismatch");
+
+            let h64 = gpucxx_codegen::jit_exec_i64(
+                &res,
+                "ZSTD_XXH64",
+                &[empty.as_ptr() as i64, 0, 0],
+            )
+            .unwrap() as u64;
+            assert_eq!(h64, 0xEF46_DB37_51D8_E999, "XXH64 empty hash mismatch");
+
+            // Verify ZSTD_XXH32_reset (uses memset + <4 x i32> SLP vector!) + ZSTD_XXH32_copyState (uses memcpy!)
+            let mut st1 = [0xFFu8; 48];
+            let mut st2 = [0xAAu8; 48];
+            assert_eq!(
+                gpucxx_codegen::jit_exec_i64(
+                    &res,
+                    "ZSTD_XXH32_reset",
+                    &[st1.as_mut_ptr() as i64, 0]
+                )
+                .unwrap(),
+                0
+            );
+            gpucxx_codegen::jit_exec_i64(
+                &res,
+                "ZSTD_XXH32_copyState",
+                &[st2.as_mut_ptr() as i64, st1.as_ptr() as i64],
+            )
+            .unwrap();
+            assert_eq!(st1, st2, "XXH32_copyState must copy all 48 bytes faithfully");
+            let dig = gpucxx_codegen::jit_exec_i64(
+                &res,
+                "ZSTD_XXH32_digest",
+                &[st2.as_ptr() as i64],
+            )
+            .unwrap() as u32;
+            assert_eq!(dig, 0x02CC_5D05, "XXH32 streaming reset+copyState+digest mismatch");
         }
     }
 }

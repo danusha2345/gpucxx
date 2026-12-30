@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct MacroDef {
     params: Option<Vec<String>>,
     body: String,
@@ -25,6 +25,7 @@ struct PreprocState {
     macros: HashMap<String, MacroDef>,
     pragma_once: HashSet<PathBuf>,
     active_includes: HashSet<PathBuf>,
+    included_log: Vec<PathBuf>,
 }
 
 impl PreprocState {
@@ -33,14 +34,89 @@ impl PreprocState {
             macros: HashMap::new(),
             pragma_once: HashSet::new(),
             active_includes: HashSet::new(),
+            included_log: Vec::new(),
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PchSnapshot {
+    entry_macros: HashMap<String, MacroDef>,
+    expanded: String,
+    added_macros: Vec<(String, MacroDef)>,
+    removed_macros: Vec<String>,
+    new_pragma_once: Vec<PathBuf>,
+    included_headers: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedHeader {
+    lines: Vec<String>,
+    ends_with_newline: bool,
+    snapshots: Vec<PchSnapshot>,
+}
+
+/// Persistent header / PCH preprocessor cache across multiple `.cpp` translation units.
+///
+/// Caches canonical header file contents, line-joined representations, and preprocessed
+/// `#pragma once` + macro snapshots so shared headers are only read and scanned once.
+#[derive(Debug, Default)]
+pub struct PreprocCache {
+    headers: HashMap<PathBuf, CachedHeader>,
+    hits: usize,
+    misses: usize,
+}
+
+impl PreprocCache {
+    /// Create a new empty persistent preprocessor cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Preprocess a C++ source file on disk using the persistent header cache.
+    pub fn preprocess_file(&mut self, path: &Path) -> Result<String, String> {
+        let canonical = canonicalize_or_norm(path);
+        let src = std::fs::read_to_string(&canonical)
+            .map_err(|e| format!("failed to read '{}': {}", path.display(), e))?;
+        let mut state = PreprocState::new();
+        state.active_includes.insert(canonical.clone());
+        let res = preprocess_inner(
+            &src,
+            canonical.parent(),
+            Some(&canonical),
+            &mut state,
+            Some(self),
+        );
+        state.active_includes.remove(&canonical);
+        res
+    }
+
+    /// Preprocess a C++ source string using the persistent header cache.
+    pub fn preprocess_str(&mut self, src: &str, base_dir: Option<&Path>) -> Result<String, String> {
+        let mut state = PreprocState::new();
+        preprocess_inner(src, base_dir, None, &mut state, Some(self))
+    }
+
+    /// Number of header `#include` lookups served directly from cached PCH snapshots.
+    pub fn hits(&self) -> usize {
+        self.hits
+    }
+
+    /// Number of header `#include` lookups that missed the cache and required scanning.
+    pub fn misses(&self) -> usize {
+        self.misses
+    }
+
+    /// Number of distinct canonical headers stored in the cache.
+    pub fn cached_headers(&self) -> usize {
+        self.headers.len()
     }
 }
 
 /// Preprocess a C++ source string, optionally resolving `#include "..."` relative to `base_dir`.
 pub fn preprocess_str(src: &str, base_dir: Option<&Path>) -> Result<String, String> {
     let mut state = PreprocState::new();
-    preprocess_inner(src, base_dir, None, &mut state)
+    preprocess_inner(src, base_dir, None, &mut state, None)
 }
 
 /// Preprocess a C++ source file on disk, resolving `#include "..."` relative to its directory.
@@ -50,7 +126,7 @@ pub fn preprocess_file(path: &Path) -> Result<String, String> {
         .map_err(|e| format!("failed to read '{}': {}", path.display(), e))?;
     let mut state = PreprocState::new();
     state.active_includes.insert(canonical.clone());
-    let res = preprocess_inner(&src, canonical.parent(), Some(&canonical), &mut state);
+    let res = preprocess_inner(&src, canonical.parent(), Some(&canonical), &mut state, None);
     state.active_includes.remove(&canonical);
     res
 }
@@ -149,14 +225,128 @@ fn is_ident_cont(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+fn has_line_continuation(src: &str) -> bool {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut i = 0;
+    while i < n {
+        if bytes[i] == b'\\' {
+            if i + 1 == n
+                || bytes[i + 1] == b'\n'
+                || (bytes[i + 1] == b'\r' && i + 2 < n && bytes[i + 2] == b'\n')
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn preprocess_inner(
     src: &str,
     base_dir: Option<&Path>,
     current_file: Option<&Path>,
     state: &mut PreprocState,
+    cache: Option<&mut PreprocCache>,
 ) -> Result<String, String> {
+    if !has_line_continuation(src) {
+        let bytes = src.as_bytes();
+        let last_hash = bytes.iter().rposition(|&b| b == b'#');
+        match last_hash {
+            None if state.macros.is_empty() => {
+                if !bytes.contains(&b'\r') {
+                    return Ok(src.to_owned());
+                }
+                let mut out = String::with_capacity(src.len());
+                let mut first = true;
+                for raw in src.split('\n') {
+                    if !first {
+                        out.push('\n');
+                    }
+                    first = false;
+                    out.push_str(raw.strip_suffix('\r').unwrap_or(raw));
+                }
+                return Ok(out);
+            }
+            Some(hash_pos) => {
+                // Split right at the newline terminating the line with the last `#`.
+                // If no macros are active after the head, the directive-free tail is
+                // mathematically invariant and can be appended in a single bulk copy
+                // instead of allocating one String per line.
+                if let Some(rel_nl) = bytes[hash_pos..].iter().position(|&b| b == b'\n') {
+                    let nl_pos = hash_pos + rel_nl;
+                    let tail = &src[nl_pos + 1..];
+                    if tail.len() >= 4096 {
+                        let head = &src[..nl_pos];
+                        let head_lines = join_continued_lines(head);
+                        let mut out = preprocess_lines(
+                            &head_lines,
+                            false,
+                            src.len(),
+                            base_dir,
+                            current_file,
+                            state,
+                            cache,
+                        )?;
+                        out.push('\n');
+                        if state.macros.is_empty() {
+                            if !tail.as_bytes().contains(&b'\r') {
+                                out.push_str(tail);
+                            } else {
+                                let mut first = true;
+                                for raw in tail.split('\n') {
+                                    if !first {
+                                        out.push('\n');
+                                    }
+                                    first = false;
+                                    out.push_str(raw.strip_suffix('\r').unwrap_or(raw));
+                                }
+                            }
+                            return Ok(out);
+                        } else {
+                            let tail_lines = join_continued_lines(tail);
+                            let tail_out = preprocess_lines(
+                                &tail_lines,
+                                tail.ends_with('\n'),
+                                tail.len(),
+                                base_dir,
+                                current_file,
+                                state,
+                                None,
+                            )?;
+                            out.push_str(&tail_out);
+                            return Ok(out);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     let lines = join_continued_lines(src);
-    let mut out = String::with_capacity(src.len());
+    preprocess_lines(
+        &lines,
+        src.ends_with('\n'),
+        src.len(),
+        base_dir,
+        current_file,
+        state,
+        cache,
+    )
+}
+
+fn preprocess_lines(
+    lines: &[String],
+    ends_with_newline: bool,
+    capacity_hint: usize,
+    base_dir: Option<&Path>,
+    current_file: Option<&Path>,
+    state: &mut PreprocState,
+    mut cache: Option<&mut PreprocCache>,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(capacity_hint);
     let mut cond_stack: Vec<CondFrame> = Vec::new();
     let mut in_block_comment = false;
 
@@ -302,6 +492,18 @@ fn preprocess_inner(
                                     line_no,
                                     resolved.display()
                                 ));
+                            } else if let Some(cache_ref) = cache.as_deref_mut() {
+                                let expanded = preprocess_include_cached(
+                                    &canonical,
+                                    rel,
+                                    line_no,
+                                    state,
+                                    cache_ref,
+                                )?;
+                                out.push_str(&expanded);
+                                if !expanded.ends_with('\n') {
+                                    out.push('\n');
+                                }
                             } else {
                                 let inc_src = std::fs::read_to_string(&canonical).map_err(|e| {
                                     format!(
@@ -315,6 +517,7 @@ fn preprocess_inner(
                                     canonical.parent(),
                                     Some(&canonical),
                                     state,
+                                    None,
                                 );
                                 state.active_includes.remove(&canonical);
                                 let expanded = expanded?;
@@ -375,11 +578,128 @@ fn preprocess_inner(
     }
 
     // Preserve absence of trailing newline if original had none and we only added one
-    if !src.ends_with('\n') && out.ends_with('\n') {
+    if !ends_with_newline && out.ends_with('\n') {
         out.pop();
     }
 
     Ok(out)
+}
+
+fn preprocess_include_cached(
+    canonical: &PathBuf,
+    rel: &str,
+    line_no: usize,
+    state: &mut PreprocState,
+    cache: &mut PreprocCache,
+) -> Result<String, String> {
+    if let Some(entry) = cache.headers.get(canonical) {
+        if let Some(snap) = entry.snapshots.iter().find(|snap| {
+            snap.entry_macros == state.macros
+                && !snap
+                    .included_headers
+                    .iter()
+                    .any(|h| state.pragma_once.contains(h) || state.active_includes.contains(h))
+        }) {
+            let expanded = snap.expanded.clone();
+            let removed = snap.removed_macros.clone();
+            let added = snap.added_macros.clone();
+            let new_po = snap.new_pragma_once.clone();
+            let inc_hdrs = snap.included_headers.clone();
+
+            cache.hits += 1;
+            for name in &removed {
+                state.macros.remove(name);
+            }
+            for (name, def) in added {
+                state.macros.insert(name, def);
+            }
+            for p in new_po {
+                state.pragma_once.insert(p);
+            }
+            state.included_log.extend(inc_hdrs);
+            return Ok(expanded);
+        }
+    }
+
+    cache.misses += 1;
+
+    let (lines, ends_with_newline) = if let Some(entry) = cache.headers.get(canonical) {
+        (entry.lines.clone(), entry.ends_with_newline)
+    } else {
+        let inc_src = std::fs::read_to_string(canonical)
+            .map_err(|e| format!("line {}: failed to #include \"{}\": {}", line_no, rel, e))?;
+        let lines = join_continued_lines(&inc_src);
+        let ewn = inc_src.ends_with('\n');
+        cache.headers.insert(
+            canonical.clone(),
+            CachedHeader {
+                lines: lines.clone(),
+                ends_with_newline: ewn,
+                snapshots: Vec::new(),
+            },
+        );
+        (lines, ewn)
+    };
+
+    let before_macros = state.macros.clone();
+    let before_pragma_once = state.pragma_once.clone();
+    let log_start = state.included_log.len();
+    state.included_log.push(canonical.clone());
+
+    state.active_includes.insert(canonical.clone());
+    let cap_hint: usize = lines.iter().map(|l| l.len() + 1).sum();
+    let expanded_res = preprocess_lines(
+        &lines,
+        ends_with_newline,
+        cap_hint,
+        canonical.parent(),
+        Some(canonical.as_path()),
+        state,
+        Some(cache),
+    );
+    state.active_includes.remove(canonical);
+    let expanded = expanded_res?;
+
+    let mut added_macros = Vec::new();
+    for (k, v) in &state.macros {
+        if before_macros.get(k) != Some(v) {
+            added_macros.push((k.clone(), v.clone()));
+        }
+    }
+    let mut removed_macros = Vec::new();
+    for k in before_macros.keys() {
+        if !state.macros.contains_key(k) {
+            removed_macros.push(k.clone());
+        }
+    }
+    let mut new_pragma_once = Vec::new();
+    for p in &state.pragma_once {
+        if !before_pragma_once.contains(p) {
+            new_pragma_once.push(p.clone());
+        }
+    }
+    let mut included_headers = Vec::new();
+    let mut seen = HashSet::new();
+    for p in &state.included_log[log_start..] {
+        if seen.insert(p.clone()) {
+            included_headers.push(p.clone());
+        }
+    }
+
+    if let Some(entry) = cache.headers.get_mut(canonical) {
+        if entry.snapshots.len() < 8 {
+            entry.snapshots.push(PchSnapshot {
+                entry_macros: before_macros,
+                expanded: expanded.clone(),
+                added_macros,
+                removed_macros,
+                new_pragma_once,
+                included_headers,
+            });
+        }
+    }
+
+    Ok(expanded)
 }
 
 fn split_directive_keyword(s: &str) -> (&str, &str) {
@@ -1220,5 +1540,105 @@ int64_t d = 4;
         let src = "#define SELF SELF + 1\nint64_t x = SELF;\n";
         let out = preprocess_str(src, None).unwrap();
         assert!(out.contains("int64_t x = SELF + 1;"));
+    }
+
+    #[test]
+    fn pch_cache_reuses_shared_header_across_translation_units() {
+        let tmp = std::env::temp_dir().join(format!(
+            "gpucxx_preproc_pch_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let base_hdr = tmp.join("base.hpp");
+        std::fs::write(
+            &base_hdr,
+            "#pragma once\n#define BASE_BIAS 100\nint64_t base_fn(int64_t x) { return x + BASE_BIAS; }\n",
+        )
+        .unwrap();
+
+        let common_hdr = tmp.join("common.hpp");
+        std::fs::write(
+            &common_hdr,
+            "#pragma once\n#include \"base.hpp\"\n#define SCALE_ADD(a, b) (((a) * 3) + (b))\nint64_t common_helper(int64_t v) { return base_fn(v); }\n",
+        )
+        .unwrap();
+
+        let tu1 = tmp.join("unit1.cpp");
+        std::fs::write(
+            &tu1,
+            "#include \"common.hpp\"\n#include \"common.hpp\"\nint64_t f1(int64_t x) { return SCALE_ADD(x, BASE_BIAS) + common_helper(x); }\n",
+        )
+        .unwrap();
+
+        let tu2 = tmp.join("unit2.cpp");
+        std::fs::write(
+            &tu2,
+            "#include \"common.hpp\"\nint64_t f2(int64_t y) { return SCALE_ADD(y, 7) + common_helper(y); }\n",
+        )
+        .unwrap();
+
+        let tu3 = tmp.join("unit3.cpp");
+        std::fs::write(
+            &tu3,
+            "#include \"common.hpp\"\n#include \"base.hpp\"\nint64_t f3(int64_t z) { return base_fn(z); }\n",
+        )
+        .unwrap();
+
+        let mut cache = PreprocCache::new();
+        assert_eq!(cache.hits(), 0);
+        assert_eq!(cache.misses(), 0);
+        assert_eq!(cache.cached_headers(), 0);
+
+        let c_out1 = cache.preprocess_file(&tu1).unwrap();
+        let ref_out1 = preprocess_file(&tu1).unwrap();
+        assert_eq!(c_out1, ref_out1);
+        assert_eq!(cache.cached_headers(), 2); // common.hpp + base.hpp
+        assert_eq!(cache.misses(), 2);
+        assert_eq!(cache.hits(), 0);
+
+        let c_out2 = cache.preprocess_file(&tu2).unwrap();
+        let ref_out2 = preprocess_file(&tu2).unwrap();
+        assert_eq!(c_out2, ref_out2);
+        assert_eq!(cache.hits(), 1);
+        assert_eq!(cache.misses(), 2);
+
+        let c_out3 = cache.preprocess_file(&tu3).unwrap();
+        let ref_out3 = preprocess_file(&tu3).unwrap();
+        assert_eq!(c_out3, ref_out3);
+        assert!(cache.hits() >= 2);
+        assert_eq!(cache.misses(), 2);
+        assert_eq!(c_out3.matches("int64_t base_fn").count(), 1);
+
+        // Context-sensitive header (#ifdef FLAG) produces distinct snapshots per macro state
+        let cfg_hdr = tmp.join("cfg.hpp");
+        std::fs::write(
+            &cfg_hdr,
+            "#pragma once\n#ifdef FAST_PATH\nint64_t mode() { return 2; }\n#else\nint64_t mode() { return 1; }\n#endif\n",
+        )
+        .unwrap();
+        let tu_slow = tmp.join("slow.cpp");
+        let tu_fast1 = tmp.join("fast1.cpp");
+        let tu_fast2 = tmp.join("fast2.cpp");
+        std::fs::write(&tu_slow, "#include \"cfg.hpp\"\n").unwrap();
+        std::fs::write(&tu_fast1, "#define FAST_PATH 1\n#include \"cfg.hpp\"\n").unwrap();
+        std::fs::write(&tu_fast2, "#define FAST_PATH 1\n#include \"cfg.hpp\"\n").unwrap();
+
+        let hits_before = cache.hits();
+        assert_eq!(
+            cache.preprocess_file(&tu_slow).unwrap(),
+            preprocess_file(&tu_slow).unwrap()
+        );
+        assert_eq!(
+            cache.preprocess_file(&tu_fast1).unwrap(),
+            preprocess_file(&tu_fast1).unwrap()
+        );
+        let fast2_out = cache.preprocess_file(&tu_fast2).unwrap();
+        assert_eq!(fast2_out, preprocess_file(&tu_fast2).unwrap());
+        assert!(fast2_out.contains("return 2;"));
+        assert!(cache.hits() > hits_before);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

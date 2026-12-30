@@ -230,16 +230,54 @@ pub(crate) fn verify_codegen_parity(
         let g_bytes = &gpu.code[g_start..g_end];
         let c_bytes = &cpu.code[c_start..c_end];
         if g_bytes != c_bytes {
-            let first_diff = g_bytes
-                .iter()
-                .zip(c_bytes.iter())
-                .position(|(a, b)| a != b)
-                .unwrap_or(0);
-            return Err(format!(
-                "codegen verify byte mismatch in `{name}` (#{idx}) at byte +{first_diff}: \
-                 GPU=0x{:02x} != CPU=0x{:02x}",
-                g_bytes[first_diff], c_bytes[first_diff]
-            ));
+            // Compare byte-by-byte, allowing valid `call rel32` (0xE8 <i32>) displacement
+            // differences solely when GPU (strided layout) and CPU (16-byte packed layout)
+            // resolve to the EXACT same intra-module callee function index.
+            let mut j = 0usize;
+            while j < g_bytes.len() {
+                if g_bytes[j] == c_bytes[j] {
+                    j += 1;
+                    continue;
+                }
+                // Check if byte `j` falls inside the 4-byte rel32 of an identical `0xE8` call
+                let call_op_idx = if j >= 1 && g_bytes[j - 1] == 0xE8 && c_bytes[j - 1] == 0xE8 {
+                    Some(j - 1)
+                } else if j >= 2 && g_bytes[j - 2] == 0xE8 && c_bytes[j - 2] == 0xE8 {
+                    Some(j - 2)
+                } else if j >= 3 && g_bytes[j - 3] == 0xE8 && c_bytes[j - 3] == 0xE8 {
+                    Some(j - 3)
+                } else if j >= 4 && g_bytes[j - 4] == 0xE8 && c_bytes[j - 4] == 0xE8 {
+                    Some(j - 4)
+                } else {
+                    None
+                };
+                if let Some(op_i) = call_op_idx {
+                    let disp_i = op_i + 1;
+                    if disp_i + 4 <= g_bytes.len() {
+                        let g_rel = i32::from_le_bytes(g_bytes[disp_i..disp_i + 4].try_into().unwrap());
+                        let c_rel = i32::from_le_bytes(c_bytes[disp_i..disp_i + 4].try_into().unwrap());
+                        let g_target = (gm.code_offset as i64) + (disp_i as i64) + 4 + (g_rel as i64);
+                        let c_target = (cm.code_offset as i64) + (disp_i as i64) + 4 + (c_rel as i64);
+                        let same_callee = gpu
+                            .metas
+                            .iter()
+                            .zip(cpu.metas.iter())
+                            .any(|(gtm, ctm)| {
+                                (gtm.code_offset as i64) == g_target
+                                    && (ctm.code_offset as i64) == c_target
+                            });
+                        if same_callee {
+                            j = disp_i + 4;
+                            continue;
+                        }
+                    }
+                }
+                return Err(format!(
+                    "codegen verify byte mismatch in `{name}` (#{idx}) at byte +{j}: \
+                     GPU=0x{:02x} != CPU=0x{:02x}",
+                    g_bytes[j], c_bytes[j]
+                ));
+            }
         }
     }
     Ok(())
@@ -597,7 +635,7 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
     );
     println!(
         "  functions : {} | IR insts: {} | machine code: {} B | object: {} B",
-        pipe.module.funcs.len(),
+        pipe.codegen.metas.len(),
         pipe.module.insts.len(),
         pipe.codegen.code.len(),
         obj_bytes.len()
@@ -900,7 +938,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     );
     println!(
         "  output    : {} funcs | {} IR insts | {} B code | {} B {}",
-        pipe.module.funcs.len(),
+        pipe.codegen.metas.len(),
         pipe.module.insts.len(),
         pipe.codegen.code.len(),
         obj_bytes.len(),

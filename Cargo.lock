@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "gpucxx-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gpucxx-codegen",
  "gpucxx-cuda",
@@ -17,21 +17,21 @@ dependencies = [
 
 [[package]]
 name = "gpucxx-codegen"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gpucxx-ir",
 ]
 
 [[package]]
 name = "gpucxx-cuda"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gpucxx-ir",
 ]
 
 [[package]]
 name = "gpucxx-frontend"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gpucxx-ir",
  "gpucxx-lexer",
@@ -40,18 +40,18 @@ dependencies = [
 
 [[package]]
 name = "gpucxx-ir"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "gpucxx-lexer"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gpucxx-ir",
 ]
 
 [[package]]
 name = "gpucxx-llvm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gpucxx-codegen",
  "gpucxx-ir",
@@ -59,4 +59,4 @@ dependencies = [
 
 [[package]]
 name = "gpucxx-preproc"
-version = "0.2.0"
+version = "0.3.0"

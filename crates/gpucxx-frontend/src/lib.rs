@@ -81,6 +81,7 @@ struct ParamSpec {
 struct FuncSig {
     index: usize,
     ret_ty: ValType,
+    ret_is_ref: bool,
     params: Vec<ParamSpec>,
 }
 
@@ -88,11 +89,33 @@ struct FuncSig {
 struct FuncTask {
     name: String,
     ret_ty: ValType,
+    ret_is_ref: bool,
     params: Vec<ParamSpec>,
     body_start: usize,
     body_end: usize,
     enclosing_struct: Option<String>,
     enclosing_ns: Vec<String>,
+    type_subst: HashMap<String, (ValType, ElemType, i64)>,
+}
+
+#[derive(Debug, Clone)]
+struct TemplateFuncDef {
+    name: String,
+    type_params: Vec<String>,
+    ret_start: usize,
+    ret_end: usize,
+    params_start: usize,
+    params_end: usize,
+    body_start: usize,
+    body_end: usize,
+    enclosing_ns: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingInstantiation {
+    name: String,
+    enclosing_ns: Vec<String>,
+    args: Vec<(ValType, ElemType, i64)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -107,6 +130,8 @@ struct SharedContext {
     type_aliases: HashMap<String, (ValType, ElemType, i64)>,
     global_consts: HashMap<String, ConstVal>,
     funcs: HashMap<String, FuncSig>,
+    templates: HashMap<String, TemplateFuncDef>,
+    pending_insts: Vec<PendingInstantiation>,
     tasks: Vec<FuncTask>,
 }
 
@@ -133,6 +158,18 @@ impl SharedContext {
             }
         }
         self.funcs.get(name)
+    }
+
+    fn resolve_template(&self, name: &str, ns: &[String]) -> Option<&TemplateFuncDef> {
+        for depth in (1..=ns.len()).rev() {
+            let mut q = ns[..depth].join("__");
+            q.push_str("__");
+            q.push_str(name);
+            if let Some(t) = self.templates.get(&q) {
+                return Some(t);
+            }
+        }
+        self.templates.get(name)
     }
 
     fn resolve_const(&self, name: &str, ns: &[String]) -> Option<ConstVal> {
@@ -177,6 +214,9 @@ impl<'a> Parser<'a> {
         let mut ctx = SharedContext::default();
         let mut ns_stack: Vec<String> = Vec::new();
         self.scan_scope(self.toks.len(), &mut ns_stack, false, &mut ctx)?;
+
+        // Pass 1.5: Monomorphize explicit and call-site template instantiations
+        self.instantiate_all_templates(&mut ctx)?;
 
         // Pass 2: parse function bodies (parallel via std::thread::scope for >= 64 functions)
         let compiled = compile_all_functions(self.src, self.toks, &ctx)?;
@@ -358,6 +398,12 @@ impl<'a> Parser<'a> {
                 continue;
             }
 
+            // `template<typename T> ...` or explicit instantiation `template Ret fn<Arg>(...);`
+            if k == TokenKind::KwTemplate as u16 {
+                self.scan_template(limit, ns_stack, extern_c, ctx)?;
+                continue;
+            }
+
             // Function or global constant declaration
             self.scan_decl(limit, ns_stack, extern_c, ctx)?;
         }
@@ -472,7 +518,7 @@ impl<'a> Parser<'a> {
         let mut max_align = 1i64;
 
         // Scan struct body for fields and methods
-        let mut pending_methods: Vec<(String, ValType, Vec<ParamSpec>, usize, usize, bool)> =
+        let mut pending_methods: Vec<(String, ValType, bool, Vec<ParamSpec>, usize, usize, bool)> =
             Vec::new();
 
         while self.pos < close {
@@ -535,7 +581,7 @@ impl<'a> Parser<'a> {
             }
 
             // Parse member type
-            let Some((val_ty, _elem_ty, elem_sz, _is_ref)) =
+            let Some((val_ty, _elem_ty, elem_sz, ret_is_ref)) =
                 self.parse_type_spec(close, ns_stack, ctx)
             else {
                 self.pos = start_pos + 1;
@@ -576,6 +622,7 @@ impl<'a> Parser<'a> {
                     pending_methods.push((
                         member_name,
                         val_ty,
+                        ret_is_ref,
                         params,
                         self.pos,
                         body_close + 1,
@@ -658,7 +705,7 @@ impl<'a> Parser<'a> {
         ctx.structs.insert(qual_name.clone(), info);
 
         // Register all methods in `ctx.funcs` and `ctx.tasks`
-        for (mname, ret_ty, params, body_start, body_end, is_static) in pending_methods {
+        for (mname, ret_ty, ret_is_ref, params, body_start, body_end, is_static) in pending_methods {
             let full_name = format!("{}__{}", qual_name, mname);
             let idx = ctx.tasks.len();
             ctx.funcs.insert(
@@ -666,12 +713,14 @@ impl<'a> Parser<'a> {
                 FuncSig {
                     index: idx,
                     ret_ty: ret_ty.clone(),
+                    ret_is_ref,
                     params: params.clone(),
                 },
             );
             ctx.tasks.push(FuncTask {
                 name: full_name,
                 ret_ty,
+                ret_is_ref,
                 params,
                 body_start,
                 body_end,
@@ -681,6 +730,7 @@ impl<'a> Parser<'a> {
                     Some(qual_name.clone())
                 },
                 enclosing_ns: ns_stack.to_vec(),
+                type_subst: HashMap::new(),
             });
         }
 
@@ -688,6 +738,341 @@ impl<'a> Parser<'a> {
         if self.pos < limit && self.peek() == TokenKind::Semi as u16 {
             self.pos += 1;
         }
+        Ok(())
+    }
+
+    fn scan_template(
+        &mut self,
+        limit: usize,
+        ns_stack: &[String],
+        extern_c: bool,
+        ctx: &mut SharedContext,
+    ) -> Result<(), String> {
+        self.pos += 1; // consume `template`
+
+        // Explicit instantiation: `template RetType fn<Arg1, ...>(...);`
+        if self.pos < limit && self.peek() != TokenKind::Lt as u16 {
+            let _ = self.parse_type_spec(limit, ns_stack, ctx);
+            if self.pos < limit && self.peek() == TokenKind::Ident as u16 {
+                let mut parts = vec![self.str_at(self.pos).to_string()];
+                self.pos += 1;
+                while self.pos + 1 < limit
+                    && self.peek() == TokenKind::ColonColon as u16
+                    && self.kind_at(self.pos + 1) == TokenKind::Ident as u16
+                {
+                    self.pos += 1;
+                    parts.push(self.str_at(self.pos).to_string());
+                    self.pos += 1;
+                }
+                let flat_name = parts.join("__");
+                if self.pos < limit && self.peek() == TokenKind::Lt as u16 {
+                    self.pos += 1; // consume `<`
+                    let mut args = Vec::new();
+                    while self.pos < limit && self.peek() != TokenKind::Gt as u16 {
+                        if let Some((vt, et, sz, _)) = self.parse_type_spec(limit, ns_stack, ctx) {
+                            args.push((vt, et, sz));
+                        } else {
+                            break;
+                        }
+                        if self.pos < limit && self.peek() == TokenKind::Comma as u16 {
+                            self.pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if self.pos < limit && self.peek() == TokenKind::Gt as u16 {
+                        self.pos += 1;
+                    }
+                    if !args.is_empty() {
+                        ctx.pending_insts.push(PendingInstantiation {
+                            name: flat_name,
+                            enclosing_ns: ns_stack.to_vec(),
+                            args,
+                        });
+                    }
+                }
+            }
+            self.skip_to_semi(limit);
+            return Ok(());
+        }
+
+        // Template definition: `template<typename T, class U> Ret fn(Params) { ... }`
+        self.pos += 1; // consume `<`
+        let mut type_params = Vec::new();
+        while self.pos < limit && self.peek() != TokenKind::Gt as u16 {
+            let pk = self.peek();
+            if pk == TokenKind::KwTypename as u16 || pk == TokenKind::KwClass as u16 {
+                self.pos += 1;
+                if self.pos < limit && self.peek() == TokenKind::Ident as u16 {
+                    type_params.push(self.str_at(self.pos).to_string());
+                    self.pos += 1;
+                }
+                // Skip optional default template arg `= DefaultType`
+                if self.pos < limit && self.peek() == TokenKind::Assign as u16 {
+                    self.pos += 1;
+                    let mut adepth = 0usize;
+                    while self.pos < limit {
+                        let tk = self.peek();
+                        if tk == TokenKind::Lt as u16 {
+                            adepth += 1;
+                        } else if tk == TokenKind::Gt as u16 {
+                            if adepth == 0 {
+                                break;
+                            }
+                            adepth -= 1;
+                        } else if tk == TokenKind::Comma as u16 && adepth == 0 {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                }
+            } else {
+                self.pos += 1;
+            }
+            if self.pos < limit && self.peek() == TokenKind::Comma as u16 {
+                self.pos += 1;
+            }
+        }
+        if self.pos < limit && self.peek() == TokenKind::Gt as u16 {
+            self.pos += 1;
+        }
+
+        if type_params.is_empty() {
+            // `template<>` explicit specialization -> parse as concrete declaration
+            return self.scan_decl(limit, ns_stack, extern_c, ctx);
+        }
+
+        let mut dummy_subst = HashMap::with_capacity(type_params.len());
+        for tp in &type_params {
+            dummy_subst.insert(tp.clone(), (ValType::I64, ElemType::I64, 8));
+        }
+
+        let ret_start = self.pos;
+        if self
+            .parse_type_spec_with_subst(limit, ns_stack, ctx, Some(&dummy_subst))
+            .is_none()
+        {
+            self.skip_to_semi(limit);
+            return Ok(());
+        }
+        let ret_end = self.pos;
+
+        if self.pos >= limit || self.peek() != TokenKind::Ident as u16 {
+            self.skip_to_semi(limit);
+            return Ok(());
+        }
+        let short_name = self.str_at(self.pos).to_string();
+        self.pos += 1;
+        let qual_name = qualify_name(ns_stack, &short_name, extern_c);
+
+        if self.pos >= limit || self.peek() != TokenKind::LParen as u16 {
+            self.skip_to_semi(limit);
+            return Ok(());
+        }
+        let params_start = self.pos;
+        let _ = self.parse_param_list_with_subst(limit, ns_stack, ctx, Some(&dummy_subst))?;
+        let params_end = self.pos;
+
+        while self.pos < limit
+            && self.peek() != TokenKind::LBrace as u16
+            && self.peek() != TokenKind::Semi as u16
+        {
+            self.pos += 1;
+        }
+
+        if self.pos < limit && self.peek() == TokenKind::LBrace as u16 {
+            let body_close = self.find_matching_brace(self.pos, limit)?;
+            ctx.templates.insert(
+                qual_name.clone(),
+                TemplateFuncDef {
+                    name: qual_name,
+                    type_params,
+                    ret_start,
+                    ret_end,
+                    params_start,
+                    params_end,
+                    body_start: self.pos,
+                    body_end: body_close + 1,
+                    enclosing_ns: ns_stack.to_vec(),
+                },
+            );
+            self.pos = body_close + 1;
+        } else if self.pos < limit && self.peek() == TokenKind::Semi as u16 {
+            self.pos += 1;
+        }
+        Ok(())
+    }
+
+    fn instantiate_all_templates(&mut self, ctx: &mut SharedContext) -> Result<(), String> {
+        if ctx.templates.is_empty() && ctx.pending_insts.is_empty() {
+            return Ok(());
+        }
+
+        // 1. Process explicit instantiations (`template int64_t clamp_val<int64_t>(...);`)
+        let pending = std::mem::take(&mut ctx.pending_insts);
+        for p in pending {
+            let tpl = ctx
+                .resolve_template(&p.name, &p.enclosing_ns)
+                .cloned()
+                .ok_or_else(|| format!("explicit instantiation of unknown template '{}'", p.name))?;
+            if tpl.type_params.len() != p.args.len() {
+                return Err(format!(
+                    "template '{}' expects {} type argument(s), got {}",
+                    tpl.name,
+                    tpl.type_params.len(),
+                    p.args.len()
+                ));
+            }
+            self.instantiate_template(ctx, &tpl, &p.args)?;
+        }
+
+        // 2. Discover call-site instantiations across all function bodies (worklist for nested calls)
+        const MAX_TEMPLATE_INSTANTIATIONS: usize = 1024;
+        let base_tasks = ctx.tasks.len();
+        let mut task_idx = 0usize;
+        while task_idx < ctx.tasks.len() {
+            let body_start = ctx.tasks[task_idx].body_start;
+            let body_end = ctx.tasks[task_idx].body_end;
+            let enclosing_ns = ctx.tasks[task_idx].enclosing_ns.clone();
+            let type_subst = ctx.tasks[task_idx].type_subst.clone();
+
+            let mut i = body_start;
+            while i < body_end {
+                if self.kind_at(i) == TokenKind::Ident as u16 {
+                    let mut j = i;
+                    let mut parts = vec![self.str_at(j).to_string()];
+                    j += 1;
+                    while j + 1 < body_end
+                        && self.kind_at(j) == TokenKind::ColonColon as u16
+                        && self.kind_at(j + 1) == TokenKind::Ident as u16
+                    {
+                        j += 1;
+                        parts.push(self.str_at(j).to_string());
+                        j += 1;
+                    }
+                    if j < body_end && self.kind_at(j) == TokenKind::Lt as u16 {
+                        let flat = parts.join("__");
+                        if let Some(tpl) = ctx.resolve_template(&flat, &enclosing_ns).cloned() {
+                            let saved = self.pos;
+                            self.pos = j + 1;
+                            let mut parsed_args = Vec::with_capacity(tpl.type_params.len());
+                            let mut ok = true;
+                            for ti in 0..tpl.type_params.len() {
+                                if ti > 0 {
+                                    if self.pos < body_end
+                                        && self.peek() == TokenKind::Comma as u16
+                                    {
+                                        self.pos += 1;
+                                    } else {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                if let Some((vt, et, sz, _)) = self.parse_type_spec_with_subst(
+                                    body_end,
+                                    &enclosing_ns,
+                                    ctx,
+                                    Some(&type_subst),
+                                ) {
+                                    parsed_args.push((vt, et, sz));
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            let matched = ok
+                                && self.pos < body_end
+                                && self.peek() == TokenKind::Gt as u16
+                                && {
+                                    self.pos += 1;
+                                    self.pos < body_end && self.peek() == TokenKind::LParen as u16
+                                };
+                            let after_gt = self.pos;
+                            self.pos = saved;
+                            if matched {
+                                if ctx.tasks.len() >= base_tasks + MAX_TEMPLATE_INSTANTIATIONS {
+                                    return Err(format!(
+                                        "template instantiation limit ({}) exceeded",
+                                        MAX_TEMPLATE_INSTANTIATIONS
+                                    ));
+                                }
+                                self.instantiate_template(ctx, &tpl, &parsed_args)?;
+                                i = after_gt;
+                                continue;
+                            }
+                        }
+                    }
+                    i = j;
+                    continue;
+                }
+                i += 1;
+            }
+            task_idx += 1;
+        }
+
+        Ok(())
+    }
+
+    fn instantiate_template(
+        &mut self,
+        ctx: &mut SharedContext,
+        tpl: &TemplateFuncDef,
+        args: &[(ValType, ElemType, i64)],
+    ) -> Result<(), String> {
+        let suffixes: Vec<String> = args
+            .iter()
+            .map(|(vt, et, _)| type_arg_suffix(vt, et))
+            .collect();
+        let mono_name = format!("{}__{}", tpl.name, suffixes.join("__"));
+        if ctx.funcs.contains_key(&mono_name) {
+            return Ok(());
+        }
+
+        let mut type_subst = HashMap::with_capacity(tpl.type_params.len());
+        for (tp, arg) in tpl.type_params.iter().zip(args.iter()) {
+            type_subst.insert(tp.clone(), arg.clone());
+        }
+
+        let saved = self.pos;
+        self.pos = tpl.ret_start;
+        let (ret_ty, _, _, ret_is_ref) = self
+            .parse_type_spec_with_subst(tpl.ret_end, &tpl.enclosing_ns, ctx, Some(&type_subst))
+            .ok_or_else(|| {
+                format!(
+                    "failed to instantiate return type for template '{}'",
+                    mono_name
+                )
+            })?;
+        self.pos = tpl.params_start;
+        let params = self.parse_param_list_with_subst(
+            tpl.params_end,
+            &tpl.enclosing_ns,
+            ctx,
+            Some(&type_subst),
+        )?;
+        self.pos = saved;
+
+        let idx = ctx.tasks.len();
+        ctx.funcs.insert(
+            mono_name.clone(),
+            FuncSig {
+                index: idx,
+                ret_ty: ret_ty.clone(),
+                ret_is_ref,
+                params: params.clone(),
+            },
+        );
+        ctx.tasks.push(FuncTask {
+            name: mono_name,
+            ret_ty,
+            ret_is_ref,
+            params,
+            body_start: tpl.body_start,
+            body_end: tpl.body_end,
+            enclosing_struct: None,
+            enclosing_ns: tpl.enclosing_ns.clone(),
+            type_subst,
+        });
         Ok(())
     }
 
@@ -701,7 +1086,7 @@ impl<'a> Parser<'a> {
         let start = self.pos;
 
         // Parse return/var type (including qualifiers)
-        let Some((ty, _elem, _sz, _is_ref)) = self.parse_type_spec(limit, ns_stack, ctx) else {
+        let Some((ty, _elem, _sz, ret_is_ref)) = self.parse_type_spec(limit, ns_stack, ctx) else {
             self.pos = start + 1;
             self.skip_to_semi(limit);
             return Ok(());
@@ -763,17 +1148,20 @@ impl<'a> Parser<'a> {
                     FuncSig {
                         index: idx,
                         ret_ty: ty.clone(),
+                        ret_is_ref,
                         params: params.clone(),
                     },
                 );
                 ctx.tasks.push(FuncTask {
                     name: decl_name,
                     ret_ty: ty,
+                    ret_is_ref,
                     params,
                     body_start: self.pos,
                     body_end: body_close + 1,
                     enclosing_struct: out_of_line_struct,
                     enclosing_ns: ns_stack.to_vec(),
+                    type_subst: HashMap::new(),
                 });
                 self.pos = body_close + 1;
             } else if self.pos < limit && self.peek() == TokenKind::Semi as u16 {
@@ -842,6 +1230,16 @@ impl<'a> Parser<'a> {
         limit: usize,
         ns_stack: &[String],
         ctx: &SharedContext,
+    ) -> Option<(ValType, ElemType, i64, bool)> {
+        self.parse_type_spec_with_subst(limit, ns_stack, ctx, None)
+    }
+
+    fn parse_type_spec_with_subst(
+        &mut self,
+        limit: usize,
+        ns_stack: &[String],
+        ctx: &SharedContext,
+        type_subst: Option<&HashMap<String, (ValType, ElemType, i64)>>,
     ) -> Option<(ValType, ElemType, i64, bool)> {
         let save = self.pos;
 
@@ -987,18 +1385,33 @@ impl<'a> Parser<'a> {
                     }
                 } else {
                     let flat = parts.join("__");
-                    if let Some(st) = ctx.resolve_struct(&flat, ns_stack) {
+                    if parts.len() == 1 {
+                        if let Some((st_ty, st_el, st_sz)) =
+                            type_subst.and_then(|m| m.get(parts[0].as_str()))
+                        {
+                            (st_ty.clone(), st_el.clone(), *st_sz)
+                        } else if let Some(st) = ctx.resolve_struct(&flat, ns_stack) {
+                            let sname = st.name.clone();
+                            let ssz = st.size.max(8);
+                            (ValType::Struct(sname.clone()), ElemType::Struct(sname), ssz)
+                        } else if let Some((at, ae, asz)) = ctx.type_aliases.get(&flat) {
+                            (at.clone(), ae.clone(), *asz)
+                        } else if last == "int8_t" {
+                            (ValType::I64, ElemType::U8, 1)
+                        } else if last == "int16_t" || last == "uint16_t" {
+                            (ValType::I64, ElemType::I32, 4)
+                        } else if last == "ptrdiff_t" || last == "ssize_t" || last == "intptr_t" || last == "uintptr_t" {
+                            (ValType::I64, ElemType::I64, 8)
+                        } else {
+                            self.pos = save;
+                            return None;
+                        }
+                    } else if let Some(st) = ctx.resolve_struct(&flat, ns_stack) {
                         let sname = st.name.clone();
                         let ssz = st.size.max(8);
                         (ValType::Struct(sname.clone()), ElemType::Struct(sname), ssz)
                     } else if let Some((at, ae, asz)) = ctx.type_aliases.get(&flat) {
                         (at.clone(), ae.clone(), *asz)
-                    } else if last == "int8_t" {
-                        (ValType::I64, ElemType::U8, 1)
-                    } else if last == "int16_t" || last == "uint16_t" {
-                        (ValType::I64, ElemType::I32, 4)
-                    } else if last == "ptrdiff_t" || last == "ssize_t" || last == "intptr_t" || last == "uintptr_t" {
-                        (ValType::I64, ElemType::I64, 8)
                     } else {
                         self.pos = save;
                         return None;
@@ -1042,6 +1455,16 @@ impl<'a> Parser<'a> {
         ns_stack: &[String],
         ctx: &SharedContext,
     ) -> Result<Vec<ParamSpec>, String> {
+        self.parse_param_list_with_subst(limit, ns_stack, ctx, None)
+    }
+
+    fn parse_param_list_with_subst(
+        &mut self,
+        limit: usize,
+        ns_stack: &[String],
+        ctx: &SharedContext,
+        type_subst: Option<&HashMap<String, (ValType, ElemType, i64)>>,
+    ) -> Result<Vec<ParamSpec>, String> {
         if self.pos >= limit || self.peek() != TokenKind::LParen as u16 {
             return Err("expected '(' for parameter list".to_string());
         }
@@ -1062,7 +1485,9 @@ impl<'a> Parser<'a> {
         }
 
         while self.pos < limit && self.peek() != TokenKind::RParen as u16 {
-            let Some((ty, _elem, _sz, is_ref)) = self.parse_type_spec(limit, ns_stack, ctx) else {
+            let Some((ty, _elem, _sz, is_ref)) =
+                self.parse_type_spec_with_subst(limit, ns_stack, ctx, type_subst)
+            else {
                 return Err(format!(
                     "expected parameter type at token {} ('{}')",
                     self.pos,
@@ -1134,6 +1559,197 @@ fn qualify_name(ns_stack: &[String], name: &str, extern_c: bool) -> String {
         s.push_str("__");
         s.push_str(name);
         s
+    }
+}
+
+fn type_arg_suffix(val_ty: &ValType, elem_ty: &ElemType) -> String {
+    match val_ty {
+        ValType::Void => "void".to_string(),
+        ValType::F64 => "f64".to_string(),
+        ValType::Struct(name) => name.clone(),
+        ValType::Ptr(inner) => match &**inner {
+            ElemType::I64 => "ptr_i64".to_string(),
+            ElemType::F64 => "ptr_f64".to_string(),
+            ElemType::I32 => "ptr_i32".to_string(),
+            ElemType::U8 => "ptr_u8".to_string(),
+            ElemType::Struct(name) => format!("ptr_{}", name),
+        },
+        ValType::I64 => match elem_ty {
+            ElemType::I32 => "i32".to_string(),
+            ElemType::U8 => "u8".to_string(),
+            _ => "i64".to_string(),
+        },
+    }
+}
+
+/// Mangle a C++ function signature following the Itanium C++ ABI specification.
+///
+/// Examples:
+/// - `mangle_itanium(&["math"], Some("Vec2"), "dot", &["int64_t", "int64_t"])`
+///   -> `"_ZN4math4Vec23dotEll"`
+/// - `mangle_itanium(&[], None, "add", &["int64_t", "int64_t"])`
+///   -> `"_Z3addll"`
+/// - `mangle_itanium(&[], None, "noop", &[])`
+///   -> `"_Z4noopv"`
+pub fn mangle_itanium(
+    namespaces: &[&str],
+    class_name: Option<&str>,
+    fn_name: &str,
+    param_tys: &[&str],
+) -> String {
+    let mut out = String::from("_Z");
+
+    let mut qualifiers: Vec<&str> = Vec::new();
+    for ns in namespaces {
+        for seg in ns.split("::") {
+            let trimmed = seg.trim();
+            if !trimmed.is_empty() {
+                qualifiers.push(trimmed);
+            }
+        }
+    }
+    if let Some(cls) = class_name {
+        for seg in cls.split("::") {
+            let trimmed = seg.trim();
+            if !trimmed.is_empty() {
+                qualifiers.push(trimmed);
+            }
+        }
+    }
+
+    if qualifiers.is_empty() {
+        out.push_str(&format!("{}{}", fn_name.len(), fn_name));
+    } else {
+        out.push('N');
+        for q in qualifiers {
+            out.push_str(&format!("{}{}", q.len(), q));
+        }
+        out.push_str(&format!("{}{}", fn_name.len(), fn_name));
+        out.push('E');
+    }
+
+    if param_tys.is_empty() {
+        out.push('v');
+    } else {
+        for ty in param_tys {
+            encode_itanium_type(ty, false, &mut out);
+        }
+    }
+
+    out
+}
+
+fn encode_itanium_type(raw: &str, preserve_const: bool, out: &mut String) {
+    let mut s = raw.trim();
+
+    // Strip trailing/leading qualifiers depending on whether we are under `*` / `&`
+    if let Some(base) = s.strip_suffix("&&") {
+        out.push('O');
+        encode_itanium_type(base, true, out);
+        return;
+    }
+    if let Some(base) = s.strip_suffix('&') {
+        out.push('R');
+        encode_itanium_type(base, true, out);
+        return;
+    }
+    if let Some(base) = s.strip_suffix('*') {
+        // Handle `int64_t * const` (top-level const on pointer itself)
+        out.push('P');
+        encode_itanium_type(base, true, out);
+        return;
+    }
+    if let Some(before) = s.strip_suffix("const") {
+        let b = before.trim_end();
+        if before.len() != b.len() || b.ends_with('*') || b.ends_with('&') {
+            if b.ends_with('*') || b.ends_with('&') {
+                if preserve_const {
+                    out.push('K');
+                }
+                encode_itanium_type(b, true, out);
+                return;
+            }
+            if preserve_const {
+                out.push('K');
+            }
+            encode_itanium_type(b, false, out);
+            return;
+        }
+    }
+    if let Some(after) = s.strip_prefix("const") {
+        if after.starts_with(char::is_whitespace) {
+            if preserve_const {
+                out.push('K');
+            }
+            encode_itanium_type(after, false, out);
+            return;
+        }
+    }
+
+    // Strip optional elaborated `struct ` / `class ` prefix
+    if let Some(after) = s.strip_prefix("struct").filter(|a| a.starts_with(char::is_whitespace)) {
+        s = after.trim();
+    } else if let Some(after) = s.strip_prefix("class").filter(|a| a.starts_with(char::is_whitespace)) {
+        s = after.trim();
+    }
+
+    // Normalize internal whitespace for multi-word built-in types (e.g. `unsigned  long`)
+    let norm: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let builtin = match norm.as_str() {
+        "void" => Some("v"),
+        "bool" => Some("b"),
+        "char" => Some("c"),
+        "signed char" | "int8_t" | "std::int8_t" => Some("a"),
+        "unsigned char" | "uint8_t" | "std::uint8_t" => Some("h"),
+        "short" | "short int" | "signed short" | "signed short int" | "int16_t" | "std::int16_t" => {
+            Some("s")
+        }
+        "unsigned short" | "unsigned short int" | "uint16_t" | "std::uint16_t" => Some("t"),
+        "int" | "signed" | "signed int" | "int32_t" | "std::int32_t" => Some("i"),
+        "unsigned" | "unsigned int" | "uint32_t" | "std::uint32_t" => Some("j"),
+        "long"
+        | "long int"
+        | "signed long"
+        | "signed long int"
+        | "int64_t"
+        | "std::int64_t"
+        | "ptrdiff_t"
+        | "ssize_t"
+        | "intptr_t" => Some("l"),
+        "unsigned long"
+        | "unsigned long int"
+        | "uint64_t"
+        | "std::uint64_t"
+        | "size_t"
+        | "std::size_t"
+        | "uintptr_t" => Some("m"),
+        "long long" | "long long int" | "signed long long" | "signed long long int" => Some("x"),
+        "unsigned long long" | "unsigned long long int" => Some("y"),
+        "float" => Some("f"),
+        "double" => Some("d"),
+        "long double" => Some("e"),
+        _ => None,
+    };
+
+    if let Some(code) = builtin {
+        out.push_str(code);
+        return;
+    }
+
+    // User-defined type (possibly namespace-qualified `a::b::Vec2`)
+    let segs: Vec<&str> = norm
+        .split("::")
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty())
+        .collect();
+    if segs.len() > 1 {
+        out.push('N');
+        for seg in segs {
+            out.push_str(&format!("{}{}", seg.len(), seg));
+        }
+        out.push('E');
+    } else if let Some(&seg) = segs.first() {
+        out.push_str(&format!("{}{}", seg.len(), seg));
     }
 }
 
@@ -1445,7 +2061,11 @@ impl<'a> FuncBuilder<'a> {
             } else {
                 let val = self.parse_expr()?;
                 self.expect(TokenKind::Semi)?;
-                let ret_reg = self.convert_reg(val.reg, &val.ty, &self.task.ret_ty);
+                let ret_reg = if self.task.ret_is_ref && !matches!(val.ty, ValType::Ptr(_)) {
+                    self.lvalue_addr_reg(&val)
+                } else {
+                    self.convert_reg(val.reg, &val.ty, &self.task.ret_ty)
+                };
                 self.emit(IrInst::new(IrOp::Ret, 0, ret_reg, 0, 0));
             }
             return Ok(());
@@ -1826,7 +2446,8 @@ impl<'a> FuncBuilder<'a> {
                 )
             } else {
                 let flat = parts.join("__");
-                self.ctx.resolve_struct(&flat, &self.task.enclosing_ns).is_some()
+                (parts.len() == 1 && self.task.type_subst.contains_key(&parts[0]))
+                    || self.ctx.resolve_struct(&flat, &self.task.enclosing_ns).is_some()
                     || self.ctx.type_aliases.contains_key(&flat)
             };
             if is_known_type && i < self.end {
@@ -1938,7 +2559,20 @@ impl<'a> FuncBuilder<'a> {
                     self.pos += 1;
                 }
                 let flat = parts.join("__");
-                if parts.len() == 2 && parts[0] == "std" {
+                if parts.len() == 1 {
+                    if let Some((st_ty, st_el, _)) = self.task.type_subst.get(&parts[0]) {
+                        (st_ty.clone(), st_el.clone())
+                    } else if let Some(st) =
+                        self.ctx.resolve_struct(&flat, &self.task.enclosing_ns)
+                    {
+                        let sn = st.name.clone();
+                        (ValType::Struct(sn.clone()), ElemType::Struct(sn))
+                    } else if let Some((at, ae, _)) = self.ctx.type_aliases.get(&flat) {
+                        (at.clone(), ae.clone())
+                    } else {
+                        (ValType::I64, ElemType::I64)
+                    }
+                } else if parts.len() == 2 && parts[0] == "std" {
                     match parts[1].as_str() {
                         "int64_t" | "uint64_t" | "size_t" => (ValType::I64, ElemType::I64),
                         "int32_t" | "uint32_t" => (ValType::I64, ElemType::I32),
@@ -1977,10 +2611,12 @@ impl<'a> FuncBuilder<'a> {
         loop {
             let mut decl_ty = base_ty.clone();
             let mut is_ref = false;
+            let mut has_ptr = false;
             while self.pos < self.end {
                 let k = self.peek();
                 if k == TokenKind::Star as u16 {
                     self.pos += 1;
+                    has_ptr = true;
                     decl_ty = ValType::Ptr(Box::new(base_elem.clone()));
                 } else if k == TokenKind::Amp as u16 {
                     self.pos += 1;
@@ -2075,49 +2711,114 @@ impl<'a> FuncBuilder<'a> {
                 }
             }
 
-            let var_reg = self.alloc_reg();
-            let final_ty;
-            if self.peek() == TokenKind::Assign as u16 {
+            if is_ref && self.peek() == TokenKind::Assign as u16 {
                 self.pos += 1;
                 let init = self.parse_expr()?;
-                if is_auto {
-                    final_ty = init.ty.clone();
-                    self.emit(IrInst::new(IrOp::Copy, var_reg, init.reg, 0, 0));
-                } else if is_ref {
-                    final_ty = decl_ty.clone();
-                    // Reference initialized from address of lvalue or pointer
-                    let addr_reg = match init.lvalue {
-                        Some(LValue::Mem64 { base, idx, .. }) => {
-                            let c8 = self.emit_const_i64(8);
-                            let off = self.alloc_reg();
-                            self.emit(IrInst::new(IrOp::Mul, off, idx, c8, 0));
-                            let a = self.alloc_reg();
-                            self.emit(IrInst::new(IrOp::Add, a, base, off, 0));
-                            a
-                        }
-                        Some(LValue::Mem32 { addr }) | Some(LValue::Mem8 { addr }) => addr,
-                        _ => init.reg,
-                    };
-                    self.emit(IrInst::new(IrOp::Copy, var_reg, addr_reg, 0, 0));
+                let ref_ptr_ty = if is_auto {
+                    if matches!(init.ty, ValType::Ptr(_)) {
+                        init.ty.clone()
+                    } else {
+                        ValType::Ptr(Box::new(init.ty.as_elem_type()))
+                    }
                 } else {
-                    final_ty = decl_ty.clone();
-                    let conv = self.convert_reg(init.reg, &init.ty, &final_ty);
-                    self.emit(IrInst::new(IrOp::Copy, var_reg, conv, 0, 0));
+                    decl_ty.clone()
+                };
+                match init.lvalue {
+                    Some(LValue::Var {
+                        reg: target_reg,
+                        ty: target_ty,
+                    }) if !(matches!(target_ty, ValType::Ptr(_)) && !has_ptr) => {
+                        // Local reference aliasing a register-backed local variable (`int64_t& r = x;`)
+                        self.define_var(
+                            name,
+                            VarInfo {
+                                reg: target_reg,
+                                ty: target_ty,
+                                is_ref: false,
+                                sroa_fields: None,
+                            },
+                        );
+                    }
+                    Some(LValue::Mem64 { .. })
+                    | Some(LValue::Mem32 { .. })
+                    | Some(LValue::Mem8 { .. }) => {
+                        let addr = self.lvalue_addr_reg(&init);
+                        let var_reg = self.alloc_reg();
+                        self.emit(IrInst::new(IrOp::Copy, var_reg, addr, 0, 0));
+                        self.define_var(
+                            name,
+                            VarInfo {
+                                reg: var_reg,
+                                ty: ref_ptr_ty,
+                                is_ref: true,
+                                sroa_fields: None,
+                            },
+                        );
+                    }
+                    _ => {
+                        let var_reg = self.alloc_reg();
+                        if matches!(init.ty, ValType::Ptr(_)) {
+                            // Bound directly to a pointer/address
+                            self.emit(IrInst::new(IrOp::Copy, var_reg, init.reg, 0, 0));
+                            self.define_var(
+                                name,
+                                VarInfo {
+                                    reg: var_reg,
+                                    ty: ref_ptr_ty,
+                                    is_ref: true,
+                                    sroa_fields: None,
+                                },
+                            );
+                        } else {
+                            // `const T& r = <rvalue>;` binds to a temporary register
+                            let val_ty = if is_auto {
+                                init.ty.clone()
+                            } else {
+                                base_ty.clone()
+                            };
+                            let conv = self.convert_reg(init.reg, &init.ty, &val_ty);
+                            self.emit(IrInst::new(IrOp::Copy, var_reg, conv, 0, 0));
+                            self.define_var(
+                                name,
+                                VarInfo {
+                                    reg: var_reg,
+                                    ty: val_ty,
+                                    is_ref: false,
+                                    sroa_fields: None,
+                                },
+                            );
+                        }
+                    }
                 }
             } else {
-                final_ty = decl_ty;
-                self.emit(IrInst::new(IrOp::ConstI64, var_reg, 0, 0, 0));
-            }
+                let var_reg = self.alloc_reg();
+                let final_ty;
+                if self.peek() == TokenKind::Assign as u16 {
+                    self.pos += 1;
+                    let init = self.parse_expr()?;
+                    if is_auto {
+                        final_ty = init.ty.clone();
+                        self.emit(IrInst::new(IrOp::Copy, var_reg, init.reg, 0, 0));
+                    } else {
+                        final_ty = decl_ty.clone();
+                        let conv = self.convert_reg(init.reg, &init.ty, &final_ty);
+                        self.emit(IrInst::new(IrOp::Copy, var_reg, conv, 0, 0));
+                    }
+                } else {
+                    final_ty = decl_ty;
+                    self.emit(IrInst::new(IrOp::ConstI64, var_reg, 0, 0, 0));
+                }
 
-            self.define_var(
-                name,
-                VarInfo {
-                    reg: var_reg,
-                    ty: final_ty,
-                    is_ref,
-                    sroa_fields: None,
-                },
-            );
+                self.define_var(
+                    name,
+                    VarInfo {
+                        reg: var_reg,
+                        ty: final_ty,
+                        is_ref,
+                        sroa_fields: None,
+                    },
+                );
+            }
 
             if self.peek() == TokenKind::Comma as u16 {
                 self.pos += 1;
@@ -2133,6 +2834,21 @@ impl<'a> FuncBuilder<'a> {
     }
 
     // ---- Conversion & lvalue helpers ----
+
+    fn lvalue_addr_reg(&mut self, expr: &ExprVal) -> u16 {
+        match &expr.lvalue {
+            Some(LValue::Mem64 { base, idx, .. }) => {
+                let c8 = self.emit_const_i64(8);
+                let off = self.alloc_reg();
+                self.emit(IrInst::new(IrOp::Mul, off, *idx, c8, 0));
+                let a = self.alloc_reg();
+                self.emit(IrInst::new(IrOp::Add, a, *base, off, 0));
+                a
+            }
+            Some(LValue::Mem32 { addr }) | Some(LValue::Mem8 { addr }) => *addr,
+            _ => expr.reg,
+        }
+    }
 
     fn convert_reg(&mut self, reg: u16, from: &ValType, to: &ValType) -> u16 {
         if from.is_f64() && matches!(to, ValType::I64) {
@@ -2966,6 +3682,18 @@ impl<'a> FuncBuilder<'a> {
             return Ok(ExprVal { reg, ty: target_ty, lvalue: None });
         }
 
+        // Functional cast on a substituted template type parameter `T(expr)`
+        if k == TokenKind::Ident as u16 && self.kind_at(self.pos + 1) == TokenKind::LParen as u16 {
+            let ident = self.str_at(self.pos);
+            if let Some((target_ty, _, _)) = self.task.type_subst.get(ident).cloned() {
+                self.pos += 2;
+                let inner = self.parse_expr()?;
+                self.expect(TokenKind::RParen)?;
+                let reg = self.convert_reg(inner.reg, &inner.ty, &target_ty);
+                return Ok(ExprVal { reg, ty: target_ty, lvalue: None });
+            }
+        }
+
         self.parse_postfix()
     }
 
@@ -2975,7 +3703,7 @@ impl<'a> FuncBuilder<'a> {
             return None;
         }
         self.pos += 1;
-        // Must start with a type keyword or known struct/alias
+        // Must start with a type keyword or known struct/alias/template type param
         let next = self.peek();
         let is_kw_type = matches!(
             next,
@@ -2999,9 +3727,11 @@ impl<'a> FuncBuilder<'a> {
         );
         let is_known_ident = next == TokenKind::Ident as u16 && {
             let name = self.str_at(self.pos);
-            self.ctx
-                .resolve_struct(name, &self.task.enclosing_ns)
-                .is_some()
+            self.task.type_subst.contains_key(name)
+                || self
+                    .ctx
+                    .resolve_struct(name, &self.task.enclosing_ns)
+                    .is_some()
                 || self.ctx.type_aliases.contains_key(name)
         };
         if !is_kw_type && !is_known_ident {
@@ -3230,18 +3960,7 @@ impl<'a> FuncBuilder<'a> {
         for (i, arg) in args.iter().enumerate() {
             let reg = if let Some(ps) = sig.params.get(i) {
                 if ps.is_ref && !matches!(arg.ty, ValType::Ptr(_)) {
-                    match &arg.lvalue {
-                        Some(LValue::Mem64 { base, idx, .. }) => {
-                            let c8 = self.emit_const_i64(8);
-                            let off = self.alloc_reg();
-                            self.emit(IrInst::new(IrOp::Mul, off, *idx, c8, 0));
-                            let a = self.alloc_reg();
-                            self.emit(IrInst::new(IrOp::Add, a, *base, off, 0));
-                            a
-                        }
-                        Some(LValue::Mem32 { addr }) | Some(LValue::Mem8 { addr }) => *addr,
-                        _ => arg.reg,
-                    }
+                    self.lvalue_addr_reg(arg)
                 } else {
                     self.convert_reg(arg.reg, &arg.ty, &ps.ty)
                 }
@@ -3257,11 +3976,45 @@ impl<'a> FuncBuilder<'a> {
         }
         let dst = self.alloc_reg();
         self.emit(IrInst::new(IrOp::Call, dst, 0, 0, sig.index as i64));
+        if sig.ret_is_ref {
+            if let ValType::Ptr(ref elem) = sig.ret_ty {
+                if !matches!(**elem, ElemType::Struct(_)) {
+                    let lv = self.elem_lvalue(dst, None, elem);
+                    let (val_reg, val_ty) = self.load_lvalue(&lv);
+                    return ExprVal {
+                        reg: val_reg,
+                        ty: val_ty,
+                        lvalue: Some(lv),
+                    };
+                }
+            }
+        }
         ExprVal {
             reg: dst,
             ty: sig.ret_ty.clone(),
             lvalue: None,
         }
+    }
+
+    fn try_parse_local_type_arg(&mut self) -> Option<(ValType, ElemType)> {
+        let save = self.pos;
+        let Ok((mut vt, mut et, _)) = self.parse_local_type_base() else {
+            self.pos = save;
+            return None;
+        };
+        while self.pos < self.end {
+            let k = self.peek();
+            if k == TokenKind::KwConst as u16 {
+                self.pos += 1;
+            } else if k == TokenKind::Star as u16 || k == TokenKind::Amp as u16 {
+                self.pos += 1;
+                vt = ValType::Ptr(Box::new(et.clone()));
+                et = ElemType::I64;
+            } else {
+                break;
+            }
+        }
+        Some((vt, et))
     }
 
     fn parse_primary(&mut self) -> Result<ExprVal, String> {
@@ -3337,6 +4090,51 @@ impl<'a> FuncBuilder<'a> {
                 self.pos += 1;
             }
             let flat_name = parts.join("__");
+
+            // Explicit template call `name<TypeArg, ...>(args...)`
+            if self.peek() == TokenKind::Lt as u16 {
+                if let Some(tpl) = self
+                    .ctx
+                    .resolve_template(&flat_name, &self.task.enclosing_ns)
+                    .cloned()
+                {
+                    let save = self.pos;
+                    self.pos += 1; // consume `<`
+                    let mut suffixes = Vec::with_capacity(tpl.type_params.len());
+                    let mut ok = true;
+                    for ti in 0..tpl.type_params.len() {
+                        if ti > 0 {
+                            if self.peek() == TokenKind::Comma as u16 {
+                                self.pos += 1;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if let Some((vt, et)) = self.try_parse_local_type_arg() {
+                            suffixes.push(type_arg_suffix(&vt, &et));
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok && self.peek() == TokenKind::Gt as u16 {
+                        self.pos += 1; // consume `>`
+                        if self.peek() == TokenKind::LParen as u16 {
+                            let mono_name = format!("{}__{}", tpl.name, suffixes.join("__"));
+                            let sig = self.ctx.funcs.get(&mono_name).cloned().ok_or_else(|| {
+                                format!(
+                                    "in '{}': template instantiation '{}' not found",
+                                    self.task.name, mono_name
+                                )
+                            })?;
+                            let args = self.parse_call_args()?;
+                            return Ok(self.emit_call(&sig, &args));
+                        }
+                    }
+                    self.pos = save;
+                }
+            }
 
             // Direct function call `name(...)` or `ns::name(...)` or implicit `this->method(...)`
             if self.peek() == TokenKind::LParen as u16 {
@@ -3916,5 +4714,248 @@ namespace a::b {
         let x: i64 = 13;
         let expected = ((!x & 0xFF) ^ (x << 1)) + (-x);
         assert_eq!(eval_ir(&ir, "top_entry", &[x], &mut mem), expected);
+    }
+
+    #[test]
+    fn template_function_specialization_i64_and_f64() {
+        let src = br#"
+template<typename T>
+T clamp_val(T x, T lo, T hi) {
+    T res = x;
+    if (res < lo) res = lo;
+    if (res > hi) res = hi;
+    return res;
+}
+
+template<class T>
+T double_step(T v) {
+    return clamp_val<T>(v + v, (T)0, (T)100);
+}
+
+template int64_t clamp_val<int64_t>(int64_t, int64_t, int64_t);
+
+extern "C" {
+    int64_t test_i64(int64_t x, int64_t lo, int64_t hi) {
+        return clamp_val<int64_t>(x, lo, hi);
+    }
+
+    double test_f64(double x, double lo, double hi) {
+        return clamp_val<double>(x, lo, hi);
+    }
+
+    int64_t test_nested_i64(int64_t v) {
+        return double_step<int64_t>(v);
+    }
+
+    double test_nested_f64(double v) {
+        return double_step<double>(v);
+    }
+}
+"#;
+        let ir = parse_cpp_to_ir(src).unwrap();
+        assert!(ir.func_names.contains(&"clamp_val__i64".to_string()));
+        assert!(ir.func_names.contains(&"clamp_val__f64".to_string()));
+        assert!(ir.func_names.contains(&"double_step__i64".to_string()));
+        assert!(ir.func_names.contains(&"double_step__f64".to_string()));
+        // Deduplicated: clamp_val__i64 appears exactly once even with explicit instantiation + call sites
+        assert_eq!(
+            ir.func_names
+                .iter()
+                .filter(|n| n.as_str() == "clamp_val__i64")
+                .count(),
+            1
+        );
+
+        let mut mem = [0u8; 16];
+        assert_eq!(eval_ir(&ir, "test_i64", &[50, 10, 40], &mut mem), 40);
+        assert_eq!(eval_ir(&ir, "test_i64", &[-5, 10, 40], &mut mem), 10);
+        assert_eq!(eval_ir(&ir, "test_i64", &[25, 10, 40], &mut mem), 25);
+
+        let f_res = f64::from_bits(eval_ir(
+            &ir,
+            "test_f64",
+            &[
+                12.5_f64.to_bits() as i64,
+                0.0_f64.to_bits() as i64,
+                10.0_f64.to_bits() as i64,
+            ],
+            &mut mem,
+        ) as u64);
+        assert_eq!(f_res, 10.0);
+
+        let f_mid = f64::from_bits(eval_ir(
+            &ir,
+            "test_f64",
+            &[
+                3.25_f64.to_bits() as i64,
+                0.0_f64.to_bits() as i64,
+                10.0_f64.to_bits() as i64,
+            ],
+            &mut mem,
+        ) as u64);
+        assert_eq!(f_mid, 3.25);
+
+        assert_eq!(eval_ir(&ir, "test_nested_i64", &[60], &mut mem), 100);
+        assert_eq!(eval_ir(&ir, "test_nested_i64", &[21], &mut mem), 42);
+
+        let fn_res = f64::from_bits(eval_ir(
+            &ir,
+            "test_nested_f64",
+            &[3.5_f64.to_bits() as i64],
+            &mut mem,
+        ) as u64);
+        assert_eq!(fn_res, 7.0);
+    }
+
+    #[test]
+    fn cpp_lvalue_references_params_and_locals() {
+        let src = br#"
+extern "C" {
+    void inc_ref(int64_t& r) {
+        r = r + 1;
+    }
+
+    int64_t add_const_ref(const int64_t& a, const int64_t& b) {
+        return a + b;
+    }
+
+    void swap_vals(int64_t& a, int64_t& b) {
+        int64_t tmp = a;
+        a = b;
+        b = tmp;
+    }
+
+    int64_t& elem_ref(int64_t* arr, int64_t idx) {
+        return arr[idx];
+    }
+
+    int64_t test_refs(int64_t* arr) {
+        // Call reference parameter via pointer, dereference, and element lvalue
+        inc_ref(arr);
+        inc_ref(*arr);
+        inc_ref(arr[1]);
+
+        // Local memory-backed references
+        int64_t& r0 = arr[0];
+        int64_t& r1 = arr[1];
+        r0 += 10;
+        swap_vals(r0, r1);
+
+        // Return reference assignment
+        elem_ref(arr, 2) = add_const_ref(r0, r1);
+
+        // Local register-aliasing reference and const ref to rvalue
+        int64_t local_x = 5;
+        int64_t& rx = local_x;
+        rx += 7;
+        const int64_t& cr = 100;
+
+        return arr[0] + arr[1] + arr[2] + local_x + cr;
+    }
+}
+"#;
+        let ir = parse_cpp_to_ir(src).unwrap();
+        let mut mem = [0u8; 64];
+        // arr[0] = 1, arr[1] = 20, arr[2] = 0
+        mem[0..8].copy_from_slice(&1i64.to_le_bytes());
+        mem[8..16].copy_from_slice(&20i64.to_le_bytes());
+        mem[16..24].copy_from_slice(&0i64.to_le_bytes());
+
+        // inc_ref(arr) -> arr[0]=2
+        // inc_ref(*arr) -> arr[0]=3
+        // inc_ref(arr[1]) -> arr[1]=21
+        // r0 += 10 -> arr[0]=13
+        // swap_vals(r0, r1) -> arr[0]=21, arr[1]=13
+        // arr[2] = add_const_ref(21, 13) = 34
+        // local_x = 5 + 7 = 12, cr = 100
+        // total = 21 + 13 + 34 + 12 + 100 = 180
+        let got = eval_ir(&ir, "test_refs", &[0], &mut mem);
+        assert_eq!(got, 180);
+        assert_eq!(i64::from_le_bytes(mem[0..8].try_into().unwrap()), 21);
+        assert_eq!(i64::from_le_bytes(mem[8..16].try_into().unwrap()), 13);
+        assert_eq!(i64::from_le_bytes(mem[16..24].try_into().unwrap()), 34);
+    }
+
+    #[test]
+    fn itanium_cpp_name_mangling() {
+        assert_eq!(
+            mangle_itanium(&["math"], Some("Vec2"), "dot", &["int64_t", "int64_t"]),
+            "_ZN4math4Vec23dotEll"
+        );
+        assert_eq!(
+            mangle_itanium(&[], None, "add", &["int64_t", "int64_t"]),
+            "_Z3addll"
+        );
+        assert_eq!(mangle_itanium(&[], None, "noop", &[]), "_Z4noopv");
+        assert_eq!(
+            mangle_itanium(&["a", "b"], None, "scale", &["double", "int64_t&"]),
+            "_ZN1a1b5scaleEdRl"
+        );
+        assert_eq!(
+            mangle_itanium(&[], Some("Vec2"), "norm", &["const double&"]),
+            "_ZN4Vec24normERKd"
+        );
+        assert_eq!(
+            mangle_itanium(&["geo"], Some("Ray"), "hit", &["const geo::Vec2*", "uint8_t"]),
+            "_ZN3geo3Ray3hitEPKN3geo4Vec2Eh"
+        );
+        assert_eq!(
+            mangle_itanium(&[], None, "top_const", &["const int64_t", "const char*"]),
+            "_Z9top_constlPKc"
+        );
+    }
+
+    #[test]
+    fn template_with_references_namespaces_and_multi_params() {
+        let src = br#"
+namespace alg {
+    template<typename T>
+    void swap_ref(T& a, T& b) {
+        T tmp = a;
+        a = b;
+        b = tmp;
+    }
+
+    template<typename T, class U>
+    T mix(const T& x, U y) {
+        return x + T(y);
+    }
+}
+
+extern "C" {
+    int64_t run_tpl_refs(int64_t* a64, double* a_f64) {
+        alg::swap_ref<int64_t>(a64[0], a64[1]);
+        alg::swap_ref<double>(a_f64[0], a_f64[1]);
+        int64_t m1 = alg::mix<int64_t, double>(a64[0], a_f64[0]);
+        return m1;
+    }
+}
+"#;
+        let ir = parse_cpp_to_ir(src).unwrap();
+        assert!(ir.func_names.contains(&"alg__swap_ref__i64".to_string()));
+        assert!(ir.func_names.contains(&"alg__swap_ref__f64".to_string()));
+        assert!(ir.func_names.contains(&"alg__mix__i64__f64".to_string()));
+
+        let mut mem = [0u8; 64];
+        // a64 at 0: [10, 25]
+        mem[0..8].copy_from_slice(&10i64.to_le_bytes());
+        mem[8..16].copy_from_slice(&25i64.to_le_bytes());
+        // a_f64 at 32: [1.5, 4.9]
+        mem[32..40].copy_from_slice(&1.5_f64.to_bits().to_le_bytes());
+        mem[40..48].copy_from_slice(&4.9_f64.to_bits().to_le_bytes());
+
+        // After swap: a64 = [25, 10], a_f64 = [4.9, 1.5]
+        // mix<int64_t, double>(25, 4.9) = 25 + int64_t(4.9) = 25 + 4 = 29
+        assert_eq!(eval_ir(&ir, "run_tpl_refs", &[0, 32], &mut mem), 29);
+        assert_eq!(i64::from_le_bytes(mem[0..8].try_into().unwrap()), 25);
+        assert_eq!(i64::from_le_bytes(mem[8..16].try_into().unwrap()), 10);
+        assert_eq!(
+            f64::from_bits(u64::from_le_bytes(mem[32..40].try_into().unwrap())),
+            4.9
+        );
+        assert_eq!(
+            f64::from_bits(u64::from_le_bytes(mem[40..48].try_into().unwrap())),
+            1.5
+        );
     }
 }
