@@ -10,10 +10,10 @@ use gpucxx_ir::{
     CodegenFuncMeta, CodegenResult, IrFuncHeader, IrInst, IrModule, IrOp, TargetAbi,
 };
 
-/// Maximum label count per function (matches CUDA kernel).
-pub const MAX_LABELS: usize = 64;
-/// Maximum jump fixups per function (matches CUDA kernel).
-pub const MAX_FIXUPS: usize = 128;
+/// Maximum label count per function (matches CUDA general kernel).
+pub const MAX_LABELS: usize = 256;
+/// Maximum jump fixups per function (matches CUDA general kernel).
+pub const MAX_FIXUPS: usize = 512;
 /// Maximum virtual registers tracked for physical register allocation (matches CUDA kernel).
 const MAX_TRACKED_REGS: usize = 256;
 
@@ -98,6 +98,16 @@ fn emit_rbp_mem(buf: &mut Vec<u8>, op: u8, reg: u8, disp: i32) {
     } else {
         let modrm = 0x85 | ((reg & 7) << 3);
         buf.extend_from_slice(&[rex, op, modrm]);
+        buf.extend_from_slice(&disp.to_le_bytes());
+    }
+}
+
+#[inline]
+fn emit_rsp_store_rax(buf: &mut Vec<u8>, disp: i32) {
+    if (0..=127).contains(&disp) {
+        buf.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, disp as u8]);
+    } else {
+        buf.extend_from_slice(&[0x48, 0x89, 0x84, 0x24]);
         buf.extend_from_slice(&disp.to_le_bytes());
     }
 }
@@ -207,6 +217,7 @@ struct RegAlloc {
     saved_regs: [u8; 8],
     n_saved: usize,
     n_spills_tracked: i32,
+    alloca_base_disp: i32,
     sub_rsp: i32,
 }
 
@@ -216,6 +227,8 @@ impl RegAlloc {
         let mut reg_score = [0u32; MAX_TRACKED_REGS];
         let mut has_call = false;
         let mut max_param: i64 = -1;
+        let mut max_call_args: u32 = 0;
+        let mut local_alloca_bytes: u32 = 0;
 
         // Detect loop back-edges (Jmp to an already-seen Label) to weight inner-loop regs higher.
         let mut label_idx = [u32::MAX; MAX_LABELS];
@@ -224,12 +237,13 @@ impl RegAlloc {
         for (k, inst) in insts.iter().enumerate() {
             if inst.op == IrOp::Label as u16 {
                 let id = inst.imm as usize;
-                if id < MAX_LABELS {
+                if inst.imm >= 0 && id < MAX_LABELS {
                     label_idx[id] = k as u32;
                 }
             } else if inst.op == IrOp::Jmp as u16 {
                 let id = inst.imm as usize;
-                if id < MAX_LABELS
+                if inst.imm >= 0
+                    && id < MAX_LABELS
                     && label_idx[id] != u32::MAX
                     && (label_idx[id] as usize) < k
                     && n_loops < 16
@@ -283,10 +297,26 @@ impl RegAlloc {
                 }
                 25 => {
                     has_call = true;
+                    if inst.imm >= 0 {
+                        let cnt = ((inst.imm + 1) as u32).min(16);
+                        if cnt > max_call_args {
+                            max_call_args = cnt;
+                        }
+                    }
                     bump(&mut reg_uses, &mut reg_score, inst.lhs, w);
                 }
                 26 => {
                     has_call = true;
+                    bump(&mut reg_uses, &mut reg_score, inst.dst, w);
+                }
+                40 => {
+                    if inst.imm >= 0 {
+                        let sz = (inst.lhs as u32).max(1);
+                        let end = (inst.imm as u32).saturating_add(sz);
+                        if end > local_alloca_bytes {
+                            local_alloca_bytes = end;
+                        }
+                    }
                     bump(&mut reg_uses, &mut reg_score, inst.dst, w);
                 }
                 _ => {}
@@ -304,7 +334,9 @@ impl RegAlloc {
             pool_len += 1; // r10
             pool[pool_len] = 11;
             pool_len += 1; // r11
-            if abi == TargetAbi::SysV || max_param < 2 {
+            if (abi == TargetAbi::Win64 && max_param < 2)
+                || (abi == TargetAbi::SysV && max_param < 4)
+            {
                 pool[pool_len] = 8;
                 pool_len += 1; // r8
                 pool[pool_len] = 9;
@@ -366,7 +398,21 @@ impl RegAlloc {
             0
         };
         let n_spills = n_spills_tracked + extra_spills;
-        let total_needed = ((n_saved as i32) + n_spills) * 8;
+        let local_alloca_aligned = ((local_alloca_bytes + 15) & !15) as i32;
+        let out_call_bytes: i32 = if !has_call {
+            0
+        } else if abi == TargetAbi::Win64 {
+            let stack_args = max_call_args.saturating_sub(4);
+            let raw = 32 + stack_args * 8;
+            ((raw + 15) & !15) as i32
+        } else {
+            let stack_args = max_call_args.saturating_sub(6);
+            let raw = stack_args * 8;
+            ((raw + 15) & !15) as i32
+        };
+        let alloca_base_disp = -(((n_saved as i32) + n_spills) * 8 + local_alloca_aligned);
+        let total_needed =
+            ((n_saved as i32) + n_spills) * 8 + local_alloca_aligned + out_call_bytes;
         let total_aligned = (total_needed + 15) & !15;
         let sub_rsp = total_aligned - (n_saved as i32) * 8;
 
@@ -377,6 +423,7 @@ impl RegAlloc {
             saved_regs,
             n_saved,
             n_spills_tracked,
+            alloca_base_disp,
             sub_rsp,
         }
     }
@@ -474,10 +521,14 @@ pub fn optimize_ir_module(module: &mut IrModule) {
 
         let mut max_reg = func.reg_count as usize;
         for inst in src_slice {
-            max_reg = max_reg
-                .max(inst.dst as usize + 1)
-                .max(inst.lhs as usize + 1)
-                .max(inst.rhs as usize + 1);
+            if inst.op == IrOp::StackAddr as u16 {
+                max_reg = max_reg.max(inst.dst as usize + 1);
+            } else {
+                max_reg = max_reg
+                    .max(inst.dst as usize + 1)
+                    .max(inst.lhs as usize + 1)
+                    .max(inst.rhs as usize + 1);
+            }
         }
         let mut next_reg = max_reg;
 
@@ -588,6 +639,7 @@ pub fn optimize_ir_module(module: &mut IrModule) {
                 || op == IrOp::Load64 as u16
                 || op == IrOp::Load8 as u16
                 || op == IrOp::Load32 as u16
+                || op == IrOp::StackAddr as u16
             {
                 invalidate_reg(inst.dst, &mut const_val, &mut copy_of);
                 func_insts.push(inst);
@@ -767,7 +819,8 @@ pub fn optimize_ir_module(module: &mut IrModule) {
                         || x == IrOp::Label as u16
                         || x == IrOp::Jmp as u16
                         || x == IrOp::Param as u16
-                        || x == IrOp::Call as u16 => {}
+                        || x == IrOp::Call as u16
+                        || x == IrOp::StackAddr as u16 => {}
                     x if x == IrOp::Copy as u16
                         || x == IrOp::Neg as u16
                         || x == IrOp::BrIfZero as u16
@@ -905,40 +958,75 @@ pub fn emit_function_x86_64_with_relocs(
         match inst.op {
             x if x == IrOp::Nop as u16 => {}
             x if x == IrOp::Param as u16 => {
-                let src_reg: u8 = match (abi, inst.imm) {
-                    (TargetAbi::Win64, 0) => 1, // rcx
-                    (TargetAbi::Win64, 1) => 2, // rdx
-                    (TargetAbi::Win64, 2) => 8, // r8
-                    (TargetAbi::Win64, 3) => 9, // r9
-                    (TargetAbi::SysV, 0) => 7,  // rdi
-                    (TargetAbi::SysV, 1) => 6,  // rsi
-                    (TargetAbi::SysV, 2) => 2,  // rdx
-                    (TargetAbi::SysV, 3) => 1,  // rcx
-                    _ => return Err(format!("param index {} exceeds 4 register args", inst.imm)),
+                if inst.imm < 0 || inst.imm >= 16 {
+                    return Err(format!("param index {} out of range 0..16", inst.imm));
+                }
+                let reg_arg: Option<u8> = match (abi, inst.imm) {
+                    (TargetAbi::Win64, 0) => Some(1), // rcx
+                    (TargetAbi::Win64, 1) => Some(2), // rdx
+                    (TargetAbi::Win64, 2) => Some(8), // r8
+                    (TargetAbi::Win64, 3) => Some(9), // r9
+                    (TargetAbi::SysV, 0) => Some(7),  // rdi
+                    (TargetAbi::SysV, 1) => Some(6),  // rsi
+                    (TargetAbi::SysV, 2) => Some(2),  // rdx
+                    (TargetAbi::SysV, 3) => Some(1),  // rcx
+                    (TargetAbi::SysV, 4) => Some(8),  // r8
+                    (TargetAbi::SysV, 5) => Some(9),  // r9
+                    _ => None,
                 };
-                ra.emit_store(&mut out, inst.dst, src_reg);
-                if rax_vreg == inst.dst as i32 {
-                    rax_vreg = -1;
+                if let Some(src_reg) = reg_arg {
+                    ra.emit_store(&mut out, inst.dst, src_reg);
+                    if rax_vreg == inst.dst as i32 {
+                        rax_vreg = -1;
+                    }
+                } else {
+                    let disp = if abi == TargetAbi::Win64 {
+                        48 + ((inst.imm as i32) - 4) * 8
+                    } else {
+                        16 + ((inst.imm as i32) - 6) * 8
+                    };
+                    let pd = ra.phys(inst.dst);
+                    if pd >= 0 {
+                        emit_rbp_mem(&mut out, 0x8B, pd as u8, disp);
+                        if rax_vreg == inst.dst as i32 {
+                            rax_vreg = -1;
+                        }
+                    } else {
+                        emit_rbp_mem(&mut out, 0x8B, 0, disp);
+                        ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
+                    }
                 }
             }
             x if x == IrOp::Arg as u16 => {
-                let dst_reg: u8 = match (abi, inst.imm) {
-                    (TargetAbi::Win64, 0) => 1, // rcx
-                    (TargetAbi::Win64, 1) => 2, // rdx
-                    (TargetAbi::Win64, 2) => 8, // r8
-                    (TargetAbi::Win64, 3) => 9, // r9
-                    (TargetAbi::SysV, 0) => 7,  // rdi
-                    (TargetAbi::SysV, 1) => 6,  // rsi
-                    (TargetAbi::SysV, 2) => 2,  // rdx
-                    (TargetAbi::SysV, 3) => 1,  // rcx
-                    _ => return Err(format!("arg index {} exceeds 4 register args", inst.imm)),
+                if inst.imm < 0 || inst.imm >= 16 {
+                    return Err(format!("arg index {} out of range 0..16", inst.imm));
+                }
+                let reg_arg: Option<u8> = match (abi, inst.imm) {
+                    (TargetAbi::Win64, 0) => Some(1), // rcx
+                    (TargetAbi::Win64, 1) => Some(2), // rdx
+                    (TargetAbi::Win64, 2) => Some(8), // r8
+                    (TargetAbi::Win64, 3) => Some(9), // r9
+                    (TargetAbi::SysV, 0) => Some(7),  // rdi
+                    (TargetAbi::SysV, 1) => Some(6),  // rsi
+                    (TargetAbi::SysV, 2) => Some(2),  // rdx
+                    (TargetAbi::SysV, 3) => Some(1),  // rcx
+                    (TargetAbi::SysV, 4) => Some(8),  // r8
+                    (TargetAbi::SysV, 5) => Some(9),  // r9
+                    _ => None,
                 };
-                ra.emit_load(&mut out, dst_reg, inst.lhs, &mut rax_vreg);
+                if let Some(dst_reg) = reg_arg {
+                    ra.emit_load(&mut out, dst_reg, inst.lhs, &mut rax_vreg);
+                } else {
+                    let disp = if abi == TargetAbi::Win64 {
+                        32 + ((inst.imm as i32) - 4) * 8
+                    } else {
+                        ((inst.imm as i32) - 6) * 8
+                    };
+                    ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
+                    emit_rsp_store_rax(&mut out, disp);
+                }
             }
             x if x == IrOp::Call as u16 => {
-                if abi == TargetAbi::Win64 {
-                    out.extend_from_slice(&[0x48, 0x83, 0xEC, 0x20]); // sub rsp, 32
-                }
                 out.push(0xE8); // call rel32
                 let patch_pos = out.len() as u32;
                 out.extend_from_slice(&[0, 0, 0, 0]);
@@ -946,10 +1034,23 @@ pub fn emit_function_x86_64_with_relocs(
                     patch_offset: patch_pos,
                     target_func: inst.imm as u32,
                 });
-                if abi == TargetAbi::Win64 {
-                    out.extend_from_slice(&[0x48, 0x83, 0xC4, 0x20]); // add rsp, 32
-                }
                 ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
+            }
+            x if x == IrOp::StackAddr as u16 => {
+                if inst.imm < 0 {
+                    return Err(format!("negative StackAddr offset {}", inst.imm));
+                }
+                let disp = ra.alloca_base_disp + (inst.imm as i32);
+                let pd = ra.phys(inst.dst);
+                if pd >= 0 {
+                    emit_rbp_mem(&mut out, 0x8D, pd as u8, disp);
+                    if rax_vreg == inst.dst as i32 {
+                        rax_vreg = -1;
+                    }
+                } else {
+                    emit_rbp_mem(&mut out, 0x8D, 0, disp);
+                    ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
+                }
             }
             x if x == IrOp::Load64 as u16 => {
                 ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
@@ -1285,11 +1386,18 @@ pub fn emit_function_x86_64_with_relocs(
                     && (inst.dst as usize) < MAX_TRACKED_REGS
                     && ra.reg_uses[inst.dst as usize] == 2
                 {
+                    let br_imm = insts[k + 1].imm;
+                    if br_imm < 0 || (br_imm as usize) >= MAX_LABELS {
+                        return Err("label id out of range".into());
+                    }
+                    if fixups.len() >= MAX_FIXUPS {
+                        return Err("too many branch fixups".into());
+                    }
                     let inv_jcc = (setcc - 0x10) ^ 1;
                     out.extend_from_slice(&[0x0F, inv_jcc]);
                     let patch = out.len();
                     out.extend_from_slice(&[0, 0, 0, 0]);
-                    fixups.push((patch, insts[k + 1].imm as usize));
+                    fixups.push((patch, br_imm as usize));
                     k += 2;
                     continue;
                 }
@@ -1298,14 +1406,20 @@ pub fn emit_function_x86_64_with_relocs(
                 ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
             }
             x if x == IrOp::Label as u16 => {
-                let id = inst.imm as usize;
-                if id >= MAX_LABELS {
+                if inst.imm < 0 || (inst.imm as usize) >= MAX_LABELS {
                     return Err("too many labels".into());
                 }
+                let id = inst.imm as usize;
                 label_pos[id] = out.len();
                 rax_vreg = -1;
             }
             x if x == IrOp::Jmp as u16 => {
+                if inst.imm < 0 || (inst.imm as usize) >= MAX_LABELS {
+                    return Err("label id out of range".into());
+                }
+                if fixups.len() >= MAX_FIXUPS {
+                    return Err("too many branch fixups".into());
+                }
                 let id = inst.imm as usize;
                 out.push(0xE9); // jmp rel32
                 let patch = out.len();
@@ -1314,6 +1428,12 @@ pub fn emit_function_x86_64_with_relocs(
                 rax_vreg = -1;
             }
             x if x == IrOp::BrIfZero as u16 => {
+                if inst.imm < 0 || (inst.imm as usize) >= MAX_LABELS {
+                    return Err("label id out of range".into());
+                }
+                if fixups.len() >= MAX_FIXUPS {
+                    return Err("too many branch fixups".into());
+                }
                 let id = inst.imm as usize;
                 let pl = ra.phys(inst.lhs);
                 if pl >= 0 {
@@ -1641,12 +1761,20 @@ pub fn jit_exec_i64(res: &CodegenResult, fn_name: &str, args: &[i64]) -> Result<
         }
         core::ptr::copy_nonoverlapping(res.code.as_ptr(), mem, res.code.len());
         let entry = mem.add(meta.code_offset as usize);
-        let f: extern "C" fn(i64, i64, i64, i64) -> i64 = core::mem::transmute(entry);
-        let a0 = *args.first().unwrap_or(&0);
-        let a1 = *args.get(1).unwrap_or(&0);
-        let a2 = *args.get(2).unwrap_or(&0);
-        let a3 = *args.get(3).unwrap_or(&0);
-        let ret = f(a0, a1, a2, a3);
+        let a = |i: usize| -> i64 { *args.get(i).unwrap_or(&0) };
+        let ret = if args.len() <= 4 {
+            let f: extern "C" fn(i64, i64, i64, i64) -> i64 = core::mem::transmute(entry);
+            f(a(0), a(1), a(2), a(3))
+        } else {
+            let f: extern "C" fn(
+                i64, i64, i64, i64, i64, i64, i64, i64,
+                i64, i64, i64, i64, i64, i64, i64, i64,
+            ) -> i64 = core::mem::transmute(entry);
+            f(
+                a(0), a(1), a(2), a(3), a(4), a(5), a(6), a(7),
+                a(8), a(9), a(10), a(11), a(12), a(13), a(14), a(15),
+            )
+        };
         VirtualFree(mem, 0, MEM_RELEASE);
         Ok(ret)
     }
@@ -2143,6 +2271,276 @@ mod tests {
             assert_eq!(lt(f64::NAN, 1.0), 0);
             assert_eq!(lt(1.0, f64::NAN), 0);
             assert_eq!(lt(f64::NAN, f64::NAN), 0);
+        }
+    }
+
+    #[test]
+    fn jit_executes_8_and_16_param_calls_win64_and_sysv_emit() {
+        // func 0: caller8(a0..a7) -> callee8(a0, a1, a2, a3, a4, a5, a6, a7) + a7
+        // func 1: callee8(p0..p7) -> sum_{i=0..7} (i + 1) * p_i
+        // func 2: sum16(p0..p15)  -> sum_{i=0..15} (i + 1) * p_i
+        let mut m = IrModule::default();
+
+        let mut caller8 = Vec::new();
+        for i in 0..8u16 {
+            caller8.push(IrInst::new(IrOp::Param, i, 0, 0, i as i64));
+        }
+        for i in 0..8u16 {
+            caller8.push(IrInst::new(IrOp::Arg, 0, i, 0, i as i64));
+        }
+        caller8.push(IrInst::new(IrOp::Call, 8, 0, 0, 1)); // r8 = callee8(...)
+        caller8.push(IrInst::new(IrOp::Add, 9, 8, 7, 0));  // r9 = r8 + a7
+        caller8.push(IrInst::new(IrOp::Ret, 0, 9, 0, 0));
+
+        let mut callee8 = Vec::new();
+        for i in 0..8u16 {
+            callee8.push(IrInst::new(IrOp::Param, i, 0, 0, i as i64));
+        }
+        callee8.push(IrInst::new(IrOp::ConstI64, 8, 0, 0, 0)); // acc = r8
+        let mut next_r = 9u16;
+        for i in 0..8u16 {
+            let c = next_r;
+            let prod = next_r + 1;
+            next_r += 2;
+            callee8.push(IrInst::new(IrOp::ConstI64, c, 0, 0, (i as i64) + 1));
+            callee8.push(IrInst::new(IrOp::Mul, prod, i, c, 0));
+            callee8.push(IrInst::new(IrOp::Add, 8, 8, prod, 0));
+        }
+        callee8.push(IrInst::new(IrOp::Ret, 0, 8, 0, 0));
+
+        let mut sum16 = Vec::new();
+        for i in 0..16u16 {
+            sum16.push(IrInst::new(IrOp::Param, i, 0, 0, i as i64));
+        }
+        sum16.push(IrInst::new(IrOp::ConstI64, 16, 0, 0, 0)); // acc = r16
+        let mut next_r16 = 17u16;
+        for i in 0..16u16 {
+            let c = next_r16;
+            let prod = next_r16 + 1;
+            next_r16 += 2;
+            sum16.push(IrInst::new(IrOp::ConstI64, c, 0, 0, (i as i64) + 1));
+            sum16.push(IrInst::new(IrOp::Mul, prod, i, c, 0));
+            sum16.push(IrInst::new(IrOp::Add, 16, 16, prod, 0));
+        }
+        sum16.push(IrInst::new(IrOp::Ret, 0, 16, 0, 0));
+
+        let off0 = 0u32;
+        let off1 = caller8.len() as u32;
+        let off2 = off1 + callee8.len() as u32;
+
+        m.func_names.push("caller8".into());
+        m.funcs.push(IrFuncHeader {
+            inst_offset: off0,
+            inst_count: caller8.len() as u32,
+            reg_count: 10,
+            param_count: 8,
+        });
+        m.func_names.push("callee8".into());
+        m.funcs.push(IrFuncHeader {
+            inst_offset: off1,
+            inst_count: callee8.len() as u32,
+            reg_count: next_r as u32,
+            param_count: 8,
+        });
+        m.func_names.push("sum16".into());
+        m.funcs.push(IrFuncHeader {
+            inst_offset: off2,
+            inst_count: sum16.len() as u32,
+            reg_count: next_r16 as u32,
+            param_count: 16,
+        });
+        m.insts.extend(caller8);
+        m.insts.extend(callee8);
+        m.insts.extend(sum16);
+
+        let res_win = codegen_module_cpu(&m, TargetAbi::Win64).unwrap();
+        let res_sysv = codegen_module_cpu(&m, TargetAbi::SysV).unwrap();
+        assert_eq!(res_sysv.metas.len(), 3);
+        for meta in &res_sysv.metas {
+            assert_eq!(meta.status, 0);
+            assert!(meta.code_len > 0);
+        }
+
+        #[cfg(windows)]
+        {
+            let args8 = [3i64, 5, 7, 11, 13, 17, 19, 23];
+            let expected_callee8: i64 = args8
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| ((i as i64) + 1) * v)
+                .sum();
+            assert_eq!(
+                jit_exec_i64(&res_win, "callee8", &args8).unwrap(),
+                expected_callee8
+            );
+            assert_eq!(
+                jit_exec_i64(&res_win, "caller8", &args8).unwrap(),
+                expected_callee8 + args8[7]
+            );
+
+            let args16: [i64; 16] = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53];
+            let expected_sum16: i64 = args16
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| ((i as i64) + 1) * v)
+                .sum();
+            assert_eq!(
+                jit_exec_i64(&res_win, "sum16", &args16).unwrap(),
+                expected_sum16
+            );
+        }
+    }
+
+    #[test]
+    fn jit_executes_stack_addr_local_array_and_callee_mutation() {
+        // func 0: caller(seed):
+        //   allocates 64-byte local stack array via StackAddr(dst=r1, lhs=64, imm=0)
+        //   arr[0] = seed, arr[1] = seed + 10 (via Store64)
+        //   writes u32 at byte offset 16 (arr + 16) via StackAddr(dst=r6, lhs=4, imm=16) + Store32
+        //   calls mutate_buf(arr) -> adds 100 to arr[0] and doubles arr[1]
+        //   reads back arr[0] + arr[1] + *(u32*)(arr + 16)
+        // func 1: mutate_buf(ptr):
+        //   ptr[0] = ptr[0] + 100
+        //   ptr[1] = ptr[1] * 2
+        //   return ptr[0] + ptr[1]
+        let mut m = IrModule::default();
+
+        let caller = vec![
+            IrInst::new(IrOp::Param, 0, 0, 0, 0),          // r0 = seed
+            IrInst::new(IrOp::StackAddr, 1, 64, 0, 0),     // r1 = &local[0] (size 64)
+            IrInst::new(IrOp::ConstI64, 2, 0, 0, 0),       // r2 = 0
+            IrInst::new(IrOp::ConstI64, 3, 0, 0, 1),       // r3 = 1
+            IrInst::new(IrOp::ConstI64, 4, 0, 0, 10),      // r4 = 10
+            IrInst::new(IrOp::Add, 5, 0, 4, 0),            // r5 = seed + 10
+            IrInst::new(IrOp::Store64, 0, 1, 2, 0),        // local_i64[0] = seed
+            IrInst::new(IrOp::Store64, 5, 1, 3, 0),        // local_i64[1] = seed + 10
+            IrInst::new(IrOp::StackAddr, 6, 4, 0, 16),     // r6 = &local[16] (size 4)
+            IrInst::new(IrOp::ConstI64, 7, 0, 0, 77),      // r7 = 77
+            IrInst::new(IrOp::Store32, 0, 6, 7, 0),        // *(u32*)&local[16] = 77
+            IrInst::new(IrOp::Arg, 0, 1, 0, 0),            // arg0 = r1
+            IrInst::new(IrOp::Call, 8, 0, 0, 1),           // r8 = mutate_buf(r1)
+            IrInst::new(IrOp::Load64, 9, 1, 2, 0),         // r9 = local_i64[0]
+            IrInst::new(IrOp::Load64, 10, 1, 3, 0),        // r10 = local_i64[1]
+            IrInst::new(IrOp::Load32, 11, 6, 0, 0),        // r11 = *(u32*)&local[16]
+            IrInst::new(IrOp::Add, 12, 9, 10, 0),          // r12 = r9 + r10
+            IrInst::new(IrOp::Add, 13, 12, 11, 0),         // r13 = r12 + r11
+            IrInst::new(IrOp::Add, 14, 13, 8, 0),          // r14 = r13 + r8 (verify callee return too)
+            IrInst::new(IrOp::Ret, 0, 14, 0, 0),
+        ];
+
+        let mutate = vec![
+            IrInst::new(IrOp::Param, 0, 0, 0, 0),          // r0 = ptr
+            IrInst::new(IrOp::ConstI64, 1, 0, 0, 0),       // r1 = 0
+            IrInst::new(IrOp::ConstI64, 2, 0, 0, 1),       // r2 = 1
+            IrInst::new(IrOp::Load64, 3, 0, 1, 0),         // r3 = ptr[0]
+            IrInst::new(IrOp::ConstI64, 4, 0, 0, 100),     // r4 = 100
+            IrInst::new(IrOp::Add, 5, 3, 4, 0),            // r5 = ptr[0] + 100
+            IrInst::new(IrOp::Store64, 5, 0, 1, 0),        // ptr[0] = r5
+            IrInst::new(IrOp::Load64, 6, 0, 2, 0),         // r6 = ptr[1]
+            IrInst::new(IrOp::ConstI64, 7, 0, 0, 2),       // r7 = 2
+            IrInst::new(IrOp::Mul, 8, 6, 7, 0),            // r8 = ptr[1] * 2
+            IrInst::new(IrOp::Store64, 8, 0, 2, 0),        // ptr[1] = r8
+            IrInst::new(IrOp::Add, 9, 5, 8, 0),            // r9 = r5 + r8
+            IrInst::new(IrOp::Ret, 0, 9, 0, 0),
+        ];
+
+        m.func_names.push("stack_caller".into());
+        m.funcs.push(IrFuncHeader {
+            inst_offset: 0,
+            inst_count: caller.len() as u32,
+            reg_count: 15,
+            param_count: 1,
+        });
+        let off1 = caller.len() as u32;
+        m.func_names.push("mutate_buf".into());
+        m.funcs.push(IrFuncHeader {
+            inst_offset: off1,
+            inst_count: mutate.len() as u32,
+            reg_count: 10,
+            param_count: 1,
+        });
+        m.insts.extend(caller);
+        m.insts.extend(mutate);
+
+        // Optimizer must preserve StackAddr and not inflate reg_count with lhs byte size (64).
+        optimize_ir_module(&mut m);
+        assert!(m.funcs[0].reg_count < 32, "StackAddr lhs inflated reg_count to {}", m.funcs[0].reg_count);
+        assert_eq!(
+            m.insts.iter().filter(|i| i.op == IrOp::StackAddr as u16).count(),
+            2
+        );
+
+        let res_win = codegen_module_cpu(&m, TargetAbi::Win64).unwrap();
+        let res_sysv = codegen_module_cpu(&m, TargetAbi::SysV).unwrap();
+        assert_eq!(res_sysv.metas[0].status, 0);
+
+        #[cfg(windows)]
+        {
+            // seed = 5 -> arr[0] = 105, arr[1] = (5+10)*2 = 30, u32 = 77
+            // mutate_buf returns 135; caller returns (105 + 30 + 77) + 135 = 347
+            assert_eq!(jit_exec_i64(&res_win, "stack_caller", &[5]).unwrap(), 347);
+            // seed = 20 -> arr[0] = 120, arr[1] = 60, u32 = 77
+            // mutate_buf returns 180; caller returns (120 + 60 + 77) + 180 = 437
+            assert_eq!(jit_exec_i64(&res_win, "stack_caller", &[20]).unwrap(), 437);
+        }
+    }
+
+    #[test]
+    fn jit_executes_90_labels_and_150_branches() {
+        // Build a function with 90 labels (> 64) and 150 branches (> 128):
+        // Chain 75 stages, each with 2 branches (BrIfZero + Jmp) -> 150 branches,
+        // plus 15 extra chained labels -> 90 labels total.
+        // For input n, accumulates +1 for each stage i < n (for i in 0..75),
+        // returning min(max(n, 0), 75).
+        let mut m = IrModule::default();
+        let mut insts = vec![
+            IrInst::new(IrOp::Param, 0, 0, 0, 0),    // r0 = n
+            IrInst::new(IrOp::ConstI64, 1, 0, 0, 0), // r1 = acc = 0
+            IrInst::new(IrOp::ConstI64, 2, 0, 0, 1), // r2 = 1
+        ];
+
+        for i in 0..75i64 {
+            // if (i < n) { acc += 1; goto L_{i+1}; } else goto L_{i+1};
+            insts.push(IrInst::new(IrOp::Label, 0, 0, 0, i));
+            insts.push(IrInst::new(IrOp::ConstI64, 3, 0, 0, i));
+            insts.push(IrInst::new(IrOp::CmpLt, 4, 3, 0, 0));
+            insts.push(IrInst::new(IrOp::BrIfZero, 0, 4, 0, i + 1)); // branch #1
+            insts.push(IrInst::new(IrOp::Add, 1, 1, 2, 0));
+            insts.push(IrInst::new(IrOp::Jmp, 0, 0, 0, i + 1));      // branch #2
+        }
+        // Labels 75..90 (15 more labels -> 90 labels total)
+        for i in 75..90i64 {
+            insts.push(IrInst::new(IrOp::Label, 0, 0, 0, i));
+        }
+        insts.push(IrInst::new(IrOp::Ret, 0, 1, 0, 0));
+
+        let label_count = insts.iter().filter(|x| x.op == IrOp::Label as u16).count();
+        let branch_count = insts
+            .iter()
+            .filter(|x| x.op == IrOp::Jmp as u16 || x.op == IrOp::BrIfZero as u16)
+            .count();
+        assert_eq!(label_count, 90);
+        assert_eq!(branch_count, 150);
+
+        m.func_names.push("many_labels".into());
+        m.funcs.push(IrFuncHeader {
+            inst_offset: 0,
+            inst_count: insts.len() as u32,
+            reg_count: 5,
+            param_count: 1,
+        });
+        m.insts = insts;
+
+        let res_win = codegen_module_cpu(&m, TargetAbi::Win64).unwrap();
+        let res_sysv = codegen_module_cpu(&m, TargetAbi::SysV).unwrap();
+        assert_eq!(res_sysv.metas[0].status, 0);
+
+        #[cfg(windows)]
+        {
+            assert_eq!(jit_exec_i64(&res_win, "many_labels", &[0]).unwrap(), 0);
+            assert_eq!(jit_exec_i64(&res_win, "many_labels", &[37]).unwrap(), 37);
+            assert_eq!(jit_exec_i64(&res_win, "many_labels", &[75]).unwrap(), 75);
+            assert_eq!(jit_exec_i64(&res_win, "many_labels", &[100]).unwrap(), 75);
         }
     }
 }

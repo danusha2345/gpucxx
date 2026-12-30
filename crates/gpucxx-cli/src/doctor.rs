@@ -99,10 +99,22 @@ pub fn run_doctor() -> Result<(), String> {
     }
 
     // 4. CUDA GPU Probe
+    let detected_gpus = GpuCompilerContext::device_count();
+    let gpu_names = GpuCompilerContext::device_names();
     let gpu_ctx: Option<GpuCompilerContext> = match &kernel_path {
         Some(p) => match GpuCompilerContext::try_new(p) {
             Ok(ctx) => {
-                println!("[cuda]    OK  device=\"{}\"", ctx.device_name);
+                if detected_gpus > 1 {
+                    println!(
+                        "[cuda]    OK  device=\"{}\" ({} CUDA devices available)",
+                        ctx.device_name, detected_gpus
+                    );
+                    for (idx, name) in gpu_names.iter().enumerate() {
+                        println!("[cuda:{idx}]  OK  \"{name}\"");
+                    }
+                } else {
+                    println!("[cuda]    OK  device=\"{}\"", ctx.device_name);
+                }
                 Some(ctx)
             }
             Err(err) => {
@@ -111,7 +123,14 @@ pub fn run_doctor() -> Result<(), String> {
             }
         },
         None => {
-            println!("[cuda]    --  skipped (kernel binary missing); CPU fallback active");
+            if detected_gpus > 0 {
+                println!(
+                    "[cuda]    --  skipped (kernel binary missing; {} CUDA device(s) detected); CPU fallback active",
+                    detected_gpus
+                );
+            } else {
+                println!("[cuda]    --  skipped (kernel binary missing); CPU fallback active");
+            }
             None
         }
     };

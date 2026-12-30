@@ -1395,12 +1395,52 @@ fn try_offload_llvm(compiler: &str, args: &[String]) {
         return;
     }
 
-    optimize_ir_module(&mut module);
-    let ll_parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
-
     let abi = TargetAbi::host_default();
-    match codegen_ir_module(&module, &requested_backend, abi) {
-        Ok((res, backend_label, cg_ms)) => {
+    let emit_elf = matches!(abi, TargetAbi::SysV);
+    let obj_ext = if emit_elf { "gpucxx.o" } else { "gpucxx.obj" };
+
+    // Fast path: when GPUCXX_DAEMON is set (e.g. `1`, `auto`, or `127.0.0.1:45905`),
+    // dispatch the lowered IrModule to the persistent hot-VRAM compilation daemon
+    // before spawning an in-process CUDA context. Seamlessly fall back to local
+    // codegen if the daemon is unreachable or returns an error.
+    let daemon_result = env::var("GPUCXX_DAEMON")
+        .ok()
+        .and_then(|v| crate::daemon::resolve_daemon_addr(Some(&v)))
+        .and_then(|addr| {
+            let ll_parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
+            match crate::daemon::daemon_compile_ir(&addr, &module, abi, emit_elf, true) {
+                Ok(reply) => {
+                    let offloaded_names = if reply.text_bytes > 0 {
+                        module.func_names.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    Some((
+                        reply.obj_bytes,
+                        format!("daemon:{}", reply.backend),
+                        reply.codegen_ms,
+                        ll_parse_ms,
+                        reply.text_bytes as usize,
+                        offloaded_names,
+                    ))
+                }
+                Err(err) => {
+                    if wrapper_verbose_enabled() {
+                        eprintln!(
+                            "[gpucxx-wrapper] unit={unit_stem} daemon `{addr}` unavailable ({err}); falling back to local codegen"
+                        );
+                    }
+                    None
+                }
+            }
+        });
+
+    let compiled = if let Some(d) = daemon_result {
+        Ok(d)
+    } else {
+        optimize_ir_module(&mut module);
+        let ll_parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
+        codegen_ir_module(&module, &requested_backend, abi).map(|(res, backend_label, cg_ms)| {
             let mut offloaded_names = Vec::new();
             let mut text_bytes = 0usize;
             for (idx, meta) in res.metas.iter().enumerate() {
@@ -1411,6 +1451,24 @@ fn try_offload_llvm(compiler: &str, args: &[String]) {
                     text_bytes += meta.code_len as usize;
                 }
             }
+            let obj_bytes = if emit_elf {
+                write_elf64_x86_64(&res)
+            } else {
+                write_coff_x64(&res)
+            };
+            (
+                obj_bytes,
+                backend_label,
+                cg_ms,
+                ll_parse_ms,
+                text_bytes,
+                offloaded_names,
+            )
+        })
+    };
+
+    match compiled {
+        Ok((obj_bytes, backend_label, cg_ms, ll_parse_ms, text_bytes, offloaded_names)) => {
             let offloaded = offloaded_names.len();
 
             if offloaded > 0 {
@@ -1419,10 +1477,6 @@ fn try_offload_llvm(compiler: &str, args: &[String]) {
                 let _ = std::fs::create_dir_all(&out_dir);
 
                 let safe_stem = sanitize_filename(&unit_stem);
-                let (obj_bytes, obj_ext) = match abi {
-                    TargetAbi::Win64 => (write_coff_x64(&res), "gpucxx.obj"),
-                    TargetAbi::SysV => (write_elf64_x86_64(&res), "gpucxx.o"),
-                };
                 let obj_size = obj_bytes.len();
                 let obj_path = out_dir.join(format!("{safe_stem}.{obj_ext}"));
                 let json_path = out_dir.join(format!("{safe_stem}.gpucxx.json"));
@@ -1573,6 +1627,7 @@ mod tests {
         assert!(!is_cxx_compiler("bench"));
         assert!(!is_cxx_compiler("corpus"));
         assert!(!is_cxx_compiler("doctor"));
+        assert!(!is_cxx_compiler("daemon"));
         assert!(!is_cxx_compiler("ll-compile"));
         assert!(!is_cxx_compiler("cmake-stats"));
         assert!(!is_cxx_compiler("gpucxx.exe"));

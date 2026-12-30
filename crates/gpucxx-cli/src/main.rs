@@ -1,3 +1,4 @@
+mod daemon;
 mod doctor;
 mod wrapper;
 
@@ -5,6 +6,9 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier};
+use std::thread;
 use std::time::Instant;
 
 use gpucxx_codegen::{
@@ -12,9 +16,74 @@ use gpucxx_codegen::{
 };
 use gpucxx_cuda::GpuCompilerContext;
 use gpucxx_frontend::Parser;
-use gpucxx_ir::{CodegenResult, IrModule, TargetAbi};
+use gpucxx_ir::{CodegenFuncMeta, CodegenResult, IrModule, TargetAbi};
 use gpucxx_lexer::{dfa_monoid_scan_states, dfa_token_stats, tokens_from_states};
 use gpucxx_preproc::{preprocess_file, preprocess_str};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GpuSelection {
+    Auto,
+    Count(usize),
+}
+
+impl GpuSelection {
+    fn parse(s: &str) -> Result<Self, String> {
+        let trimmed = s.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
+            "auto" | "all" => Ok(Self::Auto),
+            _ => {
+                let n: usize = trimmed.parse().map_err(|_| {
+                    format!("invalid --gpus `{s}` (expected: auto, all, or integer >= 1)")
+                })?;
+                if n == 0 {
+                    return Err(format!(
+                        "invalid --gpus `{s}` (expected: auto, all, or integer >= 1)"
+                    ));
+                }
+                Ok(Self::Count(n))
+            }
+        }
+    }
+
+    fn from_env_or_auto() -> Result<Self, String> {
+        match env::var("GPUCXX_GPUS") {
+            Ok(val) if !val.trim().is_empty() => Self::parse(&val),
+            _ => Ok(Self::Auto),
+        }
+    }
+
+    fn resolve_count(self, detected: usize) -> usize {
+        let cap = detected.max(1);
+        match self {
+            Self::Auto => cap,
+            Self::Count(n) => n.clamp(1, cap),
+        }
+    }
+
+    fn as_daemon_max_gpus(self) -> Option<usize> {
+        match self {
+            Self::Auto => None,
+            Self::Count(n) => Some(n),
+        }
+    }
+}
+
+/// Format 1 or N CUDA device names into a compact human-readable label
+/// (e.g. `NVIDIA GeForce RTX 3090` or `2x NVIDIA GeForce RTX 3090`).
+pub(crate) fn format_gpu_device_label(names: &[String]) -> String {
+    if names.is_empty() {
+        return "unknown".to_string();
+    }
+    if names.len() == 1 {
+        return names[0].clone();
+    }
+    let first = &names[0];
+    if names.iter().all(|n| n == first) {
+        format!("{}x {}", names.len(), first)
+    } else {
+        format!("{}x [{}]", names.len(), names.join(" + "))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Backend {
@@ -775,10 +844,11 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn generate_bench_cpp(funcs: usize) -> String {
-    let mut s = String::with_capacity(funcs * 145 + 64);
+fn generate_bench_cpp_range(start_idx: usize, end_idx: usize) -> String {
+    let count = end_idx.saturating_sub(start_idx);
+    let mut s = String::with_capacity(count * 145 + 64);
     s.push_str("#include <cstdint>\n\n");
-    for idx in 0..funcs {
+    for idx in start_idx..end_idx {
         let mul = ((idx % 7) + 1) as i64;
         let bias = ((idx % 13) + 1) as i64;
         s.push_str(&format!(
@@ -792,6 +862,361 @@ fn generate_bench_cpp(funcs: usize) -> String {
         ));
     }
     s
+}
+
+fn generate_bench_cpp(funcs: usize) -> String {
+    generate_bench_cpp_range(0, funcs)
+}
+
+/// Partition `0..total_funcs` into `num_shards` contiguous balanced `[start, end)` ranges.
+fn split_func_ranges(total_funcs: usize, num_shards: usize) -> Vec<(usize, usize)> {
+    if total_funcs == 0 {
+        return Vec::new();
+    }
+    let n = num_shards.max(1).min(total_funcs);
+    let base = total_funcs / n;
+    let rem = total_funcs % n;
+    let mut ranges = Vec::with_capacity(n);
+    let mut cur = 0usize;
+    for i in 0..n {
+        let len = base + usize::from(i < rem);
+        ranges.push((cur, cur + len));
+        cur += len;
+    }
+    ranges
+}
+
+/// Merge multiple sharded `CodegenResult`s into one unified `CodegenResult`, keeping
+/// each shard's base offset 16-byte aligned and preserving exact function order.
+fn merge_codegen_results(
+    shards: Vec<CodegenResult>,
+    abi: TargetAbi,
+) -> Result<CodegenResult, String> {
+    let total_funcs: usize = shards.iter().map(|s| s.metas.len()).sum();
+    let total_code_cap: usize = shards.iter().map(|s| s.code.len() + 16).sum();
+    let mut func_names = Vec::with_capacity(total_funcs);
+    let mut metas: Vec<CodegenFuncMeta> = Vec::with_capacity(total_funcs);
+    let mut code = Vec::with_capacity(total_code_cap);
+
+    for shard in shards {
+        if shard.abi != abi {
+            return Err(format!(
+                "cannot merge codegen shard with mismatched ABI {:?} != {:?}",
+                shard.abi, abi
+            ));
+        }
+        // Align shard base offset to 16 bytes so every function entry remains 16-byte aligned.
+        let pad = (16 - (code.len() % 16)) % 16;
+        if pad > 0 {
+            code.resize(code.len() + pad, 0x90);
+        }
+        let base_offset = u32::try_from(code.len())
+            .map_err(|_| "merged machine code size exceeds u32::MAX".to_string())?;
+        func_names.extend(shard.func_names);
+        for mut m in shard.metas {
+            m.code_offset = base_offset
+                .checked_add(m.code_offset)
+                .ok_or_else(|| "merged function code_offset overflow".to_string())?;
+            metas.push(m);
+        }
+        code.extend_from_slice(&shard.code);
+    }
+
+    Ok(CodegenResult {
+        abi,
+        func_names,
+        metas,
+        code,
+    })
+}
+
+/// Partition whole file byte buffers into `num_buckets` balanced concatenated byte buckets
+/// while strictly preserving original contiguous file order (so multi-GPU token counts stay
+/// 100% identical to single-GPU and CPU even when real-world C++ headers contain `#if 0`
+/// raw-string/comment artifacts).
+fn partition_corpus_buckets(file_blobs: Vec<Vec<u8>>, num_buckets: usize) -> Vec<Vec<u8>> {
+    if file_blobs.is_empty() {
+        return Vec::new();
+    }
+    let k = num_buckets.max(1).min(file_blobs.len());
+    let total: usize = file_blobs.iter().map(|b| b.len() + 1).sum();
+    if k == 1 {
+        let mut merged = Vec::with_capacity(total);
+        for blob in file_blobs {
+            merged.extend_from_slice(&blob);
+            merged.push(b'\n');
+        }
+        return vec![merged];
+    }
+
+    let n = file_blobs.len();
+    let mut buckets = Vec::with_capacity(k);
+    let mut cur = 0usize;
+    let mut remaining_bytes = total;
+    for b in 0..k {
+        let buckets_left = k - b;
+        let target = remaining_bytes / buckets_left;
+        let max_end = n - (buckets_left - 1);
+        let mut acc = 0usize;
+        let start = cur;
+        while cur < max_end {
+            let sz = file_blobs[cur].len() + 1;
+            if b + 1 < k && cur > start && acc + sz > target && acc >= (target / 2) {
+                break;
+            }
+            acc += sz;
+            cur += 1;
+            if b + 1 < k && acc >= target {
+                break;
+            }
+        }
+        if b + 1 == k {
+            while cur < n {
+                acc += file_blobs[cur].len() + 1;
+                cur += 1;
+            }
+        }
+        remaining_bytes = remaining_bytes.saturating_sub(acc);
+        let mut buf = Vec::with_capacity(acc);
+        for blob in &file_blobs[start..cur] {
+            buf.extend_from_slice(blob);
+            buf.push(b'\n');
+        }
+        buckets.push(buf);
+    }
+    buckets
+}
+
+struct MultiGpuBenchOutcome {
+    pipe: PipelineOutput,
+}
+
+fn run_bench_multi_gpu(
+    kernel_path: &Path,
+    shard_sources: Vec<String>,
+    abi: TargetAbi,
+) -> Result<Option<MultiGpuBenchOutcome>, String> {
+    let n_gpus = shard_sources.len();
+    let ready_barrier = Arc::new(Barrier::new(n_gpus + 1));
+    let start_barrier = Arc::new(Barrier::new(n_gpus + 1));
+    let done_barrier = Arc::new(Barrier::new(n_gpus + 1));
+    let init_failed = Arc::new(AtomicBool::new(false));
+
+    struct WorkerBenchOut {
+        device_name: String,
+        preproc_ms: f64,
+        lex_ms: f64,
+        parse_ms: f64,
+        codegen_ms: f64,
+        codegen: Option<CodegenResult>,
+    }
+
+    let mut handles = Vec::with_capacity(n_gpus);
+    for (dev_idx, shard_src) in shard_sources.into_iter().enumerate() {
+        let kp = kernel_path.to_path_buf();
+        let ready = Arc::clone(&ready_barrier);
+        let start = Arc::clone(&start_barrier);
+        let done = Arc::clone(&done_barrier);
+        let failed = Arc::clone(&init_failed);
+
+        let handle = thread::Builder::new()
+            .name(format!("gpucxx-bench-gpu-{dev_idx}"))
+            .spawn(move || -> Result<WorkerBenchOut, String> {
+                let ctx_res = GpuCompilerContext::try_new_on_device(&kp, dev_idx as i32);
+                if ctx_res.is_err() {
+                    failed.store(true, Ordering::Release);
+                }
+                ready.wait();
+                if failed.load(Ordering::Acquire) {
+                    return match ctx_res {
+                        Err(e) => Err(e),
+                        Ok(_) => Err("aborted due to sibling GPU init failure".to_string()),
+                    };
+                }
+                let ctx = ctx_res.unwrap();
+                let device_name = ctx.device_name.clone();
+
+                start.wait();
+                let work_res = (|| -> Result<WorkerBenchOut, String> {
+                    let t_pp = Instant::now();
+                    let preprocessed = preprocess_str(&shard_src, None)?;
+                    let preproc_ms = t_pp.elapsed().as_secs_f64() * 1000.0;
+
+                    match ctx.compile_source_gpu_e2e(preprocessed.as_bytes(), abi)? {
+                        Some((codegen, lex_ms, parse_ms, codegen_ms)) => Ok(WorkerBenchOut {
+                            device_name,
+                            preproc_ms,
+                            lex_ms,
+                            parse_ms,
+                            codegen_ms,
+                            codegen: Some(codegen),
+                        }),
+                        None => Ok(WorkerBenchOut {
+                            device_name,
+                            preproc_ms,
+                            lex_ms: 0.0,
+                            parse_ms: 0.0,
+                            codegen_ms: 0.0,
+                            codegen: None,
+                        }),
+                    }
+                })();
+                done.wait();
+                work_res
+            })
+            .map_err(|e| format!("failed to spawn bench GPU worker {dev_idx}: {e}"))?;
+        handles.push(handle);
+    }
+
+    ready_barrier.wait();
+    if init_failed.load(Ordering::Acquire) {
+        let mut first_err = None;
+        for h in handles {
+            if let Ok(Err(e)) = h.join() {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+        return Err(first_err.unwrap_or_else(|| "multi-GPU CUDA initialization failed".to_string()));
+    }
+
+    let t_compile = Instant::now();
+    start_barrier.wait();
+    done_barrier.wait();
+    let parallel_wall_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
+
+    let mut device_names = Vec::with_capacity(n_gpus);
+    let mut shards = Vec::with_capacity(n_gpus);
+    let mut max_pp = 0.0f64;
+    let mut max_lex = 0.0f64;
+    let mut max_parse = 0.0f64;
+    let mut max_cg = 0.0f64;
+    let mut all_e2e = true;
+
+    for h in handles {
+        let out = h
+            .join()
+            .map_err(|_| "bench GPU worker thread panicked".to_string())??;
+        device_names.push(out.device_name);
+        max_pp = max_pp.max(out.preproc_ms);
+        max_lex = max_lex.max(out.lex_ms);
+        max_parse = max_parse.max(out.parse_ms);
+        max_cg = max_cg.max(out.codegen_ms);
+        match out.codegen {
+            Some(cg) => shards.push(cg),
+            None => all_e2e = false,
+        }
+    }
+
+    if !all_e2e {
+        return Ok(None);
+    }
+
+    let t_merge = Instant::now();
+    let merged = merge_codegen_results(shards, abi)?;
+    let merge_ms = t_merge.elapsed().as_secs_f64() * 1000.0;
+    let total_ms = parallel_wall_ms + merge_ms;
+    let dev_label = format_gpu_device_label(&device_names);
+
+    Ok(Some(MultiGpuBenchOutcome {
+        pipe: PipelineOutput {
+            module: IrModule {
+                func_names: merged.func_names.clone(),
+                funcs: Vec::new(),
+                insts: Vec::new(),
+            },
+            codegen: merged,
+            backend_used: format!("gpu ({dev_label}) [100% VRAM E2E]"),
+            verified: false,
+            timings: CompileTimings {
+                preproc_ms: max_pp,
+                lex_ms: max_lex,
+                parse_ms: max_parse,
+                opt_ms: 0.0,
+                codegen_ms: max_cg,
+                total_ms,
+            },
+        },
+    }))
+}
+
+fn run_corpus_multi_gpu(
+    kernel_path: &Path,
+    buckets: Vec<Vec<u8>>,
+) -> Result<([u64; 4], String, f64), String> {
+    let n_gpus = buckets.len();
+    let ready_barrier = Arc::new(Barrier::new(n_gpus + 1));
+    let start_barrier = Arc::new(Barrier::new(n_gpus + 1));
+    let done_barrier = Arc::new(Barrier::new(n_gpus + 1));
+    let init_failed = Arc::new(AtomicBool::new(false));
+
+    let mut handles = Vec::with_capacity(n_gpus);
+    for (dev_idx, bucket) in buckets.into_iter().enumerate() {
+        let kp = kernel_path.to_path_buf();
+        let ready = Arc::clone(&ready_barrier);
+        let start = Arc::clone(&start_barrier);
+        let done = Arc::clone(&done_barrier);
+        let failed = Arc::clone(&init_failed);
+
+        let handle = thread::Builder::new()
+            .name(format!("gpucxx-corpus-gpu-{dev_idx}"))
+            .spawn(move || -> Result<(String, [u64; 4]), String> {
+                let ctx_res = GpuCompilerContext::try_new_on_device(&kp, dev_idx as i32);
+                if ctx_res.is_err() {
+                    failed.store(true, Ordering::Release);
+                }
+                ready.wait();
+                if failed.load(Ordering::Acquire) {
+                    return match ctx_res {
+                        Err(e) => Err(e),
+                        Ok(_) => Err("aborted due to sibling GPU init failure".to_string()),
+                    };
+                }
+                let ctx = ctx_res.unwrap();
+                let device_name = ctx.device_name.clone();
+
+                start.wait();
+                let stats_res = ctx.corpus_stats_only_gpu(&bucket);
+                done.wait();
+                stats_res.map(|st| (device_name, st))
+            })
+            .map_err(|e| format!("failed to spawn corpus GPU worker {dev_idx}: {e}"))?;
+        handles.push(handle);
+    }
+
+    ready_barrier.wait();
+    if init_failed.load(Ordering::Acquire) {
+        let mut first_err = None;
+        for h in handles {
+            if let Ok(Err(e)) = h.join() {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+        return Err(first_err.unwrap_or_else(|| "multi-GPU CUDA initialization failed".to_string()));
+    }
+
+    let t_lex = Instant::now();
+    start_barrier.wait();
+    done_barrier.wait();
+    let lex_s = t_lex.elapsed().as_secs_f64();
+
+    let mut device_names = Vec::with_capacity(n_gpus);
+    let mut total_stats = [0u64; 4];
+    for h in handles {
+        let (dev_name, st) = h
+            .join()
+            .map_err(|_| "corpus GPU worker thread panicked".to_string())??;
+        device_names.push(dev_name);
+        for k in 0..4 {
+            total_stats[k] += st[k];
+        }
+    }
+
+    let backend_used = format!("gpu ({})", format_gpu_device_label(&device_names));
+    Ok((total_stats, backend_used, lex_s))
 }
 
 struct BenchRow {
@@ -844,6 +1269,7 @@ fn run_external_cxx_bench(
 fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mut funcs: usize = 20_000;
     let mut backend = Backend::Auto;
+    let mut gpus_arg: Option<GpuSelection> = None;
     let mut compare_cxx = false;
     let mut no_opt = false;
 
@@ -871,6 +1297,13 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                     .ok_or_else(|| "missing value after `--backend`".to_string())?;
                 backend = Backend::parse(v)?;
             }
+            "--gpus" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value after `--gpus`".to_string())?;
+                gpus_arg = Some(GpuSelection::parse(v)?);
+            }
             "--compare-cxx" => compare_cxx = true,
             "--no-opt" => no_opt = true,
             _ if a.starts_with("--funcs=") => {
@@ -882,6 +1315,9 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             _ if a.starts_with("--backend=") => {
                 backend = Backend::parse(&a["--backend=".len()..])?;
             }
+            _ if a.starts_with("--gpus=") => {
+                gpus_arg = Some(GpuSelection::parse(&a["--gpus=".len()..])?);
+            }
             _ => return Err(format!("unknown argument `{a}` for `gpucxx bench`")),
         }
         i += 1;
@@ -891,27 +1327,109 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         return Err("`--funcs` must be >= 1".to_string());
     }
 
-    let gpu_ctx = try_init_gpu(backend)?;
-
-    let t_gen = Instant::now();
-    let raw_src = generate_bench_cpp(funcs);
-    let gen_ms = t_gen.elapsed().as_secs_f64() * 1000.0;
-    let loc = raw_src.bytes().filter(|&b| b == b'\n').count() as f64;
-    let src_mb = raw_src.len() as f64 / (1024.0 * 1024.0);
-
+    let gpus_sel = match gpus_arg {
+        Some(sel) => sel,
+        None => GpuSelection::from_env_or_auto()?,
+    };
+    let detected_gpus = if matches!(backend, Backend::Auto | Backend::Gpu) {
+        GpuCompilerContext::device_count()
+    } else {
+        0
+    };
+    let num_gpus = gpus_sel.resolve_count(detected_gpus);
+    let kernel_path = find_kernel_binary();
     let emit = EmitFormat::host_default();
-    let t_pp = Instant::now();
-    let preprocessed = preprocess_str(&raw_src, None)?;
-    let preproc_ms = t_pp.elapsed().as_secs_f64() * 1000.0;
 
-    let pipe = compile_preprocessed(
-        &preprocessed,
-        preproc_ms,
-        emit.abi(),
-        backend,
-        no_opt,
-        gpu_ctx.as_ref(),
-    )?;
+    let use_multi_gpu = matches!(backend, Backend::Auto | Backend::Gpu)
+        && !no_opt
+        && kernel_path.is_some()
+        && num_gpus > 1
+        && funcs >= num_gpus * 2;
+
+    let (pipe, loc, src_mb, gen_ms, raw_src_opt) = if use_multi_gpu {
+        let kp = kernel_path.as_ref().unwrap();
+        let t_gen = Instant::now();
+        let ranges = split_func_ranges(funcs, num_gpus);
+        let shard_sources: Vec<String> = ranges
+            .iter()
+            .map(|&(s, e)| generate_bench_cpp_range(s, e))
+            .collect();
+        let gen_ms = t_gen.elapsed().as_secs_f64() * 1000.0;
+
+        let header_extra_lines = (shard_sources.len().saturating_sub(1)) * 2;
+        let shard_lines: usize = shard_sources
+            .iter()
+            .map(|s| s.bytes().filter(|&b| b == b'\n').count())
+            .sum();
+        let loc = shard_lines.saturating_sub(header_extra_lines) as f64;
+        let header_extra_bytes =
+            (shard_sources.len().saturating_sub(1)) * "#include <cstdint>\n\n".len();
+        let shard_bytes: usize = shard_sources.iter().map(|s| s.len()).sum();
+        let src_mb = shard_bytes.saturating_sub(header_extra_bytes) as f64 / (1024.0 * 1024.0);
+
+        match run_bench_multi_gpu(kp, shard_sources, emit.abi()) {
+            Ok(Some(outcome)) => (outcome.pipe, loc, src_mb, gen_ms, None),
+            Ok(None) => {
+                // E2E returned None (fallback to single-GPU / CPU pipeline).
+                let gpu_ctx = try_init_gpu(backend)?;
+                let raw_src = generate_bench_cpp(funcs);
+                let t_pp = Instant::now();
+                let preprocessed = preprocess_str(&raw_src, None)?;
+                let preproc_ms = t_pp.elapsed().as_secs_f64() * 1000.0;
+                let pipe = compile_preprocessed(
+                    &preprocessed,
+                    preproc_ms,
+                    emit.abi(),
+                    backend,
+                    no_opt,
+                    gpu_ctx.as_ref(),
+                )?;
+                (pipe, loc, src_mb, gen_ms, Some(raw_src))
+            }
+            Err(err) => {
+                if backend == Backend::Gpu {
+                    return Err(err);
+                }
+                // Auto fallback if multi-GPU init failed.
+                let gpu_ctx = try_init_gpu(backend)?;
+                let raw_src = generate_bench_cpp(funcs);
+                let t_pp = Instant::now();
+                let preprocessed = preprocess_str(&raw_src, None)?;
+                let preproc_ms = t_pp.elapsed().as_secs_f64() * 1000.0;
+                let pipe = compile_preprocessed(
+                    &preprocessed,
+                    preproc_ms,
+                    emit.abi(),
+                    backend,
+                    no_opt,
+                    gpu_ctx.as_ref(),
+                )?;
+                (pipe, loc, src_mb, gen_ms, Some(raw_src))
+            }
+        }
+    } else {
+        let gpu_ctx = try_init_gpu(backend)?;
+
+        let t_gen = Instant::now();
+        let raw_src = generate_bench_cpp(funcs);
+        let gen_ms = t_gen.elapsed().as_secs_f64() * 1000.0;
+        let loc = raw_src.bytes().filter(|&b| b == b'\n').count() as f64;
+        let src_mb = raw_src.len() as f64 / (1024.0 * 1024.0);
+
+        let t_pp = Instant::now();
+        let preprocessed = preprocess_str(&raw_src, None)?;
+        let preproc_ms = t_pp.elapsed().as_secs_f64() * 1000.0;
+
+        let pipe = compile_preprocessed(
+            &preprocessed,
+            preproc_ms,
+            emit.abi(),
+            backend,
+            no_opt,
+            gpu_ctx.as_ref(),
+        )?;
+        (pipe, loc, src_mb, gen_ms, Some(raw_src))
+    };
 
     let t_emit = Instant::now();
     let obj_bytes = match emit {
@@ -973,6 +1491,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         let cpp_path = guard.track(tmp_dir.join(format!("gpucxx_bench_{pid}_{funcs}.cpp")));
         let obj_path = guard.track(tmp_dir.join(format!("gpucxx_bench_{pid}_{funcs}.o")));
 
+        let raw_src = raw_src_opt.unwrap_or_else(|| generate_bench_cpp(funcs));
         fs::write(&cpp_path, raw_src.as_bytes())
             .map_err(|e| format!("failed to write temp benchmark file `{}`: {e}", cpp_path.display()))?;
 
@@ -1077,6 +1596,7 @@ fn collect_corpus_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String
 fn cmd_corpus(args: &[String]) -> Result<(), String> {
     let mut target_dir: Option<PathBuf> = None;
     let mut backend = Backend::Auto;
+    let mut gpus_arg: Option<GpuSelection> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -1093,8 +1613,18 @@ fn cmd_corpus(args: &[String]) -> Result<(), String> {
                     .ok_or_else(|| "missing value after `--backend`".to_string())?;
                 backend = Backend::parse(v)?;
             }
+            "--gpus" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value after `--gpus`".to_string())?;
+                gpus_arg = Some(GpuSelection::parse(v)?);
+            }
             _ if a.starts_with("--backend=") => {
                 backend = Backend::parse(&a["--backend=".len()..])?;
+            }
+            _ if a.starts_with("--gpus=") => {
+                gpus_arg = Some(GpuSelection::parse(&a["--gpus=".len()..])?);
             }
             _ if a.starts_with('-') => {
                 return Err(format!("unknown flag `{a}` for `gpucxx corpus`"));
@@ -1110,12 +1640,22 @@ fn cmd_corpus(args: &[String]) -> Result<(), String> {
     }
 
     let dir = target_dir
-        .ok_or_else(|| "missing directory: `gpucxx corpus <dir> [--backend auto|gpu|cpu|verify]`".to_string())?;
+        .ok_or_else(|| "missing directory: `gpucxx corpus <dir> [--backend auto|gpu|cpu|verify] [--gpus auto|all|N]`".to_string())?;
     if !dir.is_dir() {
         return Err(format!("corpus path `{}` is not a directory", dir.display()));
     }
 
-    let gpu_ctx = try_init_gpu(backend)?;
+    let gpus_sel = match gpus_arg {
+        Some(sel) => sel,
+        None => GpuSelection::from_env_or_auto()?,
+    };
+    let detected_gpus = if matches!(backend, Backend::Auto | Backend::Gpu) {
+        GpuCompilerContext::device_count()
+    } else {
+        0
+    };
+    let num_gpus = gpus_sel.resolve_count(detected_gpus);
+    let kernel_path = find_kernel_binary();
 
     let t_scan = Instant::now();
     let mut files = Vec::new();
@@ -1129,6 +1669,69 @@ fn cmd_corpus(args: &[String]) -> Result<(), String> {
         ));
     }
 
+    let use_multi_gpu = matches!(backend, Backend::Auto | Backend::Gpu)
+        && kernel_path.is_some()
+        && num_gpus > 1
+        && files.len() >= 2;
+
+    if use_multi_gpu {
+        let mut file_blobs: Vec<Vec<u8>> = Vec::with_capacity(files.len());
+        let mut total_lines: u64 = 0;
+        let mut total_bytes: usize = 0;
+        for path in &files {
+            if let Ok(data) = fs::read(path) {
+                total_lines += data.iter().filter(|&&b| b == b'\n').count() as u64 + 1;
+                total_bytes += data.len() + 1;
+                file_blobs.push(data);
+            }
+        }
+        let buckets = partition_corpus_buckets(file_blobs, num_gpus);
+        let io_ms = t_scan.elapsed().as_secs_f64() * 1000.0;
+
+        if buckets.len() > 1 {
+            let kp = kernel_path.as_ref().unwrap();
+            match run_corpus_multi_gpu(kp, buckets) {
+                Ok((stats, backend_used, lex_s)) => {
+                    let lex_ms = lex_s * 1000.0;
+                    let total_mb = total_bytes as f64 / (1024.0 * 1024.0);
+                    let mloc_per_s = if lex_s > 0.0 {
+                        (total_lines as f64 / 1_000_000.0) / lex_s
+                    } else {
+                        0.0
+                    };
+                    let mb_per_s = if lex_s > 0.0 { total_mb / lex_s } else { 0.0 };
+
+                    println!("gpucxx corpus: {} (backend={})", dir.display(), backend_used);
+                    println!(
+                        "  files     : {} | lines: {} | size: {:.2} MB (disk read: {:.1}ms)",
+                        files.len(),
+                        total_lines,
+                        total_mb,
+                        io_ms
+                    );
+                    println!(
+                        "  stats     : [total_tokens={}, class={}, struct={}, namespace={}]",
+                        stats[0], stats[1], stats[2], stats[3]
+                    );
+                    println!(
+                        "  speed     : {:.2} ms | {:.2} MLOC/s | {:.1} MB/s",
+                        lex_ms, mloc_per_s, mb_per_s
+                    );
+                    return Ok(());
+                }
+                Err(err) => {
+                    if backend == Backend::Gpu {
+                        return Err(err);
+                    }
+                    // Auto fallback to single-GPU / CPU path below.
+                }
+            }
+        }
+    }
+
+    let gpu_ctx = try_init_gpu(backend)?;
+
+    let t_read = Instant::now();
     let mut buf: Vec<u8> = Vec::new();
     let mut total_lines: u64 = 0;
     for path in &files {
@@ -1138,7 +1741,7 @@ fn cmd_corpus(args: &[String]) -> Result<(), String> {
             buf.push(b'\n');
         }
     }
-    let io_ms = t_scan.elapsed().as_secs_f64() * 1000.0;
+    let io_ms = (t_scan.elapsed().as_secs_f64() * 1000.0).max(t_read.elapsed().as_secs_f64() * 1000.0);
 
     let t_lex = Instant::now();
     let (stats, backend_used, verified) = match backend {
@@ -1368,6 +1971,95 @@ fn cmd_ll_compile(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_daemon(args: &[String]) -> Result<(), String> {
+    let Some(action) = args.first().map(String::as_str) else {
+        print_daemon_help();
+        return Ok(());
+    };
+    if matches!(action, "-h" | "--help" | "help") {
+        print_daemon_help();
+        return Ok(());
+    }
+
+    let mut port: u16 = daemon::DEFAULT_PORT;
+    let mut gpus_arg: Option<GpuSelection> = None;
+    let mut i = 1;
+    while i < args.len() {
+        let a = &args[i];
+        match a.as_str() {
+            "-h" | "--help" => {
+                print_daemon_help();
+                return Ok(());
+            }
+            "--port" | "-p" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing port number after `--port`".to_string())?;
+                port = v
+                    .parse::<u16>()
+                    .map_err(|e| format!("invalid `--port` value `{v}`: {e}"))?;
+            }
+            "--gpus" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value after `--gpus`".to_string())?;
+                gpus_arg = Some(GpuSelection::parse(v)?);
+            }
+            _ if a.starts_with("--port=") => {
+                let v = &a["--port=".len()..];
+                port = v
+                    .parse::<u16>()
+                    .map_err(|e| format!("invalid `--port` value `{v}`: {e}"))?;
+            }
+            _ if a.starts_with("--gpus=") => {
+                gpus_arg = Some(GpuSelection::parse(&a["--gpus=".len()..])?);
+            }
+            other => {
+                return Err(format!(
+                    "unknown argument `{other}` for `gpucxx daemon {action}`"
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    let addr = format!("127.0.0.1:{port}");
+    match action {
+        "start" => {
+            let gpus_sel = match gpus_arg {
+                Some(sel) => sel,
+                None => GpuSelection::from_env_or_auto()?,
+            };
+            match gpus_sel.as_daemon_max_gpus() {
+                Some(n) => daemon::run_daemon_with_gpus(&addr, Some(n)),
+                None => daemon::run_daemon(&addr),
+            }
+        }
+        "status" => {
+            let status_json = daemon::daemon_status(&addr)?;
+            println!("{status_json}");
+            Ok(())
+        }
+        "stop" => {
+            daemon::daemon_stop(&addr)?;
+            println!("gpucxx daemon stopped ({addr})");
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown `gpucxx daemon` action `{other}` (expected: start, status, stop)"
+        )),
+    }
+}
+
+fn print_daemon_help() {
+    println!(
+        "USAGE:\n  gpucxx daemon <start|status|stop> [--port {}] [--gpus auto|all|N]",
+        daemon::DEFAULT_PORT
+    );
+}
+
 fn print_usage() {
     println!(
         "gpucxx {} — GPU-accelerated C++ compiler & CUDA x86-64 codegen backend\n\n\
@@ -1375,8 +2067,9 @@ fn print_usage() {
          \x20 gpucxx compile     <file.cpp> -o <out.obj> [--emit coff|elf] [--backend auto|gpu|cpu|verify] [--no-opt]\n\
          \x20 gpucxx run         <file.cpp> --fn <name> [--arg <i64> ...] [--backend auto|gpu|cpu|verify] [--no-opt]\n\
          \x20 gpucxx ll-compile  <file.ll> [--fn <name> --arg <i64> ...] [-o <out.obj>] [--emit coff|elf] [--backend auto|gpu|cpu|verify]\n\
-         \x20 gpucxx bench       [--funcs 20000] [--backend auto|gpu|cpu|verify] [--compare-cxx] [--no-opt]\n\
-         \x20 gpucxx corpus      <dir> [--backend auto|gpu|cpu|verify]\n\
+         \x20 gpucxx bench       [--funcs 20000] [--backend auto|gpu|cpu|verify] [--gpus auto|all|N] [--compare-cxx] [--no-opt]\n\
+         \x20 gpucxx corpus      <dir> [--backend auto|gpu|cpu|verify] [--gpus auto|all|N]\n\
+         \x20 gpucxx daemon      <start|status|stop> [--port 45901] [--gpus auto|all|N]\n\
          \x20 gpucxx cmake-stats <summary.ndjson>\n\
          \x20 gpucxx wrap        <clang++|g++|cl.exe> <args...>   (or CMAKE_CXX_COMPILER_LAUNCHER=gpucxx)\n\
          \x20 gpucxx doctor\n",
@@ -1398,12 +2091,12 @@ fn print_run_help() {
 
 fn print_bench_help() {
     println!(
-        "USAGE:\n  gpucxx bench [--funcs 20000] [--backend auto|gpu|cpu|verify] [--compare-cxx] [--no-opt]"
+        "USAGE:\n  gpucxx bench [--funcs 20000] [--backend auto|gpu|cpu|verify] [--gpus auto|all|N] [--compare-cxx] [--no-opt]"
     );
 }
 
 fn print_corpus_help() {
-    println!("USAGE:\n  gpucxx corpus <dir> [--backend auto|gpu|cpu|verify]");
+    println!("USAGE:\n  gpucxx corpus <dir> [--backend auto|gpu|cpu|verify] [--gpus auto|all|N]");
 }
 
 fn dispatch(args: &[String]) -> Result<(), String> {
@@ -1426,6 +2119,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         "ll-compile" => cmd_ll_compile(rest),
         "bench" => cmd_bench(rest),
         "corpus" => cmd_corpus(rest),
+        "daemon" => cmd_daemon(rest),
         "cmake-stats" => {
             let p = rest.first().ok_or("missing path to NDJSON summary log")?;
             wrapper::print_summary_log_report(Path::new(p))
@@ -1459,5 +2153,157 @@ fn main() -> ExitCode {
             eprintln!("error: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod multi_gpu_tests {
+    use super::*;
+
+    #[test]
+    fn gpu_selection_parsing_and_clamping() {
+        assert_eq!(GpuSelection::parse("auto").unwrap(), GpuSelection::Auto);
+        assert_eq!(GpuSelection::parse("ALL").unwrap(), GpuSelection::Auto);
+        assert_eq!(GpuSelection::parse("1").unwrap(), GpuSelection::Count(1));
+        assert_eq!(GpuSelection::parse("2").unwrap(), GpuSelection::Count(2));
+        assert!(GpuSelection::parse("0").is_err());
+        assert!(GpuSelection::parse("-1").is_err());
+        assert!(GpuSelection::parse("two").is_err());
+
+        assert_eq!(GpuSelection::Auto.resolve_count(0), 1);
+        assert_eq!(GpuSelection::Auto.resolve_count(2), 2);
+        assert_eq!(GpuSelection::Count(1).resolve_count(2), 1);
+        assert_eq!(GpuSelection::Count(2).resolve_count(2), 2);
+        assert_eq!(GpuSelection::Count(8).resolve_count(2), 2);
+        assert_eq!(GpuSelection::Count(4).resolve_count(0), 1);
+    }
+
+    #[test]
+    fn formats_homogeneous_and_heterogeneous_gpu_labels() {
+        assert_eq!(
+            format_gpu_device_label(&["NVIDIA GeForce RTX 3090".to_string()]),
+            "NVIDIA GeForce RTX 3090"
+        );
+        assert_eq!(
+            format_gpu_device_label(&[
+                "NVIDIA GeForce RTX 3090".to_string(),
+                "NVIDIA GeForce RTX 3090".to_string(),
+            ]),
+            "2x NVIDIA GeForce RTX 3090"
+        );
+        assert_eq!(
+            format_gpu_device_label(&[
+                "NVIDIA GeForce RTX 3090".to_string(),
+                "NVIDIA GeForce RTX 4090".to_string(),
+            ]),
+            "2x [NVIDIA GeForce RTX 3090 + NVIDIA GeForce RTX 4090]"
+        );
+    }
+
+    #[test]
+    fn corpus_bucket_partition_preserves_exact_bytes_and_token_stats() {
+        let files: Vec<Vec<u8>> = (0..17)
+            .map(|i| {
+                let mut s = format!("namespace n{i} {{\nstruct S{i} {{ int x; }};\n");
+                for j in 0..(i + 1) {
+                    s.push_str(&format!(
+                        "class C_{i}_{j} {{ public: int64_t v = {j}; /* class fake */ }};\n"
+                    ));
+                }
+                s.push_str("}\n");
+                s.into_bytes()
+            })
+            .collect();
+
+        // Single-buffer reference
+        let mut single = Vec::new();
+        for f in &files {
+            single.extend_from_slice(f);
+            single.push(b'\n');
+        }
+        let ref_states = dfa_monoid_scan_states(&single);
+        let ref_stats = dfa_token_stats(&single, &ref_states);
+
+        for num_buckets in [1, 2, 3, 4] {
+            let buckets = partition_corpus_buckets(files.clone(), num_buckets);
+            assert_eq!(buckets.len(), num_buckets);
+            let total_bytes: usize = buckets.iter().map(|b| b.len()).sum();
+            assert_eq!(total_bytes, single.len());
+
+            let mut sum_stats = [0u64; 4];
+            for b in &buckets {
+                let st_b = dfa_monoid_scan_states(b);
+                let s = dfa_token_stats(b, &st_b);
+                for k in 0..4 {
+                    sum_stats[k] += s[k];
+                }
+            }
+            assert_eq!(
+                sum_stats, ref_stats,
+                "token stats mismatch for {num_buckets} buckets"
+            );
+        }
+
+        // Verify order-preserving contiguous balancing for 2 buckets on skewed file sizes
+        let skewed = vec![
+            vec![b'a'; 1000],
+            vec![b'b'; 900],
+            vec![b'c'; 200],
+            vec![b'd'; 100],
+        ];
+        let b2 = partition_corpus_buckets(skewed, 2);
+        assert_eq!(b2.len(), 2);
+        assert!(b2[0].starts_with(b"aaaa"));
+        assert!(b2[1].starts_with(b"bbbb"));
+        let diff = b2[0].len().abs_diff(b2[1].len());
+        assert!(diff <= 300, "expected contiguous balance, got {} vs {}", b2[0].len(), b2[1].len());
+    }
+
+    #[test]
+    fn bench_func_ranges_and_merge_codegen_match_single_module() {
+        let total = 25usize;
+        let ranges = split_func_ranges(total, 3);
+        assert_eq!(ranges, vec![(0, 9), (9, 17), (17, 25)]);
+
+        let mut shards = Vec::new();
+        for (s, e) in ranges {
+            let src = generate_bench_cpp_range(s, e);
+            let pp = preprocess_str(&src, None).expect("preprocess shard");
+            let states = dfa_monoid_scan_states(pp.as_bytes());
+            let toks = tokens_from_states(pp.as_bytes(), &states);
+            let mut module = Parser::new(pp.as_bytes(), &toks)
+                .parse_module()
+                .expect("parse shard");
+            optimize_ir_module(&mut module);
+            let cg = codegen_module_cpu(&module, TargetAbi::Win64).expect("codegen shard");
+            shards.push(cg);
+        }
+
+        let merged = merge_codegen_results(shards, TargetAbi::Win64).expect("merge shards");
+
+        // Compare against single-module compilation of all 25 functions
+        let full_src = generate_bench_cpp(total);
+        let full_pp = preprocess_str(&full_src, None).expect("preprocess full");
+        let full_states = dfa_monoid_scan_states(full_pp.as_bytes());
+        let full_toks = tokens_from_states(full_pp.as_bytes(), &full_states);
+        let mut full_mod = Parser::new(full_pp.as_bytes(), &full_toks)
+            .parse_module()
+            .expect("parse full");
+        optimize_ir_module(&mut full_mod);
+        let full_cg = codegen_module_cpu(&full_mod, TargetAbi::Win64).expect("codegen full");
+
+        assert_eq!(merged.func_names, full_cg.func_names);
+        assert_eq!(merged.metas.len(), total);
+        for (idx, m) in merged.metas.iter().enumerate() {
+            assert_eq!(m.status, 0);
+            assert_eq!(m.code_offset % 16, 0, "func #{idx} offset not 16B aligned");
+        }
+        verify_codegen_parity(&merged, &full_cg).expect("merged shards must match single-module codegen");
+
+        // Ensure merged CodegenResult emits valid COFF & ELF objects
+        let coff = write_coff_x64(&merged);
+        assert_eq!(u16::from_le_bytes([coff[0], coff[1]]), 0x8664);
+        let elf = write_elf64_x86_64(&merged);
+        assert_eq!(&elf[0..4], b"\x7fELF");
     }
 }

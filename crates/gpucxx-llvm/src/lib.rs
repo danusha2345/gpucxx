@@ -11,9 +11,10 @@ use std::collections::{HashMap, HashSet};
 use gpucxx_ir::{IrFuncHeader, IrInst, IrModule, IrOp};
 
 /// Codegen limits shared with `gpucxx-codegen` and CUDA kernels.
-const MAX_LABELS: usize = 64;
-const MAX_FIXUPS: usize = 128;
-const MAX_PARAMS: usize = 4;
+const MAX_LABELS: usize = 256;
+const MAX_FIXUPS: usize = 512;
+const MAX_PARAMS: usize = 16;
+const MAX_ALLOCA_BYTES: u64 = 16384;
 const MAX_INLINES_PER_FN: usize = 32;
 const MAX_INLINE_CALLEE_INSTS: usize = 384;
 const MAX_AGG_LANES: usize = 8;
@@ -426,6 +427,7 @@ enum ParsedInst {
         dst: String,
         ty: LlvmType,
         count: Option<(LlvmType, Val)>,
+        align: u64,
     },
     Phi {
         dst: String,
@@ -1858,16 +1860,30 @@ fn parse_alloca(dst: Option<String>, c: &mut Cursor<'_>) -> Result<ParsedInst, S
     while c.eat_keyword("inalloca") || c.eat_keyword("swifterror") {}
     let ty = parse_type(c)?;
     let mut count = None;
-    if c.eat_byte(b',') {
+    let mut align: u64 = 1;
+    while c.eat_byte(b',') {
         let saved = *c;
-        if !c.eat_keyword("align") && !c.eat_keyword("addrspace") {
+        if c.eat_keyword("align") {
+            if let Ok(a) = c.read_u64() {
+                align = a.max(1);
+            }
+        } else if c.eat_keyword("addrspace") {
+            let _ = c.read_balanced(b'(', b')');
+        } else if count.is_none() {
             *c = saved;
             let cty = parse_type(c)?;
             let cval = parse_val(c, Some(&cty))?;
             count = Some((cty, cval));
+        } else {
+            break;
         }
     }
-    Ok(ParsedInst::Alloca { dst, ty, count })
+    Ok(ParsedInst::Alloca {
+        dst,
+        ty,
+        count,
+        align,
+    })
 }
 
 fn parse_phi(dst: Option<String>, c: &mut Cursor<'_>) -> Result<ParsedInst, String> {
@@ -2660,6 +2676,7 @@ fn propagate_single_store_ptr_allocas(func: &mut ParsedFunc) {
                     dst,
                     ty: LlvmType::Ptr,
                     count: None,
+                    ..
                 } = inst
                 {
                     ptr_allocas.insert(dst.clone());
@@ -2936,7 +2953,10 @@ fn inline_alloca_escaping_calls(
                                 .iter()
                                 .any(|i| matches!(i, ParsedInst::Unsupported(_)))
                         });
-                        if c_insts <= MAX_INLINE_CALLEE_INSTS && !has_unsup {
+                        if c_insts <= MAX_INLINE_CALLEE_INSTS
+                            && !has_unsup
+                            && func.blocks.len() + cf.blocks.len() <= MAX_LABELS / 2
+                        {
                             target_site = Some((bi, ii, callee.clone()));
                             break 'search;
                         }
@@ -3515,13 +3535,24 @@ fn simplify_cfg(func: &mut ParsedFunc) {
 // 4. Alloca SROA Analysis
 // ============================================================================
 
+struct StackAllocaSlot {
+    /// SSA name of the escaping `alloca` instruction.
+    name: String,
+    /// Aligned byte offset within the function's local stack-frame alloca region.
+    offset: u64,
+    /// Slot byte size (`1..=MAX_ALLOCA_BYTES`).
+    size: u16,
+}
+
 struct SroaPlan {
-    /// SSA pointer value name -> `(root_alloca_name, byte_offset)`.
+    /// Promoted-only SSA pointer value name -> `(root_alloca_name, byte_offset)`.
     ptr_map: HashMap<String, (String, i64)>,
     /// Promoted `(root_alloca_name, byte_offset)` -> `slot_vreg`.
     slot_vregs: HashMap<(String, i64), u16>,
     /// Promoted `(root_alloca_name, byte_offset)` -> `slot_size_bytes`.
     slot_sizes: HashMap<(String, i64), u64>,
+    /// Escaping static allocas lowered to `IrOp::StackAddr` in the local stack frame.
+    stack_allocas: Vec<StackAllocaSlot>,
 }
 
 fn eval_const_gep_offset(
@@ -3577,19 +3608,38 @@ fn analyze_sroa(
 ) -> Result<SroaPlan, String> {
     let mut ptr_map: HashMap<String, (String, i64)> = HashMap::new();
     let mut escaped: HashSet<String> = HashSet::new();
+    // Deterministic allocation order: `(name, total_bytes, effective_align)`.
+    let mut alloca_meta: Vec<(String, u64, u64)> = Vec::new();
+    let mut seen_allocas: HashSet<String> = HashSet::new();
 
     for b in &func.blocks {
         for inst in &b.insts {
-            if let ParsedInst::Alloca { dst, ty, count } = inst {
-                if let Some((_, cval)) = count {
-                    match cval {
-                        Val::Int(n) if *n > 0 && *n <= 64 => {}
-                        _ => return Err(format!("dynamic/large alloca `%{dst}`")),
-                    }
-                }
-                // Validate layout if aggregate/scalar.
-                let _ = type_size_align(ty, structs, 0)
+            if let ParsedInst::Alloca {
+                dst,
+                ty,
+                count,
+                align,
+            } = inst
+            {
+                let elem_count: u64 = match count {
+                    None => 1,
+                    Some((_, Val::Int(n))) if *n > 0 => *n as u64,
+                    Some(_) => return Err(format!("dynamic VLA alloca `%{dst}`")),
+                };
+                let (ty_size, ty_align) = type_size_align(ty, structs, 0)
                     .map_err(|e| format!("alloca `%{dst}` layout error: {e}"))?;
+                let total_size = if elem_count == 1 {
+                    ty_size
+                } else {
+                    let stride = align_up(ty_size, ty_align);
+                    elem_count
+                        .checked_mul(stride)
+                        .ok_or_else(|| format!("alloca `%{dst}` size overflow"))?
+                };
+                let eff_align = (*align).max(ty_align).max(8);
+                if seen_allocas.insert(dst.clone()) {
+                    alloca_meta.push((dst.clone(), total_size.max(1), eff_align));
+                }
                 ptr_map.insert(dst.clone(), (dst.clone(), 0));
             }
         }
@@ -3600,6 +3650,7 @@ fn analyze_sroa(
             ptr_map,
             slot_vregs: HashMap::new(),
             slot_sizes: HashMap::new(),
+            stack_allocas: Vec::new(),
         });
     }
 
@@ -3657,6 +3708,7 @@ fn analyze_sroa(
 
     // Inspect every use of every alloca-derived pointer and collect accessed scalar slots.
     let mut slot_access_sizes: HashMap<(String, i64), u64> = HashMap::new();
+    let mut slot_is_f32: HashMap<(String, i64), bool> = HashMap::new();
     // Deferred validation for constant-length memset/memcpy/memmove on alloca pointers:
     // (root, start_off, len, require_full_coverage)
     let mut alloca_mem_ranges: Vec<(String, i64, i64, bool)> = Vec::new();
@@ -3670,6 +3722,26 @@ fn analyze_sroa(
             if let Some((root, _)) = ptr_map.get(n) {
                 escaped.insert(root.clone());
             }
+        }
+    };
+
+    let mut record_slot = |root: String, off: i64, sz: u64, is_f32: bool, escaped: &mut HashSet<String>| {
+        let key = (root.clone(), off);
+        if let Some(&prev_sz) = slot_access_sizes.get(&key) {
+            if prev_sz != sz {
+                // Mixed-width type-punning at the same offset -> lower via real stack memory.
+                escaped.insert(root.clone());
+            }
+        } else {
+            slot_access_sizes.insert(key.clone(), sz);
+        }
+        if let Some(&prev_f32) = slot_is_f32.get(&key) {
+            if prev_f32 != is_f32 {
+                // `float` (f64-promoted in vregs) <-> `i32` type-punning -> lower via real stack memory.
+                escaped.insert(root);
+            }
+        } else {
+            slot_is_f32.insert(key, is_f32);
         }
     };
 
@@ -3705,16 +3777,20 @@ fn analyze_sroa(
                     let (root, off) = ptr_map.get(p).unwrap().clone();
                     if ty.is_scalar_value() {
                         if let Ok((sz, _)) = type_size_align(ty, structs, 0) {
-                            let prev = slot_access_sizes.entry((root, off)).or_insert(sz);
-                            *prev = (*prev).max(sz);
+                            record_slot(root, off, sz, matches!(ty, LlvmType::Float), &mut escaped);
+                        } else {
+                            escaped.insert(root);
                         }
                     } else if let Ok(lane_offs) = agg_lane_byte_offsets(ty, structs) {
                         for (loff, lty) in lane_offs {
                             if let Ok((sz, _)) = type_size_align(&lty, structs, 0) {
-                                let prev = slot_access_sizes
-                                    .entry((root.clone(), off + loff as i64))
-                                    .or_insert(sz);
-                                *prev = (*prev).max(sz);
+                                record_slot(
+                                    root.clone(),
+                                    off + loff as i64,
+                                    sz,
+                                    matches!(lty, LlvmType::Float),
+                                    &mut escaped,
+                                );
                             } else {
                                 escaped.insert(root.clone());
                             }
@@ -3732,16 +3808,20 @@ fn analyze_sroa(
                     let (root, off) = ptr_map.get(p).unwrap().clone();
                     if ty.is_scalar_value() {
                         if let Ok((sz, _)) = type_size_align(ty, structs, 0) {
-                            let prev = slot_access_sizes.entry((root, off)).or_insert(sz);
-                            *prev = (*prev).max(sz);
+                            record_slot(root, off, sz, matches!(ty, LlvmType::Float), &mut escaped);
+                        } else {
+                            escaped.insert(root);
                         }
                     } else if let Ok(lane_offs) = agg_lane_byte_offsets(ty, structs) {
                         for (loff, lty) in lane_offs {
                             if let Ok((sz, _)) = type_size_align(&lty, structs, 0) {
-                                let prev = slot_access_sizes
-                                    .entry((root.clone(), off + loff as i64))
-                                    .or_insert(sz);
-                                *prev = (*prev).max(sz);
+                                record_slot(
+                                    root.clone(),
+                                    off + loff as i64,
+                                    sz,
+                                    matches!(lty, LlvmType::Float),
+                                    &mut escaped,
+                                );
                             } else {
                                 escaped.insert(root.clone());
                             }
@@ -3898,16 +3978,63 @@ fn analyze_sroa(
         }
     }
 
-    if !escaped.is_empty() {
-        let mut names: Vec<String> = escaped.into_iter().collect();
-        names.sort();
-        return Err(format!(
-            "escaping alloca ({}) requires stack memory",
-            names.join(", ")
-        ));
+    // If the destination of an alloca-to-alloca copy escaped to stack memory, also lower the
+    // source to stack memory (fixed point) so no uninitialized/untracked bytes are skipped.
+    loop {
+        let mut changed = false;
+        for (dr, _, sr, _, _) in &alloca_pair_copies {
+            if escaped.contains(dr) && !escaped.contains(sr) {
+                escaped.insert(sr.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
     }
 
-    // Allocate a dedicated scalar vreg for each accessed `(root, off)` slot in deterministic order.
+    // Assign local stack-frame slots (`IrOp::StackAddr`) for all escaping static allocas,
+    // while keeping non-escaping allocas promoted in zero-overhead SROA registers.
+    let mut stack_allocas: Vec<StackAllocaSlot> = Vec::new();
+    if !escaped.is_empty() {
+        ptr_map.retain(|_, (root, _)| !escaped.contains(root));
+        slot_access_sizes.retain(|(root, _), _| !escaped.contains(root));
+
+        let mut next_alloca_off: u64 = 0;
+        for (name, total_size, eff_align) in &alloca_meta {
+            if !escaped.contains(name) {
+                continue;
+            }
+            let slot_size = (*total_size).max(1);
+            if slot_size > MAX_ALLOCA_BYTES {
+                return Err(format!(
+                    "escaping alloca `%{name}` size {slot_size} exceeds max stack frame ({MAX_ALLOCA_BYTES} bytes)"
+                ));
+            }
+            let align = if eff_align.is_power_of_two() {
+                (*eff_align).clamp(8, 64)
+            } else {
+                8
+            };
+            let aligned_off = align_up(next_alloca_off, align);
+            let end_off = aligned_off
+                .checked_add(slot_size)
+                .ok_or_else(|| format!("local stack frame overflow for alloca `%{name}`"))?;
+            if end_off > MAX_ALLOCA_BYTES {
+                return Err(format!(
+                    "local stack frame size {end_off} exceeds max ({MAX_ALLOCA_BYTES} bytes)"
+                ));
+            }
+            stack_allocas.push(StackAllocaSlot {
+                name: name.clone(),
+                offset: aligned_off,
+                size: slot_size as u16,
+            });
+            next_alloca_off = end_off;
+        }
+    }
+
+    // Allocate a dedicated scalar vreg for each promoted `(root, off)` slot in deterministic order.
     let mut slot_keys: Vec<(String, i64)> = slot_access_sizes.keys().cloned().collect();
     slot_keys.sort();
     let mut slot_vregs = HashMap::new();
@@ -3923,6 +4050,7 @@ fn analyze_sroa(
         ptr_map,
         slot_vregs,
         slot_sizes: slot_access_sizes,
+        stack_allocas,
     })
 }
 
@@ -6651,34 +6779,46 @@ impl<'a> FnEmitter<'a> {
                     return Ok(());
                 }
                 // Vector GEP: `getelementptr T, ptr %base, <N x i64> %idxs`
-                if indices.len() == 1 {
-                    if let LlvmType::Vector(n, idx_elem) = &indices[0].0 {
-                        if *n <= MAX_VEC_LANES as u64 {
-                            let iw = idx_elem
-                                .int_width()
-                                .ok_or_else(|| format!("non-integer vector GEP index `{idx_elem:?}`"))?;
-                            let (bsz, bal) = type_size_align(base_ty, self.structs, 0)?;
-                            let stride = align_up(bsz, bal) as i64;
-                            let base_r = self.materialize_val(base, &LlvmType::Ptr)?;
-                            let idx_lanes = self.materialize_agg_val(&indices[0].1, &indices[0].0)?;
-                            let d_lanes = self.ssa_agg_vregs[dst].clone();
-                            for (&dl, &iv_raw) in d_lanes.iter().zip(idx_lanes.iter()) {
-                                let iv = self.sext_width(iv_raw, iw)?;
-                                let scaled = if stride == 1 {
-                                    iv
-                                } else {
-                                    let sc = self.emit_const(stride)?;
-                                    let prod = self.alloc_reg()?;
-                                    self.emit(IrOp::Mul, prod, iv, sc, 0);
-                                    prod
-                                };
-                                self.emit(IrOp::Add, dl, base_r, scaled, 0);
+                if indices.iter().any(|(t, _)| matches!(t, LlvmType::Vector(..))) {
+                    if indices.len() == 1 {
+                        if let LlvmType::Vector(n, idx_elem) = &indices[0].0 {
+                            if *n <= MAX_VEC_LANES as u64 {
+                                let iw = idx_elem.int_width().ok_or_else(|| {
+                                    format!("non-integer vector GEP index `{idx_elem:?}`")
+                                })?;
+                                let (bsz, bal) = type_size_align(base_ty, self.structs, 0)?;
+                                let stride = align_up(bsz, bal) as i64;
+                                let base_r = self.materialize_val(base, &LlvmType::Ptr)?;
+                                let idx_lanes =
+                                    self.materialize_agg_val(&indices[0].1, &indices[0].0)?;
+                                let d_lanes = self
+                                    .ssa_agg_vregs
+                                    .get(dst)
+                                    .cloned()
+                                    .ok_or_else(|| format!("missing vector vregs for GEP %{dst}"))?;
+                                for (&dl, &iv_raw) in d_lanes.iter().zip(idx_lanes.iter()) {
+                                    let iv = self.sext_width(iv_raw, iw)?;
+                                    let scaled = if stride == 1 {
+                                        iv
+                                    } else {
+                                        let sc = self.emit_const(stride)?;
+                                        let prod = self.alloc_reg()?;
+                                        self.emit(IrOp::Mul, prod, iv, sc, 0);
+                                        prod
+                                    };
+                                    self.emit(IrOp::Add, dl, base_r, scaled, 0);
+                                }
+                                return Ok(());
                             }
-                            return Ok(());
                         }
                     }
+                    return Err("unsupported vector GEP (> 4 lanes or multi-index)".into());
                 }
-                let d = self.ssa_vreg[dst];
+                let d = self
+                    .ssa_vreg
+                    .get(dst)
+                    .copied()
+                    .ok_or_else(|| format!("missing scalar vreg for GEP %{dst}"))?;
                 let mut cur_addr = self.materialize_val(base, &LlvmType::Ptr)?;
                 if indices.is_empty() {
                     self.emit(IrOp::Copy, d, cur_addr, 0, 0);
@@ -6856,7 +6996,10 @@ impl<'a> FnEmitter<'a> {
                     }
                     arg_regs.push(self.materialize_val(aval, aty)?);
                 }
-                for (i, r) in arg_regs.into_iter().enumerate() {
+                // Emit stack arguments (`idx >= 4` on Win64, `idx >= 6` on SysV) FIRST
+                // by staging all arguments in descending index order (`n-1` down to `0`),
+                // so stack-slot stores via `rax` never clobber already-staged register args.
+                for (i, r) in arg_regs.into_iter().enumerate().rev() {
                     self.emit(IrOp::Arg, 0, r, 0, i as i64);
                 }
                 let call_dst = match dst {
@@ -7606,6 +7749,17 @@ fn lower_single_function(
     slot_regs.sort_unstable();
     for sr in slot_regs {
         em.emit(IrOp::ConstI64, sr, 0, 0, 0);
+    }
+
+    // Materialize local stack-frame addresses for escaping static allocas via `IrOp::StackAddr`.
+    let stack_slots: Vec<(u16, u16, i64)> = em
+        .sroa
+        .stack_allocas
+        .iter()
+        .map(|s| (em.ssa_vreg[&s.name], s.size, s.offset as i64))
+        .collect();
+    for (r, sz, off) in stack_slots {
+        em.emit(IrOp::StackAddr, r, sz, 0, off);
     }
 
     // Pending critical-edge trampolines: `(trampoline_label, real_target_label, phi_copies)`.
@@ -9031,5 +9185,322 @@ entry:
             .unwrap() as u32;
             assert_eq!(dig, 0x02CC_5D05, "XXH32 streaming reset+copyState+digest mismatch");
         }
+    }
+
+    #[test]
+    fn wave4_eight_and_sixteen_param_calls_unit_and_clang_o2() {
+        // 1. Unit IR: 8-param callee + 8-arg intra-module call + 16-param boundary + 17-param reject.
+        let ll = r#"
+define dso_local i64 @weighted_sum8(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6, i64 %a7) {
+entry:
+  %s01 = add i64 %a0, %a1
+  %s23 = add i64 %a2, %a3
+  %s45 = add i64 %a4, %a5
+  %s67 = add i64 %a6, %a7
+  %l = add i64 %s01, %s23
+  %r = add i64 %s45, %s67
+  %tot = add i64 %l, %r
+  ret i64 %tot
+}
+
+define dso_local i64 @dispatch8(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6, i64 %a7) {
+entry:
+  %p7 = add i64 %a7, 1
+  %res = call i64 @weighted_sum8(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6, i64 %p7)
+  ret i64 %res
+}
+
+define dso_local i64 @params16(
+    i64 %p0, i64 %p1, i64 %p2, i64 %p3, i64 %p4, i64 %p5, i64 %p6, i64 %p7,
+    i64 %p8, i64 %p9, i64 %p10, i64 %p11, i64 %p12, i64 %p13, i64 %p14, i64 %p15) {
+entry:
+  %a = add i64 %p0, %p15
+  %b = add i64 %p7, %p8
+  %c = add i64 %a, %b
+  ret i64 %c
+}
+
+define dso_local i64 @too_many_params17(
+    i64 %p0, i64 %p1, i64 %p2, i64 %p3, i64 %p4, i64 %p5, i64 %p6, i64 %p7,
+    i64 %p8, i64 %p9, i64 %p10, i64 %p11, i64 %p12, i64 %p13, i64 %p14, i64 %p15, i64 %p16) {
+entry:
+  ret i64 %p16
+}
+"#;
+        let (module, report) = parse_llvm_ir_with_report(ll).expect("parse 8/16 param IR");
+        assert_eq!(report.total_fns, 4);
+        assert_eq!(report.imported_fns, 3, "skips={:?}", report.skip_reasons);
+        assert_eq!(report.skipped_fns, 1);
+        assert!(
+            report.skip_reasons[0].1.contains("has 17 parameters (max 16)"),
+            "unexpected skip reason: {:?}",
+            report.skip_reasons
+        );
+
+        let disp_idx = module
+            .func_names
+            .iter()
+            .position(|n| n == "dispatch8")
+            .expect("dispatch8 imported");
+        let hdr = module.funcs[disp_idx];
+        assert_eq!(hdr.param_count, 8);
+        let slice = &module.insts[hdr.inst_offset as usize..(hdr.inst_offset + hdr.inst_count) as usize];
+        let param_idxs: Vec<i64> = slice
+            .iter()
+            .filter(|i| i.op == IrOp::Param as u16)
+            .map(|i| i.imm)
+            .collect();
+        assert_eq!(param_idxs, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        let arg_idxs: Vec<i64> = slice
+            .iter()
+            .filter(|i| i.op == IrOp::Arg as u16)
+            .map(|i| i.imm)
+            .collect();
+        // Stack args (7, 6, 5, 4) MUST precede register args (3, 2, 1, 0) for both Win64 & SysV!
+        assert_eq!(arg_idxs, vec![7, 6, 5, 4, 3, 2, 1, 0]);
+        assert!(slice.iter().any(|i| i.op == IrOp::Call as u16));
+
+        // 2. Real clang++ -O2 8-parameter caller + noinline 8-parameter callee.
+        let cpp = r#"
+#include <cstdint>
+
+extern "C" __attribute__((noinline))
+int64_t helper8(int64_t a0, int64_t a1, int64_t a2, int64_t a3,
+                int64_t a4, int64_t a5, int64_t a6, int64_t a7) {
+    return a0 * 1 + a1 * 2 + a2 * 3 + a3 * 4 + a4 * 5 + a5 * 6 + a6 * 7 + a7 * 8;
+}
+
+extern "C" int64_t caller8(int64_t a0, int64_t a1, int64_t a2, int64_t a3,
+                           int64_t a4, int64_t a5, int64_t a6, int64_t a7) {
+    return helper8(a0 + 1, a1, a2, a3, a4, a5, a6, a7 ^ 3) + a4;
+}
+"#;
+        if let Some(clang_ll) = emit_ll_with_clang(cpp, "-O2") {
+            let (cmod, crep) = parse_llvm_ir_with_report(&clang_ll).expect("parse clang 8-param");
+            assert_eq!(crep.imported_fns, 2, "clang 8-param skips={:?}", crep.skip_reasons);
+            let ci = cmod
+                .func_names
+                .iter()
+                .position(|n| n == "caller8")
+                .expect("caller8 imported");
+            let chdr = cmod.funcs[ci];
+            assert_eq!(chdr.param_count, 8);
+            let cslice =
+                &cmod.insts[chdr.inst_offset as usize..(chdr.inst_offset + chdr.inst_count) as usize];
+            let cargs: Vec<i64> = cslice
+                .iter()
+                .filter(|i| i.op == IrOp::Arg as u16)
+                .map(|i| i.imm)
+                .collect();
+            assert_eq!(cargs, vec![7, 6, 5, 4, 3, 2, 1, 0]);
+        }
+    }
+
+    #[test]
+    fn wave4_escaping_stack_alloca_dynamic_index_call_memcpy_and_limits() {
+        let ll = r#"
+%struct.Pair = type { i64, i64 }
+
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)
+
+define dso_local i64 @sum_arr_rec(ptr %p, i64 %i, i64 %n) {
+entry:
+  %done = icmp sge i64 %i, %n
+  br i1 %done, label %ret0, label %rec
+ret0:
+  ret i64 0
+rec:
+  %elem_ptr = getelementptr inbounds i64, ptr %p, i64 %i
+  %v = load i64, ptr %elem_ptr, align 8
+  %next = add i64 %i, 1
+  %rest = call i64 @sum_arr_rec(ptr %p, i64 %next, i64 %n)
+  %sum = add i64 %v, %rest
+  ret i64 %sum
+}
+
+define dso_local i64 @stack_alloca_workflow(i64 %idx, i64 %val, i64 %copy_bytes) {
+entry:
+  %arr = alloca [8 x i64], align 16
+  %pair = alloca %struct.Pair, align 8
+  %sroa_acc = alloca i64, align 8
+  store i64 %val, ptr %sroa_acc, align 8
+  %slot = getelementptr inbounds [8 x i64], ptr %arr, i64 0, i64 %idx
+  store i64 %val, ptr %slot, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %pair, ptr %arr, i64 %copy_bytes, i1 false)
+  %p1 = getelementptr inbounds %struct.Pair, ptr %pair, i64 0, i32 1
+  %v1 = load i64, ptr %p1, align 8
+  %sum = call i64 @sum_arr_rec(ptr %arr, i64 0, i64 8)
+  %acc = load i64, ptr %sroa_acc, align 8
+  %t1 = add i64 %sum, %v1
+  %out = add i64 %t1, %acc
+  ret i64 %out
+}
+
+define dso_local i64 @reject_vla(i64 %n) {
+entry:
+  %vla = alloca i8, i64 %n, align 1
+  %v = load i8, ptr %vla, align 1
+  %r = zext i8 %v to i64
+  ret i64 %r
+}
+
+define dso_local i64 @reject_oversize_frame(i64 %i) {
+entry:
+  %huge = alloca [16385 x i8], align 8
+  %p = getelementptr inbounds [16385 x i8], ptr %huge, i64 0, i64 %i
+  %v = load i8, ptr %p, align 1
+  %r = zext i8 %v to i64
+  ret i64 %r
+}
+"#;
+        let (module, report) = parse_llvm_ir_with_report(ll).expect("parse escaping alloca IR");
+        assert_eq!(report.total_fns, 4);
+        assert_eq!(report.imported_fns, 2, "skips={:?}", report.skip_reasons);
+        assert_eq!(report.skipped_fns, 2);
+        assert!(
+            report
+                .skip_reasons
+                .iter()
+                .any(|(n, r)| n == "reject_vla" && r.contains("dynamic VLA alloca")),
+            "expected VLA reject: {:?}",
+            report.skip_reasons
+        );
+        assert!(
+            report
+                .skip_reasons
+                .iter()
+                .any(|(n, r)| n == "reject_oversize_frame" && r.contains("16384")),
+            "expected >16KiB frame reject: {:?}",
+            report.skip_reasons
+        );
+
+        let wi = module
+            .func_names
+            .iter()
+            .position(|n| n == "stack_alloca_workflow")
+            .expect("stack_alloca_workflow imported");
+        let whdr = module.funcs[wi];
+        let wslice =
+            &module.insts[whdr.inst_offset as usize..(whdr.inst_offset + whdr.inst_count) as usize];
+        let stack_addrs: Vec<(u16, u16, i64)> = wslice
+            .iter()
+            .filter(|i| i.op == IrOp::StackAddr as u16)
+            .map(|i| (i.dst, i.lhs, i.imm))
+            .collect();
+        // Exactly 2 StackAddr slots (`%arr` = 64B @ off 0, `%pair` = 16B @ off 64); `%sroa_acc` stays in SROA!
+        assert_eq!(stack_addrs.len(), 2, "expected 2 StackAddr ops, got {stack_addrs:?}");
+        assert_eq!(stack_addrs[0].1, 64, "arr size should be 64B");
+        assert_eq!(stack_addrs[0].2, 0, "arr offset should be 0");
+        assert_eq!(stack_addrs[1].1, 16, "pair size should be 16B");
+        assert_eq!(stack_addrs[1].2, 64, "pair offset should be 64");
+
+        // Verify the StackAddr vreg of `%arr` is passed directly into `IrOp::Arg` -> `IrOp::Call @sum_arr_rec`.
+        let arr_vreg = stack_addrs[0].0;
+        assert!(
+            wslice
+                .iter()
+                .any(|i| i.op == IrOp::Arg as u16 && i.lhs == arr_vreg && i.imm == 0),
+            "expected arr StackAddr vreg {arr_vreg} passed as arg 0 to sum_arr_rec"
+        );
+        assert!(wslice.iter().any(|i| i.op == IrOp::Call as u16));
+
+        // Real clang++ -O2 escaping local array + recursive helper + stack struct memcpy.
+        let cpp = r#"
+#include <cstdint>
+#include <cstring>
+
+struct Pair { int64_t a; int64_t b; };
+
+extern "C" __attribute__((noinline))
+int64_t rec_sum(const int64_t* arr, int64_t i, int64_t n) {
+    if (i >= n) return 0;
+    return arr[i] + rec_sum(arr, i + 1, n);
+}
+
+extern "C" int64_t escaping_stack_demo(int64_t idx, int64_t val) {
+    int64_t arr[8];
+    for (int64_t i = 0; i < 8; ++i) {
+        arr[i] = val + i * 3;
+    }
+    arr[idx & 7] ^= val;
+    Pair p;
+    std::memcpy(&p, &arr[idx & 3], sizeof(Pair));
+    return rec_sum(arr, 0, 8) + p.a + p.b;
+}
+"#;
+        if let Some(clang_ll) = emit_ll_with_clang(cpp, "-O2") {
+            let (cmod, crep) =
+                parse_llvm_ir_with_report(&clang_ll).expect("parse clang escaping stack demo");
+            assert_eq!(
+                crep.imported_fns, 2,
+                "clang escaping stack demo skips={:?}",
+                crep.skip_reasons
+            );
+            let di = cmod
+                .func_names
+                .iter()
+                .position(|n| n == "escaping_stack_demo")
+                .expect("escaping_stack_demo imported");
+            let dhdr = cmod.funcs[di];
+            let dslice =
+                &cmod.insts[dhdr.inst_offset as usize..(dhdr.inst_offset + dhdr.inst_count) as usize];
+            assert!(
+                dslice.iter().any(|i| i.op == IrOp::StackAddr as u16),
+                "expected at least one StackAddr in escaping_stack_demo"
+            );
+        }
+    }
+
+    #[test]
+    fn wave4_large_90_arm_switch_cfg_exceeds_64_labels() {
+        // Build a 90-arm state-machine switch where every arm performs distinct arithmetic
+        // feeding into a PHI merge block so CFG simplification cannot collapse it below 64 blocks.
+        let mut ll = String::from(
+            "define dso_local i64 @state_machine_90(i32 %state, i64 %x) {\n\
+             entry:\n\
+               switch i32 %state, label %arm_default [\n",
+        );
+        for i in 0..90 {
+            ll.push_str(&format!("    i32 {i}, label %arm_{i}\n"));
+        }
+        ll.push_str("  ]\n");
+        for i in 0..90 {
+            let k = (i as i64) * 17 + 3;
+            ll.push_str(&format!(
+                "arm_{i}:\n\
+                   %v_{i} = mul i64 %x, {k}\n\
+                   %r_{i} = xor i64 %v_{i}, {i}\n\
+                   br label %merge\n"
+            ));
+        }
+        ll.push_str(
+            "arm_default:\n\
+               %r_def = add i64 %x, 999\n\
+               br label %merge\n\
+             merge:\n\
+               %res = phi i64 [ %r_def, %arm_default ]",
+        );
+        for i in 0..90 {
+            ll.push_str(&format!(", [ %r_{i}, %arm_{i} ]"));
+        }
+        ll.push_str("\n  ret i64 %res\n}\n");
+
+        let (module, report) = parse_llvm_ir_with_report(&ll).expect("parse 90-arm switch");
+        assert_eq!(report.imported_fns, 1, "skips={:?}", report.skip_reasons);
+        let hdr = module.funcs[0];
+        let slice = &module.insts[hdr.inst_offset as usize..(hdr.inst_offset + hdr.inst_count) as usize];
+        let label_count = slice.iter().filter(|i| i.op == IrOp::Label as u16).count();
+        let fixup_count = slice
+            .iter()
+            .filter(|i| i.op == IrOp::Jmp as u16 || i.op == IrOp::BrIfZero as u16)
+            .count();
+        assert!(
+            label_count > 64 && label_count <= MAX_LABELS,
+            "expected 64 < label_count <= {MAX_LABELS}, got {label_count}"
+        );
+        assert!(
+            fixup_count > 128 && fixup_count <= MAX_FIXUPS,
+            "expected 128 < fixup_count <= {MAX_FIXUPS}, got {fixup_count}"
+        );
     }
 }

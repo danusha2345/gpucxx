@@ -5,9 +5,15 @@
 mod unix_loader;
 
 use core::ffi::{c_char, c_int, c_uint, c_void};
-use gpucxx_ir::{CodegenFuncMeta, CodegenResult, IrFuncHeader, IrInst, IrModule, TargetAbi};
+use gpucxx_ir::{CodegenFuncMeta, CodegenResult, IrFuncHeader, IrInst, IrModule, IrOp, TargetAbi};
 use std::ffi::CString;
 use std::path::Path;
+use std::sync::Mutex;
+
+/// Serializes dynamic library lookup (`dlopen`/`dlsym`/`LoadLibraryA`) and first-time
+/// `cuInit(0)` so multiple worker threads can initialize distinct CUDA devices concurrently
+/// without racing on `dlerror()` or driver startup.
+static CUDA_INIT_LOCK: Mutex<()> = Mutex::new(());
 
 type CuResult = c_int;
 type CuDevice = c_int;
@@ -145,13 +151,82 @@ pub struct GpuCompilerContext {
     k_compact_code_copy: Option<CuFunction>,
     k_ir_x86: CuFunction,
     k_ir_x86_small: CuFunction,
+    pub device_index: i32,
     pub device_name: String,
 }
 
 impl GpuCompilerContext {
+    /// Return the number of available CUDA devices, or `0` if the NVIDIA driver
+    /// is unavailable or `cuInit` fails.
+    pub fn device_count() -> usize {
+        let _guard = CUDA_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let Ok(api) = load_cuda_api() else {
+                return 0;
+            };
+            if (api.cu_init)(0) != 0 {
+                return 0;
+            }
+            let mut count: c_int = 0;
+            if (api.cu_device_get_count)(&mut count) != 0 || count <= 0 {
+                return 0;
+            }
+            count as usize
+        }
+    }
+
+    /// Return the names of all detected CUDA devices in device-index order
+    /// (`0..device_count()`), or an empty vector if CUDA is unavailable.
+    pub fn device_names() -> Vec<String> {
+        let _guard = CUDA_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let Ok(api) = load_cuda_api() else {
+                return Vec::new();
+            };
+            if (api.cu_init)(0) != 0 {
+                return Vec::new();
+            }
+            let mut count: c_int = 0;
+            if (api.cu_device_get_count)(&mut count) != 0 || count <= 0 {
+                return Vec::new();
+            }
+            let mut names = Vec::with_capacity(count as usize);
+            for idx in 0..count {
+                let mut dev: CuDevice = 0;
+                if (api.cu_device_get)(&mut dev, idx) != 0 {
+                    names.push(format!("CUDA Device {idx}"));
+                    continue;
+                }
+                let mut name_buf = [0u8; 128];
+                let rc = (api.cu_device_get_name)(name_buf.as_mut_ptr() as *mut c_char, 128, dev);
+                if rc != 0 {
+                    names.push(format!("CUDA Device {idx}"));
+                } else {
+                    let nul = name_buf.iter().position(|&b| b == 0).unwrap_or(128);
+                    names.push(String::from_utf8_lossy(&name_buf[..nul]).into_owned());
+                }
+            }
+            names
+        }
+    }
+
     /// Initialize CUDA device 0 and load a `.fatbin` (precompiled SASS + PTX fallback)
     /// or `.ptx` kernel module.
     pub fn try_new(kernel_path: &Path) -> Result<Self, String> {
+        Self::try_new_on_device(kernel_path, 0)
+    }
+
+    /// Initialize the specified CUDA device (`device_idx` in `0..device_count()`) on
+    /// the calling OS thread and load a `.fatbin` (precompiled SASS + PTX fallback)
+    /// or `.ptx` kernel module.
+    ///
+    /// Safe to invoke concurrently from multiple OS threads targeting distinct devices;
+    /// each returned context owns its `CUcontext` on the calling thread until `Drop`.
+    pub fn try_new_on_device(kernel_path: &Path, device_idx: i32) -> Result<Self, String> {
+        if device_idx < 0 {
+            return Err(format!("invalid negative CUDA device index {device_idx}"));
+        }
+
         let mut kernel_bytes = std::fs::read(kernel_path)
             .map_err(|e| format!("failed to read kernel module {}: {e}", kernel_path.display()))?;
         let is_binary_module = kernel_path
@@ -167,19 +242,29 @@ impl GpuCompilerContext {
         }
 
         unsafe {
-            let api = load_cuda_api()?;
-            let rc = (api.cu_init)(0);
-            if rc != 0 {
-                return Err(format!("cuInit failed (rc={rc})"));
-            }
+            let api = {
+                let _guard = CUDA_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let api = load_cuda_api()?;
+                let rc = (api.cu_init)(0);
+                if rc != 0 {
+                    return Err(format!("cuInit failed (rc={rc})"));
+                }
+                api
+            };
+
             let mut count = 0;
             let rc = (api.cu_device_get_count)(&mut count);
             if rc != 0 || count <= 0 {
                 return Err(format!("no CUDA GPU available (rc={rc}, count={count})"));
             }
+            if device_idx >= count {
+                return Err(format!(
+                    "CUDA device index {device_idx} out of range (detected {count} device(s))"
+                ));
+            }
             let mut dev = 0;
-            if (api.cu_device_get)(&mut dev, 0) != 0 {
-                return Err("cuDeviceGet(0) failed".into());
+            if (api.cu_device_get)(&mut dev, device_idx) != 0 {
+                return Err(format!("cuDeviceGet({device_idx}) failed"));
             }
             let mut name_buf = [0u8; 128];
             let _ = (api.cu_device_get_name)(name_buf.as_mut_ptr() as *mut c_char, 128, dev);
@@ -189,7 +274,7 @@ impl GpuCompilerContext {
             let mut ctx = core::ptr::null_mut();
             let rc = (api.cu_ctx_create)(&mut ctx, 0, dev);
             if rc != 0 {
-                return Err(format!("cuCtxCreate_v2 failed (rc={rc})"));
+                return Err(format!("cuCtxCreate_v2(dev={device_idx}) failed (rc={rc})"));
             }
 
             let mut module = core::ptr::null_mut();
@@ -234,6 +319,7 @@ impl GpuCompilerContext {
                 api,
                 ctx,
                 module,
+                device_index: device_idx,
                 device_name,
             })
         }
@@ -588,7 +674,33 @@ impl GpuCompilerContext {
             .max()
             .unwrap_or(0);
         let stride = ((max_insts * 36 + 128 + 15) & !15) as u32;
-        let use_small_kernel = max_reg_count <= 64 && stride <= u16::MAX as u32;
+        let mut use_small_kernel = max_reg_count <= 64 && stride <= u16::MAX as u32;
+        if use_small_kernel {
+            for f in &module.funcs {
+                let start = f.inst_offset as usize;
+                let end = start
+                    .saturating_add(f.inst_count as usize)
+                    .min(module.insts.len());
+                let mut branches = 0usize;
+                for inst in &module.insts[start..end] {
+                    if inst.op == IrOp::Label as u16 {
+                        if inst.imm < 0 || inst.imm >= 64 {
+                            use_small_kernel = false;
+                            break;
+                        }
+                    } else if inst.op == IrOp::Jmp as u16 || inst.op == IrOp::BrIfZero as u16 {
+                        branches += 1;
+                        if inst.imm < 0 || inst.imm >= 64 || branches > 128 {
+                            use_small_kernel = false;
+                            break;
+                        }
+                    }
+                }
+                if !use_small_kernel {
+                    break;
+                }
+            }
+        }
         let code_bytes = nf * stride as usize;
         let funcs_bytes = nf * core::mem::size_of::<IrFuncHeader>();
         let insts_bytes = module.insts.len().max(1) * core::mem::size_of::<IrInst>();
@@ -1835,7 +1947,6 @@ impl Drop for GpuCompilerContext {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
-    use gpucxx_ir::IrOp;
     use std::path::PathBuf;
 
     fn try_open_ctx() -> Option<GpuCompilerContext> {
@@ -2040,6 +2151,110 @@ mod tests {
             .codegen_module_gpu(&m_large, TargetAbi::Win64)
             .expect("codegen_module_gpu (256-vreg fallback) failed");
         assert_eq!(jit_eval_i64(&res_large, 0, 21, 0), 100);
+    }
+
+    #[test]
+    fn gpu_codegen_executes_8param_stack_addr_and_90_labels() {
+        let Some(ctx) = try_open_ctx() else {
+            return;
+        };
+
+        // 1. 8-param caller -> callee + StackAddr
+        let mut m = IrModule::default();
+        // func 0: caller(a, b) -> sum8(a, b, 3, 4, 5, 6, 7, 8) + *(local_arr[0])
+        let f_caller = vec![
+            IrInst::new(IrOp::Param, 0, 0, 0, 0),
+            IrInst::new(IrOp::Param, 1, 0, 0, 1),
+            IrInst::new(IrOp::StackAddr, 2, 64, 0, 0),
+            IrInst::new(IrOp::ConstI64, 3, 0, 0, 0),
+            IrInst::new(IrOp::ConstI64, 4, 0, 0, 42),
+            IrInst::new(IrOp::Store64, 4, 2, 3, 0),
+            IrInst::new(IrOp::ConstI64, 5, 0, 0, 3),
+            IrInst::new(IrOp::ConstI64, 6, 0, 0, 4),
+            IrInst::new(IrOp::ConstI64, 7, 0, 0, 5),
+            IrInst::new(IrOp::ConstI64, 8, 0, 0, 6),
+            IrInst::new(IrOp::ConstI64, 9, 0, 0, 7),
+            IrInst::new(IrOp::ConstI64, 10, 0, 0, 8),
+            IrInst::new(IrOp::Arg, 0, 0, 0, 0),
+            IrInst::new(IrOp::Arg, 0, 1, 0, 1),
+            IrInst::new(IrOp::Arg, 0, 5, 0, 2),
+            IrInst::new(IrOp::Arg, 0, 6, 0, 3),
+            IrInst::new(IrOp::Arg, 0, 7, 0, 4),
+            IrInst::new(IrOp::Arg, 0, 8, 0, 5),
+            IrInst::new(IrOp::Arg, 0, 9, 0, 6),
+            IrInst::new(IrOp::Arg, 0, 10, 0, 7),
+            IrInst::new(IrOp::Call, 11, 0, 0, 1),
+            IrInst::new(IrOp::Load64, 12, 2, 3, 0),
+            IrInst::new(IrOp::Add, 13, 11, 12, 0),
+            IrInst::new(IrOp::Ret, 0, 13, 0, 0),
+        ];
+        // func 1: sum8(p0..p7)
+        let mut f_sum8 = Vec::new();
+        for i in 0..8u16 {
+            f_sum8.push(IrInst::new(IrOp::Param, i, 0, 0, i as i64));
+        }
+        f_sum8.push(IrInst::new(IrOp::ConstI64, 8, 0, 0, 0));
+        for i in 0..8u16 {
+            f_sum8.push(IrInst::new(IrOp::Add, 8, 8, i, 0));
+        }
+        f_sum8.push(IrInst::new(IrOp::Ret, 0, 8, 0, 0));
+
+        m.func_names.push("caller".into());
+        m.funcs.push(IrFuncHeader {
+            inst_offset: 0,
+            inst_count: f_caller.len() as u32,
+            reg_count: 14,
+            param_count: 2,
+        });
+        let off1 = f_caller.len() as u32;
+        m.func_names.push("sum8".into());
+        m.funcs.push(IrFuncHeader {
+            inst_offset: off1,
+            inst_count: f_sum8.len() as u32,
+            reg_count: 9,
+            param_count: 8,
+        });
+        m.insts.extend(f_caller);
+        m.insts.extend(f_sum8);
+
+        let res = ctx
+            .codegen_module_gpu(&m, TargetAbi::Win64)
+            .expect("codegen_module_gpu (8param + StackAddr) failed");
+        // sum8(10, 20, 3, 4, 5, 6, 7, 8) + 42 = 63 + 42 = 105
+        assert_eq!(jit_eval_i64(&res, 0, 10, 20), 105);
+
+        // 2. 90 labels (> 64) and 150 branches (> 128) -> forces k_ir_to_x86_64 general kernel
+        let mut m_lbl = IrModule::default();
+        let mut insts = vec![
+            IrInst::new(IrOp::Param, 0, 0, 0, 0),
+            IrInst::new(IrOp::ConstI64, 1, 0, 0, 0),
+            IrInst::new(IrOp::ConstI64, 2, 0, 0, 1),
+        ];
+        for i in 0..75i64 {
+            insts.push(IrInst::new(IrOp::Label, 0, 0, 0, i));
+            insts.push(IrInst::new(IrOp::ConstI64, 3, 0, 0, i));
+            insts.push(IrInst::new(IrOp::CmpLt, 4, 3, 0, 0));
+            insts.push(IrInst::new(IrOp::BrIfZero, 0, 4, 0, i + 1));
+            insts.push(IrInst::new(IrOp::Add, 1, 1, 2, 0));
+            insts.push(IrInst::new(IrOp::Jmp, 0, 0, 0, i + 1));
+        }
+        for i in 75..90i64 {
+            insts.push(IrInst::new(IrOp::Label, 0, 0, 0, i));
+        }
+        insts.push(IrInst::new(IrOp::Ret, 0, 1, 0, 0));
+        m_lbl.func_names.push("many_labels".into());
+        m_lbl.funcs.push(IrFuncHeader {
+            inst_offset: 0,
+            inst_count: insts.len() as u32,
+            reg_count: 5,
+            param_count: 1,
+        });
+        m_lbl.insts = insts;
+
+        let res_lbl = ctx
+            .codegen_module_gpu(&m_lbl, TargetAbi::Win64)
+            .expect("codegen_module_gpu (90 labels / 150 branches) failed");
+        assert_eq!(jit_eval_i64(&res_lbl, 0, 42, 0), 42);
     }
 
     #[test]
@@ -2276,5 +2491,61 @@ constexpr long long f_ops(int64_t a, int64_t b) {
                 std::str::from_utf8(src).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn gpu_multi_device_concurrent_contexts() {
+        let count = GpuCompilerContext::device_count();
+        if count == 0 {
+            return;
+        }
+        let fatbin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..\\..\\cuda\\gpucxx_kernels.fatbin");
+        if !fatbin.is_file() {
+            return;
+        }
+
+        let n_threads = count.min(4);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(n_threads));
+        let mut handles = Vec::with_capacity(n_threads);
+        for dev_idx in 0..n_threads {
+            let p = fatbin.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || -> Result<[u64; 4], String> {
+                let ctx = GpuCompilerContext::try_new_on_device(&p, dev_idx as i32)?;
+                assert_eq!(ctx.device_index, dev_idx as i32);
+                b.wait();
+                ctx.corpus_stats_only_gpu(b"namespace a { struct S { int x; }; class C {}; }\n")
+            }));
+        }
+        for h in handles {
+            let stats = h.join().expect("thread panicked").expect("GPU stats failed");
+            assert_eq!(stats[1], 1); // class
+            assert_eq!(stats[2], 1); // struct
+            assert_eq!(stats[3], 1); // namespace
+        }
+    }
+}
+
+#[cfg(test)]
+mod common_tests {
+    use super::*;
+
+    #[test]
+    fn device_count_and_names_consistent() {
+        let count = GpuCompilerContext::device_count();
+        let names = GpuCompilerContext::device_names();
+        assert_eq!(names.len(), count);
+        for n in &names {
+            assert!(!n.is_empty());
+        }
+    }
+
+    #[test]
+    fn try_new_on_device_rejects_negative_index() {
+        let err = GpuCompilerContext::try_new_on_device(Path::new("nonexistent.fatbin"), -1)
+            .err()
+            .expect("expected error for negative device index");
+        assert!(err.contains("negative"), "unexpected error: {err}");
     }
 }

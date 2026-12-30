@@ -1,0 +1,1208 @@
+//! Persistent Hot-VRAM CUDA compilation daemon (`gpucxxd` / `gpucxx daemon`)
+//! and low-latency loopback TCP client for `gpucxx-cli`.
+//!
+//! Eliminates per-process CUDA driver initialization (`cuInit` + `cuCtxCreate` +
+//! `cuModuleLoadData` of `gpucxx_kernels.fatbin`, ~40-80 ms per translation unit)
+//! during multi-file CMake/Ninja/Make builds by keeping `Option<GpuCompilerContext>`
+//! resident in VRAM on `127.0.0.1:<port>` (default `45901`).
+//!
+//! Binary loopback protocol (zero external dependencies):
+//! - Request frame:
+//!   `[magic: 4B "GCXD"][op: u8][payload_len: u32 LE][payload bytes]`
+//!   - `op = 1` (`STATUS`): empty payload ->
+//!     `[status: u8 (0=OK)][len: u32 LE][JSON bytes]`
+//!   - `op = 2` (`STOP`): empty payload ->
+//!     `[status: u8 (0=OK)][0u32 LE]` and graceful shutdown
+//!   - `op = 3` (`COMPILE_IR`):
+//!     `[abi: u8 (0=Win64, 1=SysV)][emit: u8 (0=COFF, 1=ELF)][opt: u8 (0/1)]`
+//!     `[num_funcs: u32 LE][num_insts: u32 LE]`
+//!     `[func_names: (len_u16 LE + utf8)...]`
+//!     `[funcs: 16B IrFuncHeader LE...]`
+//!     `[insts: 16B IrInst LE...]`
+//!     -> on `status = 0`:
+//!     `[0u8][backend_len: u16 LE][backend_utf8][codegen_ms: f64 LE][text_bytes: u32 LE][obj_len: u32 LE][obj_bytes]`
+//!     -> on `status = 1`:
+//!     `[1u8][err_len: u32 LE][err_utf8]`
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use gpucxx_codegen::{
+    codegen_module_cpu, optimize_ir_module, write_coff_x64, write_elf64_x86_64,
+};
+use gpucxx_cuda::GpuCompilerContext;
+use gpucxx_ir::{CodegenResult, IrFuncHeader, IrInst, IrModule, TargetAbi};
+
+use crate::{find_kernel_binary, format_gpu_device_label};
+use crate::wrapper::json_escape;
+
+/// Default loopback port for `gpucxx daemon`.
+pub const DEFAULT_PORT: u16 = 45901;
+
+const FRAME_MAGIC: [u8; 4] = *b"GCXD";
+const OP_STATUS: u8 = 1;
+const OP_STOP: u8 = 2;
+const OP_COMPILE_IR: u8 = 3;
+
+const STATUS_OK: u8 = 0;
+const STATUS_ERR: u8 = 1;
+
+/// Upper bound on single frame payload (256 MiB) to guard against corrupt frames.
+const MAX_PAYLOAD_LEN: usize = 256 * 1024 * 1024;
+/// Short TCP connect timeout so unreachable daemons fall back immediately.
+const CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_millis(150);
+const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const SERVER_IO_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default `127.0.0.1:45901` address string.
+pub fn default_addr() -> String {
+    format!("127.0.0.1:{DEFAULT_PORT}")
+}
+
+/// Resolve the `GPUCXX_DAEMON` environment variable into a `host:port` address.
+///
+/// - Unset, empty, `0`, `false`, `no`, `off` -> `None`
+/// - `1`, `true`, `yes`, `on`, `auto` -> `Some("127.0.0.1:45901")`
+/// - Bare port number (e.g. `45905`) -> `Some("127.0.0.1:45905")`
+/// - Explicit `host:port` (e.g. `127.0.0.1:45905`) -> `Some("127.0.0.1:45905")`
+pub fn resolve_daemon_addr(env_val: Option<&str>) -> Option<String> {
+    let raw = env_val?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    match lower.as_str() {
+        "0" | "false" | "no" | "off" => None,
+        "1" | "true" | "yes" | "on" | "auto" => Some(default_addr()),
+        _ => {
+            if let Ok(port) = raw.parse::<u16>() {
+                Some(format!("127.0.0.1:{port}"))
+            } else if raw.starts_with(':') {
+                Some(format!("127.0.0.1{raw}"))
+            } else {
+                Some(raw.to_string())
+            }
+        }
+    }
+}
+
+/// Result returned by `daemon_compile_ir` on a successful compile RPC.
+#[derive(Debug, Clone)]
+pub struct DaemonCompileReply {
+    pub backend: String,
+    pub codegen_ms: f64,
+    pub text_bytes: u32,
+    pub obj_bytes: Vec<u8>,
+}
+
+struct DaemonStats {
+    started_at: Instant,
+    requests: AtomicU64,
+    funcs_compiled: AtomicU64,
+    text_bytes: AtomicU64,
+    stopping: AtomicBool,
+}
+
+impl DaemonStats {
+    fn new() -> Self {
+        Self {
+            started_at: Instant::now(),
+            requests: AtomicU64::new(0),
+            funcs_compiled: AtomicU64::new(0),
+            text_bytes: AtomicU64::new(0),
+            stopping: AtomicBool::new(false),
+        }
+    }
+
+    fn status_json(&self, backend: &str, device: &str, gpus: usize) -> String {
+        let uptime_s = self.started_at.elapsed().as_secs_f64();
+        let requests = self.requests.load(Ordering::Relaxed);
+        let funcs_compiled = self.funcs_compiled.load(Ordering::Relaxed);
+        let text_bytes = self.text_bytes.load(Ordering::Relaxed);
+        format!(
+            "{{\"version\":\"{}\",\"backend\":\"{}\",\"device\":\"{}\",\"gpus\":{},\"uptime_s\":{:.3},\"requests\":{},\"funcs_compiled\":{},\"text_bytes\":{}}}",
+            json_escape(env!("CARGO_PKG_VERSION")),
+            json_escape(backend),
+            json_escape(device),
+            gpus,
+            uptime_s,
+            requests,
+            funcs_compiled,
+            text_bytes
+        )
+    }
+}
+
+struct GpuCompileJob {
+    module: IrModule,
+    abi: TargetAbi,
+    reply_tx: mpsc::Sender<Result<(CodegenResult, f64), String>>,
+}
+
+struct DaemonState {
+    workers: Vec<Mutex<mpsc::Sender<GpuCompileJob>>>,
+    next_worker: AtomicUsize,
+    num_gpus: usize,
+    backend_kind: String,
+    device_name: String,
+    backend_label: String,
+    wake_addr: SocketAddr,
+    stats: DaemonStats,
+    in_flight: (Mutex<usize>, Condvar),
+}
+
+struct InFlightGuard {
+    state: Arc<DaemonState>,
+}
+
+impl InFlightGuard {
+    fn acquire(state: Arc<DaemonState>) -> Self {
+        let (lock, _) = &state.in_flight;
+        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *count += 1;
+        drop(count);
+        Self { state }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &self.state.in_flight;
+        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            cvar.notify_all();
+        }
+    }
+}
+
+/// Handle to a running background `gpucxx` daemon thread (bound on `127.0.0.1:<port>`
+/// or ephemeral `127.0.0.1:0`).
+pub struct DaemonServer {
+    addr: SocketAddr,
+    backend_label: String,
+    handle: JoinHandle<Result<(), String>>,
+}
+
+impl DaemonServer {
+    /// Bind `bind_addr`, initialize persistent CUDA contexts on all detected GPUs
+    /// (falling back cleanly to CPU if no CUDA GPU or kernel binary is present),
+    /// and begin serving requests.
+    pub fn bind(bind_addr: &str) -> Result<Self, String> {
+        Self::bind_with_gpus(bind_addr, None)
+    }
+
+    /// Bind `bind_addr` with an optional cap (`max_gpus`) on the number of CUDA GPU
+    /// worker threads to initialize. When `max_gpus` is `None`, all detected CUDA
+    /// devices are used.
+    pub fn bind_with_gpus(bind_addr: &str, max_gpus: Option<usize>) -> Result<Self, String> {
+        let listener = TcpListener::bind(bind_addr)
+            .map_err(|e| format!("failed to bind daemon on `{bind_addr}`: {e}"))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| format!("failed to query daemon local_addr: {e}"))?;
+
+        let (ready_tx, ready_rx) = mpsc::channel::<String>();
+        let handle = thread::Builder::new()
+            .name("gpucxxd".to_string())
+            .spawn(move || serve_loop(listener, max_gpus, ready_tx))
+            .map_err(|e| format!("failed to spawn daemon thread: {e}"))?;
+
+        let backend_label = ready_rx
+            .recv()
+            .map_err(|_| "daemon thread terminated before completing initialization".to_string())?;
+
+        Ok(Self {
+            addr,
+            backend_label,
+            handle,
+        })
+    }
+
+    /// Actual bound socket address (useful when binding `127.0.0.1:0`).
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Human-readable backend label (`gpu (<device>)` or `cpu`).
+    pub fn backend_label(&self) -> &str {
+        &self.backend_label
+    }
+
+    /// Wait for the daemon thread to exit (after `daemon_stop` or fatal socket error).
+    pub fn join(self) -> Result<(), String> {
+        match self.handle.join() {
+            Ok(res) => res,
+            Err(_) => Err("daemon thread panicked".to_string()),
+        }
+    }
+}
+
+/// Start the persistent hot-VRAM compilation daemon in the foreground on `bind_addr`.
+pub fn run_daemon(bind_addr: &str) -> Result<(), String> {
+    run_daemon_with_gpus(bind_addr, None)
+}
+
+/// Start the persistent hot-VRAM compilation daemon in the foreground on `bind_addr`
+/// using up to `max_gpus` CUDA devices (`None` = all detected GPUs).
+pub fn run_daemon_with_gpus(bind_addr: &str, max_gpus: Option<usize>) -> Result<(), String> {
+    let server = match max_gpus {
+        Some(n) => DaemonServer::bind_with_gpus(bind_addr, Some(n))?,
+        None => DaemonServer::bind(bind_addr)?,
+    };
+    println!(
+        "gpucxx daemon v{} listening on {} | backend={}",
+        env!("CARGO_PKG_VERSION"),
+        server.addr(),
+        server.backend_label()
+    );
+    server.join()
+}
+
+fn spawn_gpu_workers(
+    kernel_path: &PathBuf,
+    target_gpus: usize,
+) -> (
+    Vec<Mutex<mpsc::Sender<GpuCompileJob>>>,
+    Vec<String>,
+    Vec<JoinHandle<()>>,
+) {
+    let mut pending = Vec::with_capacity(target_gpus);
+    for dev_idx in 0..target_gpus {
+        let (job_tx, job_rx) = mpsc::channel::<GpuCompileJob>();
+        let (init_tx, init_rx) = mpsc::channel::<Result<String, String>>();
+        let kp = kernel_path.clone();
+        let spawn_res = thread::Builder::new()
+            .name(format!("gpucxxd-gpu-{dev_idx}"))
+            .spawn(move || {
+                // Create and own the CUDA context exclusively on this dedicated OS thread.
+                let ctx = match GpuCompilerContext::try_new_on_device(&kp, dev_idx as i32) {
+                    Ok(c) => {
+                        let _ = init_tx.send(Ok(c.device_name.clone()));
+                        c
+                    }
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err));
+                        return;
+                    }
+                };
+
+                while let Ok(job) = job_rx.recv() {
+                    let t_cg = Instant::now();
+                    let res = ctx.codegen_module_gpu(&job.module, job.abi);
+                    let codegen_ms = t_cg.elapsed().as_secs_f64() * 1000.0;
+                    let _ = job.reply_tx.send(res.map(|r| (r, codegen_ms)));
+                }
+            });
+
+        if let Ok(handle) = spawn_res {
+            pending.push((init_rx, job_tx, handle));
+        }
+    }
+
+    let mut worker_txs = Vec::with_capacity(pending.len());
+    let mut device_names = Vec::with_capacity(pending.len());
+    let mut worker_handles = Vec::with_capacity(pending.len());
+
+    for (init_rx, job_tx, handle) in pending {
+        match init_rx.recv() {
+            Ok(Ok(name)) => {
+                worker_txs.push(Mutex::new(job_tx));
+                device_names.push(name);
+                worker_handles.push(handle);
+            }
+            _ => {
+                drop(job_tx);
+                let _ = handle.join();
+            }
+        }
+    }
+
+    (worker_txs, device_names, worker_handles)
+}
+
+fn compute_wake_addr(local_addr: SocketAddr) -> SocketAddr {
+    if local_addr.ip().is_unspecified() {
+        match local_addr {
+            SocketAddr::V4(v4) => SocketAddr::from(([127, 0, 0, 1], v4.port())),
+            SocketAddr::V6(v6) => SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], v6.port())),
+        }
+    } else {
+        local_addr
+    }
+}
+
+fn serve_loop(
+    listener: TcpListener,
+    max_gpus: Option<usize>,
+    ready_tx: mpsc::Sender<String>,
+) -> Result<(), String> {
+    let local_addr = listener
+        .local_addr()
+        .map_err(|e| format!("failed to query daemon local_addr: {e}"))?;
+    let wake_addr = compute_wake_addr(local_addr);
+
+    let (workers, device_names, worker_handles) = match find_kernel_binary() {
+        Some(kp) => {
+            let detected = GpuCompilerContext::device_count();
+            let target_gpus = if detected > 0 {
+                match max_gpus {
+                    Some(limit) => limit.clamp(1, detected),
+                    None => detected,
+                }
+            } else {
+                0
+            };
+            if target_gpus > 0 {
+                spawn_gpu_workers(&kp, target_gpus)
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            }
+        }
+        None => (Vec::new(), Vec::new(), Vec::new()),
+    };
+
+    let num_gpus = workers.len();
+    let (backend_kind, device_name, backend_label) = if num_gpus > 0 {
+        let dev_label = format_gpu_device_label(&device_names);
+        (
+            "gpu".to_string(),
+            dev_label.clone(),
+            format!("gpu ({dev_label})"),
+        )
+    } else {
+        ("cpu".to_string(), "cpu".to_string(), "cpu".to_string())
+    };
+
+    let state = Arc::new(DaemonState {
+        workers,
+        next_worker: AtomicUsize::new(0),
+        num_gpus,
+        backend_kind,
+        device_name,
+        backend_label: backend_label.clone(),
+        wake_addr,
+        stats: DaemonStats::new(),
+        in_flight: (Mutex::new(0), Condvar::new()),
+    });
+
+    let _ = ready_tx.send(backend_label);
+
+    for incoming in listener.incoming() {
+        if state.stats.stopping.load(Ordering::Acquire) {
+            break;
+        }
+        let mut stream = match incoming {
+            Ok(s) => s,
+            Err(e) => {
+                if state.stats.stopping.load(Ordering::Acquire) {
+                    break;
+                }
+                eprintln!("[gpucxxd] accept error: {e}");
+                continue;
+            }
+        };
+
+        if state.stats.stopping.load(Ordering::Acquire) {
+            break;
+        }
+
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(SERVER_IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(SERVER_IO_TIMEOUT));
+
+        let guard = InFlightGuard::acquire(Arc::clone(&state));
+        let st_clone = Arc::clone(&state);
+        if let Err(e) = thread::Builder::new()
+            .name("gpucxxd-conn".to_string())
+            .spawn(move || {
+                let _guard = guard;
+                if let Err(err) = handle_connection(&mut stream, &st_clone) {
+                    eprintln!("[gpucxxd] request error: {err}");
+                }
+            })
+        {
+            eprintln!("[gpucxxd] failed to spawn connection handler thread: {e}");
+        }
+    }
+
+    // Wait for all in-flight client handlers to finish before shutting down GPU workers.
+    {
+        let (lock, cvar) = &state.in_flight;
+        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *count > 0 {
+            count = cvar.wait(count).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    // Drop state (and all worker mpsc::Senders) so every GPU worker thread exits cleanly.
+    drop(state);
+    for h in worker_handles {
+        let _ = h.join();
+    }
+
+    Ok(())
+}
+
+fn dispatch_codegen(
+    state: &DaemonState,
+    module: IrModule,
+    abi: TargetAbi,
+) -> Result<(CodegenResult, f64), String> {
+    if state.workers.is_empty() {
+        let t_cg = Instant::now();
+        let res = codegen_module_cpu(&module, abi)?;
+        let codegen_ms = t_cg.elapsed().as_secs_f64() * 1000.0;
+        return Ok((res, codegen_ms));
+    }
+
+    let idx = state.next_worker.fetch_add(1, Ordering::Relaxed) % state.workers.len();
+    let (reply_tx, reply_rx) = mpsc::channel();
+    let send_res = {
+        let tx = state.workers[idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tx.send(GpuCompileJob {
+            module,
+            abi,
+            reply_tx,
+        })
+    };
+    send_res.map_err(|_| format!("GPU worker #{idx} channel closed"))?;
+    reply_rx
+        .recv()
+        .map_err(|_| format!("GPU worker #{idx} terminated before replying"))?
+}
+
+fn handle_connection(stream: &mut TcpStream, state: &DaemonState) -> Result<(), String> {
+    let mut header = [0u8; 9];
+    stream
+        .read_exact(&mut header)
+        .map_err(|e| format!("failed to read request header: {e}"))?;
+
+    if header[0..4] != FRAME_MAGIC {
+        let _ = write_error_response(stream, "invalid frame magic (expected GCXD)");
+        return Err("invalid frame magic".to_string());
+    }
+
+    let op = header[4];
+    let payload_len = u32::from_le_bytes(header[5..9].try_into().unwrap()) as usize;
+    if payload_len > MAX_PAYLOAD_LEN {
+        let _ = write_error_response(stream, "request payload exceeds maximum allowed size");
+        return Err(format!("payload too large: {payload_len} bytes"));
+    }
+
+    let mut payload = vec![0u8; payload_len];
+    if payload_len > 0 {
+        stream
+            .read_exact(&mut payload)
+            .map_err(|e| format!("failed to read request payload ({payload_len} B): {e}"))?;
+    }
+
+    match op {
+        OP_STATUS => {
+            let json =
+                state
+                    .stats
+                    .status_json(&state.backend_kind, &state.device_name, state.num_gpus);
+            let json_bytes = json.as_bytes();
+            let mut resp = Vec::with_capacity(5 + json_bytes.len());
+            resp.push(STATUS_OK);
+            resp.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+            resp.extend_from_slice(json_bytes);
+            stream
+                .write_all(&resp)
+                .and_then(|_| stream.flush())
+                .map_err(|e| format!("failed to write STATUS response: {e}"))?;
+            Ok(())
+        }
+        OP_STOP => {
+            state.stats.stopping.store(true, Ordering::Release);
+            // Unblock `listener.incoming()` so the accept loop wakes and drains cleanly.
+            let _ = TcpStream::connect_timeout(&state.wake_addr, Duration::from_millis(100));
+            let resp = [STATUS_OK, 0, 0, 0, 0];
+            stream
+                .write_all(&resp)
+                .and_then(|_| stream.flush())
+                .map_err(|e| format!("failed to write STOP response: {e}"))?;
+            Ok(())
+        }
+        OP_COMPILE_IR => {
+            let decoded = match decode_compile_payload(&payload) {
+                Ok(d) => d,
+                Err(err) => {
+                    let _ = write_error_response(stream, &err);
+                    return Err(err);
+                }
+            };
+
+            let (abi, emit_elf, optimize, mut module) = decoded;
+            if optimize {
+                optimize_ir_module(&mut module);
+            }
+
+            let (res, codegen_ms) = match dispatch_codegen(state, module, abi) {
+                Ok(r) => r,
+                Err(err) => {
+                    let _ = write_error_response(stream, &err);
+                    return Err(err);
+                }
+            };
+
+            let compiled_funcs = res.metas.iter().filter(|m| m.status == 0).count() as u64;
+            let text_bytes_u64: u64 = res
+                .metas
+                .iter()
+                .filter(|m| m.status == 0)
+                .map(|m| m.code_len as u64)
+                .sum();
+            let text_bytes_u32 = u32::try_from(text_bytes_u64).unwrap_or(u32::MAX);
+
+            let obj_bytes = if emit_elf {
+                write_elf64_x86_64(&res)
+            } else {
+                write_coff_x64(&res)
+            };
+
+            state.stats.requests.fetch_add(1, Ordering::Relaxed);
+            state
+                .stats
+                .funcs_compiled
+                .fetch_add(compiled_funcs, Ordering::Relaxed);
+            state
+                .stats
+                .text_bytes
+                .fetch_add(text_bytes_u64, Ordering::Relaxed);
+
+            let backend_bytes = state.backend_label.as_bytes();
+            let backend_len = u16::try_from(backend_bytes.len())
+                .map_err(|_| "backend label exceeds u16::MAX".to_string())?;
+            let obj_len = u32::try_from(obj_bytes.len())
+                .map_err(|_| "object output exceeds u32::MAX".to_string())?;
+
+            let mut resp = Vec::with_capacity(1 + 2 + backend_bytes.len() + 8 + 4 + 4 + obj_bytes.len());
+            resp.push(STATUS_OK);
+            resp.extend_from_slice(&backend_len.to_le_bytes());
+            resp.extend_from_slice(backend_bytes);
+            resp.extend_from_slice(&codegen_ms.to_le_bytes());
+            resp.extend_from_slice(&text_bytes_u32.to_le_bytes());
+            resp.extend_from_slice(&obj_len.to_le_bytes());
+            resp.extend_from_slice(&obj_bytes);
+
+            stream
+                .write_all(&resp)
+                .and_then(|_| stream.flush())
+                .map_err(|e| format!("failed to write COMPILE_IR response: {e}"))?;
+            Ok(())
+        }
+        other => {
+            let msg = format!("unknown daemon opcode {other}");
+            let _ = write_error_response(stream, &msg);
+            Err(msg)
+        }
+    }
+}
+
+fn write_error_response(stream: &mut TcpStream, msg: &str) -> std::io::Result<()> {
+    let bytes = msg.as_bytes();
+    let len = bytes.len().min(u32::MAX as usize) as u32;
+    let mut resp = Vec::with_capacity(5 + len as usize);
+    resp.push(STATUS_ERR);
+    resp.extend_from_slice(&len.to_le_bytes());
+    resp.extend_from_slice(&bytes[..len as usize]);
+    stream.write_all(&resp)?;
+    stream.flush()
+}
+
+/// Encode a `COMPILE_IR` request payload (abi, emit format, optimize flag, and flat `IrModule`).
+pub fn encode_compile_payload(
+    module: &IrModule,
+    abi: TargetAbi,
+    emit_elf: bool,
+    optimize: bool,
+) -> Result<Vec<u8>, String> {
+    if module.func_names.len() != module.funcs.len() {
+        return Err(format!(
+            "IrModule func_names len ({}) != funcs len ({})",
+            module.func_names.len(),
+            module.funcs.len()
+        ));
+    }
+    let num_funcs = u32::try_from(module.funcs.len())
+        .map_err(|_| "IrModule function count exceeds u32::MAX".to_string())?;
+    let num_insts = u32::try_from(module.insts.len())
+        .map_err(|_| "IrModule instruction count exceeds u32::MAX".to_string())?;
+
+    let names_bytes: usize = module.func_names.iter().map(|n| 2 + n.len()).sum();
+    let total_cap = 11 + names_bytes + module.funcs.len() * 16 + module.insts.len() * 16;
+    let mut buf = Vec::with_capacity(total_cap);
+
+    let abi_byte: u8 = match abi {
+        TargetAbi::Win64 => 0,
+        TargetAbi::SysV => 1,
+    };
+    buf.push(abi_byte);
+    buf.push(u8::from(emit_elf));
+    buf.push(u8::from(optimize));
+    buf.extend_from_slice(&num_funcs.to_le_bytes());
+    buf.extend_from_slice(&num_insts.to_le_bytes());
+
+    for name in &module.func_names {
+        let nb = name.as_bytes();
+        let nlen = u16::try_from(nb.len())
+            .map_err(|_| format!("function name `{name}` exceeds 65535 bytes"))?;
+        buf.extend_from_slice(&nlen.to_le_bytes());
+        buf.extend_from_slice(nb);
+    }
+
+    for f in &module.funcs {
+        buf.extend_from_slice(&f.inst_offset.to_le_bytes());
+        buf.extend_from_slice(&f.inst_count.to_le_bytes());
+        buf.extend_from_slice(&f.reg_count.to_le_bytes());
+        buf.extend_from_slice(&f.param_count.to_le_bytes());
+    }
+
+    for inst in &module.insts {
+        buf.extend_from_slice(&inst.op.to_le_bytes());
+        buf.extend_from_slice(&inst.dst.to_le_bytes());
+        buf.extend_from_slice(&inst.lhs.to_le_bytes());
+        buf.extend_from_slice(&inst.rhs.to_le_bytes());
+        buf.extend_from_slice(&inst.imm.to_le_bytes());
+    }
+
+    Ok(buf)
+}
+
+/// Decode a `COMPILE_IR` request payload back into `(abi, emit_elf, optimize, IrModule)`.
+pub fn decode_compile_payload(payload: &[u8]) -> Result<(TargetAbi, bool, bool, IrModule), String> {
+    if payload.len() < 11 {
+        return Err(format!(
+            "truncated COMPILE_IR header ({} bytes, expected >= 11)",
+            payload.len()
+        ));
+    }
+
+    let abi = match payload[0] {
+        0 => TargetAbi::Win64,
+        1 => TargetAbi::SysV,
+        other => return Err(format!("invalid ABI byte `{other}` in COMPILE_IR payload")),
+    };
+    let emit_elf = match payload[1] {
+        0 => false,
+        1 => true,
+        other => return Err(format!("invalid emit byte `{other}` in COMPILE_IR payload")),
+    };
+    let optimize = match payload[2] {
+        0 => false,
+        1 => true,
+        other => return Err(format!("invalid opt byte `{other}` in COMPILE_IR payload")),
+    };
+    let num_funcs = u32::from_le_bytes(payload[3..7].try_into().unwrap()) as usize;
+    let num_insts = u32::from_le_bytes(payload[7..11].try_into().unwrap()) as usize;
+
+    let mut pos = 11usize;
+
+    let mut func_names = Vec::with_capacity(num_funcs);
+    for idx in 0..num_funcs {
+        if pos + 2 > payload.len() {
+            return Err(format!("truncated func_name length at func #{idx}"));
+        }
+        let nlen = u16::from_le_bytes([payload[pos], payload[pos + 1]]) as usize;
+        pos += 2;
+        if pos + nlen > payload.len() {
+            return Err(format!("truncated func_name bytes at func #{idx}"));
+        }
+        let s = std::str::from_utf8(&payload[pos..pos + nlen])
+            .map_err(|e| format!("invalid UTF-8 in func_name #{idx}: {e}"))?;
+        func_names.push(s.to_string());
+        pos += nlen;
+    }
+
+    let funcs_bytes = num_funcs
+        .checked_mul(16)
+        .ok_or_else(|| "func header byte length overflow".to_string())?;
+    let insts_bytes = num_insts
+        .checked_mul(16)
+        .ok_or_else(|| "instruction byte length overflow".to_string())?;
+    let expected_end = pos
+        .checked_add(funcs_bytes)
+        .and_then(|v| v.checked_add(insts_bytes))
+        .ok_or_else(|| "payload size overflow".to_string())?;
+
+    if expected_end != payload.len() {
+        return Err(format!(
+            "COMPILE_IR payload size mismatch: expected {expected_end} bytes, got {}",
+            payload.len()
+        ));
+    }
+
+    let mut funcs = Vec::with_capacity(num_funcs);
+    for idx in 0..num_funcs {
+        let inst_offset = u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap());
+        let inst_count = u32::from_le_bytes(payload[pos + 4..pos + 8].try_into().unwrap());
+        let reg_count = u32::from_le_bytes(payload[pos + 8..pos + 12].try_into().unwrap());
+        let param_count = u32::from_le_bytes(payload[pos + 12..pos + 16].try_into().unwrap());
+        pos += 16;
+
+        let end = (inst_offset as usize)
+            .checked_add(inst_count as usize)
+            .ok_or_else(|| format!("func #{idx} instruction range overflow"))?;
+        if end > num_insts {
+            return Err(format!(
+                "func #{idx} instruction slice [{inst_offset}..{end}) exceeds num_insts ({num_insts})"
+            ));
+        }
+
+        funcs.push(IrFuncHeader {
+            inst_offset,
+            inst_count,
+            reg_count,
+            param_count,
+        });
+    }
+
+    let mut insts = Vec::with_capacity(num_insts);
+    for _ in 0..num_insts {
+        let op = u16::from_le_bytes(payload[pos..pos + 2].try_into().unwrap());
+        let dst = u16::from_le_bytes(payload[pos + 2..pos + 4].try_into().unwrap());
+        let lhs = u16::from_le_bytes(payload[pos + 4..pos + 6].try_into().unwrap());
+        let rhs = u16::from_le_bytes(payload[pos + 6..pos + 8].try_into().unwrap());
+        let imm = i64::from_le_bytes(payload[pos + 8..pos + 16].try_into().unwrap());
+        pos += 16;
+        insts.push(IrInst {
+            op,
+            dst,
+            lhs,
+            rhs,
+            imm,
+        });
+    }
+
+    Ok((
+        abi,
+        emit_elf,
+        optimize,
+        IrModule {
+            func_names,
+            funcs,
+            insts,
+        },
+    ))
+}
+
+fn connect_daemon(addr: &str) -> Result<TcpStream, String> {
+    let sock_addr = addr
+        .to_socket_addrs()
+        .map_err(|e| format!("invalid daemon address `{addr}`: {e}"))?
+        .next()
+        .ok_or_else(|| format!("could not resolve daemon address `{addr}`"))?;
+
+    let stream = TcpStream::connect_timeout(&sock_addr, CLIENT_CONNECT_TIMEOUT)
+        .map_err(|e| format!("failed to connect to daemon at `{addr}`: {e}"))?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
+    Ok(stream)
+}
+
+fn write_request_frame(stream: &mut TcpStream, op: u8, payload: &[u8]) -> Result<(), String> {
+    let len = u32::try_from(payload.len())
+        .map_err(|_| "request payload exceeds u32::MAX".to_string())?;
+    let mut frame = Vec::with_capacity(9 + payload.len());
+    frame.extend_from_slice(&FRAME_MAGIC);
+    frame.push(op);
+    frame.extend_from_slice(&len.to_le_bytes());
+    frame.extend_from_slice(payload);
+    stream
+        .write_all(&frame)
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("failed to send daemon request: {e}"))
+}
+
+fn read_error_body(stream: &mut TcpStream) -> String {
+    let mut len_buf = [0u8; 4];
+    if stream.read_exact(&mut len_buf).is_err() {
+        return "daemon returned error status".to_string();
+    }
+    let len = (u32::from_le_bytes(len_buf) as usize).min(64 * 1024);
+    let mut msg = vec![0u8; len];
+    if stream.read_exact(&mut msg).is_err() {
+        return "daemon returned truncated error message".to_string();
+    }
+    String::from_utf8_lossy(&msg).into_owned()
+}
+
+/// Query live JSON status from a running `gpucxx` daemon.
+pub fn daemon_status(addr: &str) -> Result<String, String> {
+    let mut stream = connect_daemon(addr)?;
+    write_request_frame(&mut stream, OP_STATUS, &[])?;
+
+    let mut hdr = [0u8; 5];
+    stream
+        .read_exact(&mut hdr)
+        .map_err(|e| format!("failed to read STATUS response header: {e}"))?;
+    let status = hdr[0];
+    let len = u32::from_le_bytes(hdr[1..5].try_into().unwrap()) as usize;
+    if len > MAX_PAYLOAD_LEN {
+        return Err(format!("STATUS response too large: {len} bytes"));
+    }
+
+    let mut body = vec![0u8; len];
+    if len > 0 {
+        stream
+            .read_exact(&mut body)
+            .map_err(|e| format!("failed to read STATUS response body: {e}"))?;
+    }
+
+    let text = String::from_utf8(body)
+        .map_err(|e| format!("STATUS response is not valid UTF-8: {e}"))?;
+    if status != STATUS_OK {
+        return Err(format!("daemon STATUS error: {text}"));
+    }
+    Ok(text)
+}
+
+/// Request graceful shutdown of a running `gpucxx` daemon.
+pub fn daemon_stop(addr: &str) -> Result<(), String> {
+    let mut stream = connect_daemon(addr)?;
+    write_request_frame(&mut stream, OP_STOP, &[])?;
+
+    let mut hdr = [0u8; 5];
+    stream
+        .read_exact(&mut hdr)
+        .map_err(|e| format!("failed to read STOP response header: {e}"))?;
+    let status = hdr[0];
+    let len = u32::from_le_bytes(hdr[1..5].try_into().unwrap()) as usize;
+
+    if status != STATUS_OK {
+        let mut body = vec![0u8; len.min(64 * 1024)];
+        if !body.is_empty() {
+            let _ = stream.read_exact(&mut body);
+        }
+        return Err(format!(
+            "daemon STOP error: {}",
+            String::from_utf8_lossy(&body)
+        ));
+    }
+    Ok(())
+}
+
+/// Send an `IrModule` to a running `gpucxx` daemon for hot-VRAM (or CPU fallback)
+/// compilation and COFF/ELF object emission.
+pub fn daemon_compile_ir(
+    addr: &str,
+    module: &IrModule,
+    abi: TargetAbi,
+    emit_elf: bool,
+    optimize: bool,
+) -> Result<DaemonCompileReply, String> {
+    let payload = encode_compile_payload(module, abi, emit_elf, optimize)?;
+    let mut stream = connect_daemon(addr)?;
+    write_request_frame(&mut stream, OP_COMPILE_IR, &payload)?;
+
+    let mut status_buf = [0u8; 1];
+    stream
+        .read_exact(&mut status_buf)
+        .map_err(|e| format!("failed to read COMPILE_IR status: {e}"))?;
+    if status_buf[0] != STATUS_OK {
+        return Err(format!("daemon compile error: {}", read_error_body(&mut stream)));
+    }
+
+    let mut blen_buf = [0u8; 2];
+    stream
+        .read_exact(&mut blen_buf)
+        .map_err(|e| format!("failed to read backend length: {e}"))?;
+    let backend_len = u16::from_le_bytes(blen_buf) as usize;
+    let mut backend_bytes = vec![0u8; backend_len];
+    if backend_len > 0 {
+        stream
+            .read_exact(&mut backend_bytes)
+            .map_err(|e| format!("failed to read backend string: {e}"))?;
+    }
+    let backend = String::from_utf8(backend_bytes)
+        .map_err(|e| format!("invalid UTF-8 in backend label: {e}"))?;
+
+    let mut tail_hdr = [0u8; 16];
+    stream
+        .read_exact(&mut tail_hdr)
+        .map_err(|e| format!("failed to read COMPILE_IR metadata: {e}"))?;
+    let codegen_ms = f64::from_le_bytes(tail_hdr[0..8].try_into().unwrap());
+    let text_bytes = u32::from_le_bytes(tail_hdr[8..12].try_into().unwrap());
+    let obj_len = u32::from_le_bytes(tail_hdr[12..16].try_into().unwrap()) as usize;
+    if obj_len > MAX_PAYLOAD_LEN {
+        return Err(format!("daemon object output too large: {obj_len} bytes"));
+    }
+
+    let mut obj_bytes = vec![0u8; obj_len];
+    if obj_len > 0 {
+        stream
+            .read_exact(&mut obj_bytes)
+            .map_err(|e| format!("failed to read object payload ({obj_len} B): {e}"))?;
+    }
+
+    Ok(DaemonCompileReply {
+        backend,
+        codegen_ms,
+        text_bytes,
+        obj_bytes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpucxx_ir::IrOp;
+
+    fn build_fib_module() -> IrModule {
+        let insts = vec![
+            IrInst::new(IrOp::Param, 0, 0, 0, 0),    // r0 = n
+            IrInst::new(IrOp::ConstI64, 1, 0, 0, 0), // r1 = a = 0
+            IrInst::new(IrOp::ConstI64, 2, 0, 0, 1), // r2 = b = 1
+            IrInst::new(IrOp::ConstI64, 3, 0, 0, 0), // r3 = i = 0
+            IrInst::new(IrOp::ConstI64, 4, 0, 0, 1), // r4 = 1
+            IrInst::new(IrOp::Label, 0, 0, 0, 0),    // L0:
+            IrInst::new(IrOp::CmpLt, 5, 3, 0, 0),    // r5 = i < n
+            IrInst::new(IrOp::BrIfZero, 0, 5, 0, 1), // if !r5 goto L1
+            IrInst::new(IrOp::Add, 6, 1, 2, 0),      // r6 = a + b
+            IrInst::new(IrOp::Copy, 1, 2, 0, 0),     // a = b
+            IrInst::new(IrOp::Copy, 2, 6, 0, 0),     // b = t
+            IrInst::new(IrOp::Add, 3, 3, 4, 0),      // i = i + 1
+            IrInst::new(IrOp::Jmp, 0, 0, 0, 0),      // goto L0
+            IrInst::new(IrOp::Label, 0, 0, 0, 1),    // L1:
+            IrInst::new(IrOp::Ret, 0, 1, 0, 0),      // return a
+        ];
+        IrModule {
+            func_names: vec!["fib".to_string()],
+            funcs: vec![IrFuncHeader {
+                inst_offset: 0,
+                inst_count: insts.len() as u32,
+                reg_count: 7,
+                param_count: 1,
+            }],
+            insts,
+        }
+    }
+
+    fn extract_json_u64(json: &str, key: &str) -> u64 {
+        let needle = format!("\"{key}\":");
+        let start = json
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing key `{key}` in JSON: {json}"))
+            + needle.len();
+        let rest = &json[start..];
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        rest[..end]
+            .parse::<u64>()
+            .unwrap_or_else(|e| panic!("failed to parse `{key}` in JSON `{json}`: {e}"))
+    }
+
+    #[test]
+    fn daemon_roundtrip_status_coff_elf_and_stop() {
+        let server = DaemonServer::bind("127.0.0.1:0").expect("bind ephemeral daemon");
+        let addr = server.addr().to_string();
+
+        // 1. Initial STATUS check
+        let status_before = daemon_status(&addr).expect("initial daemon_status");
+        for field in [
+            "\"version\":",
+            "\"backend\":",
+            "\"device\":",
+            "\"gpus\":",
+            "\"uptime_s\":",
+            "\"requests\":",
+            "\"funcs_compiled\":",
+            "\"text_bytes\":",
+        ] {
+            assert!(
+                status_before.contains(field),
+                "missing field {field} in status JSON: {status_before}"
+            );
+        }
+        assert_eq!(extract_json_u64(&status_before, "requests"), 0);
+        assert_eq!(extract_json_u64(&status_before, "funcs_compiled"), 0);
+
+        // 2. Compile `fib` IrModule to Win64 COFF (`magic 0x8664`)
+        let fib = build_fib_module();
+        let coff_reply = daemon_compile_ir(&addr, &fib, TargetAbi::Win64, false, true)
+            .expect("daemon_compile_ir COFF");
+        assert!(
+            coff_reply.obj_bytes.len() >= 20,
+            "COFF object unexpectedly small: {} B",
+            coff_reply.obj_bytes.len()
+        );
+        assert_eq!(
+            u16::from_le_bytes([coff_reply.obj_bytes[0], coff_reply.obj_bytes[1]]),
+            0x8664,
+            "expected AMD64 COFF magic 0x8664"
+        );
+        assert!(coff_reply.text_bytes > 0);
+        assert!(!coff_reply.backend.is_empty());
+
+        // 3. Compile `fib` IrModule to SysV ELF64 (`\x7fELF`)
+        let elf_reply = daemon_compile_ir(&addr, &fib, TargetAbi::SysV, true, true)
+            .expect("daemon_compile_ir ELF64");
+        assert!(
+            elf_reply.obj_bytes.len() >= 64,
+            "ELF64 object unexpectedly small: {} B",
+            elf_reply.obj_bytes.len()
+        );
+        assert_eq!(
+            &elf_reply.obj_bytes[0..4],
+            b"\x7fELF",
+            "expected ELF64 magic \\x7fELF"
+        );
+        assert!(elf_reply.text_bytes > 0);
+
+        // 4. Verify live stats incremented
+        let status_after = daemon_status(&addr).expect("post-compile daemon_status");
+        assert!(
+            extract_json_u64(&status_after, "requests") >= 2,
+            "expected requests >= 2, got: {status_after}"
+        );
+        assert!(
+            extract_json_u64(&status_after, "funcs_compiled") >= 2,
+            "expected funcs_compiled >= 2, got: {status_after}"
+        );
+        assert!(
+            extract_json_u64(&status_after, "text_bytes")
+                >= (coff_reply.text_bytes as u64 + elf_reply.text_bytes as u64),
+            "expected text_bytes >= sum of compiled functions, got: {status_after}"
+        );
+
+        // 5. Graceful STOP and join
+        daemon_stop(&addr).expect("daemon_stop");
+        server.join().expect("daemon server thread exited cleanly");
+    }
+
+    #[test]
+    fn ir_module_serialization_roundtrip_multi_func() {
+        let f0_insts = vec![
+            IrInst::new(IrOp::Param, 0, 0, 0, 0),
+            IrInst::new(IrOp::Param, 1, 0, 0, 1),
+            IrInst::new(IrOp::Add, 2, 0, 1, 0),
+            IrInst::new(IrOp::ConstI64, 3, 0, 0, -42),
+            IrInst::new(IrOp::Mul, 4, 2, 3, 0),
+            IrInst::new(IrOp::Ret, 0, 4, 0, 0),
+        ];
+        let f1_insts = vec![
+            IrInst::new(IrOp::Param, 0, 0, 0, 0),
+            IrInst::new(IrOp::ConstI64, 1, 0, 0, 0x1234_5678_9ABC_DEF0u64 as i64),
+            IrInst::new(IrOp::BitXor, 2, 0, 1, 0),
+            IrInst::new(IrOp::Arg, 0, 2, 0, 0),
+            IrInst::new(IrOp::Arg, 0, 0, 0, 1),
+            IrInst::new(IrOp::Call, 3, 0, 0, 0),
+            IrInst::new(IrOp::Ret, 0, 3, 0, 0),
+        ];
+        let mut module = IrModule::default();
+        module.func_names.push("scale_sum".to_string());
+        module.funcs.push(IrFuncHeader {
+            inst_offset: 0,
+            inst_count: f0_insts.len() as u32,
+            reg_count: 5,
+            param_count: 2,
+        });
+        let f1_off = f0_insts.len() as u32;
+        module.func_names.push("mix_and_call_αβγ".to_string());
+        module.funcs.push(IrFuncHeader {
+            inst_offset: f1_off,
+            inst_count: f1_insts.len() as u32,
+            reg_count: 4,
+            param_count: 1,
+        });
+        module.insts.extend(f0_insts);
+        module.insts.extend(f1_insts);
+
+        let encoded = encode_compile_payload(&module, TargetAbi::SysV, true, false)
+            .expect("encode_compile_payload");
+        let (abi, emit_elf, optimize, decoded) =
+            decode_compile_payload(&encoded).expect("decode_compile_payload");
+
+        assert_eq!(abi, TargetAbi::SysV);
+        assert!(emit_elf);
+        assert!(!optimize);
+        assert_eq!(decoded, module);
+
+        // Truncated payload must return Err, not panic.
+        assert!(decode_compile_payload(&encoded[..encoded.len() - 1]).is_err());
+        assert!(decode_compile_payload(&encoded[..5]).is_err());
+    }
+
+    #[test]
+    fn resolves_daemon_env_var_modes() {
+        assert_eq!(resolve_daemon_addr(None), None);
+        assert_eq!(resolve_daemon_addr(Some("")), None);
+        assert_eq!(resolve_daemon_addr(Some("0")), None);
+        assert_eq!(resolve_daemon_addr(Some("false")), None);
+        assert_eq!(
+            resolve_daemon_addr(Some("1")),
+            Some(format!("127.0.0.1:{DEFAULT_PORT}"))
+        );
+        assert_eq!(
+            resolve_daemon_addr(Some("auto")),
+            Some(format!("127.0.0.1:{DEFAULT_PORT}"))
+        );
+        assert_eq!(
+            resolve_daemon_addr(Some("45905")),
+            Some("127.0.0.1:45905".to_string())
+        );
+        assert_eq!(
+            resolve_daemon_addr(Some("127.0.0.1:45905")),
+            Some("127.0.0.1:45905".to_string())
+        );
+    }
+
+    #[test]
+    fn daemon_handles_concurrent_parallel_clients() {
+        let server =
+            DaemonServer::bind_with_gpus("127.0.0.1:0", Some(2)).expect("bind daemon with max_gpus");
+        let addr = server.addr().to_string();
+
+        let n_clients = 8usize;
+        let barrier = Arc::new(std::sync::Barrier::new(n_clients));
+        let mut handles = Vec::with_capacity(n_clients);
+        for i in 0..n_clients {
+            let addr_c = addr.clone();
+            let bar = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                let fib = build_fib_module();
+                let emit_elf = i % 2 == 1;
+                let abi = if emit_elf {
+                    TargetAbi::SysV
+                } else {
+                    TargetAbi::Win64
+                };
+                bar.wait();
+                let reply = daemon_compile_ir(&addr_c, &fib, abi, emit_elf, true)
+                    .expect("concurrent daemon_compile_ir");
+                if emit_elf {
+                    assert_eq!(&reply.obj_bytes[0..4], b"\x7fELF");
+                } else {
+                    assert_eq!(
+                        u16::from_le_bytes([reply.obj_bytes[0], reply.obj_bytes[1]]),
+                        0x8664
+                    );
+                }
+                assert!(reply.text_bytes > 0);
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("client thread panicked");
+        }
+
+        let status = daemon_status(&addr).expect("status after concurrent compiles");
+        assert_eq!(extract_json_u64(&status, "requests"), n_clients as u64);
+        assert_eq!(extract_json_u64(&status, "funcs_compiled"), n_clients as u64);
+        assert!(status.contains("\"gpus\":"));
+
+        daemon_stop(&addr).expect("daemon_stop");
+        server.join().expect("daemon exited cleanly");
+    }
+}

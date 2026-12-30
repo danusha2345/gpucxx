@@ -192,6 +192,10 @@ pub enum IrOp {
     F64ToI64 = 38,
     /// NaN-safe IEEE-754 `lhs < rhs` -> 1 or 0.
     FCmpLt64 = 39,
+    /// Address of a per-function local stack-frame alloca slot:
+    /// `dst = &local_alloca_frame[imm]`, where `lhs` is the slot byte size (u16, >= 1)
+    /// and `imm` is the byte offset (>= 0) within the function's local alloca region.
+    StackAddr = 40,
 }
 
 /// Flat 16-byte IR instruction (identical layout to `GpuIrInst` in `cuda/gpucxx_kernels.cu`).
