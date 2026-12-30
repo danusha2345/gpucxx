@@ -2250,6 +2250,11 @@ int main() {
 static std::atomic<int64_t> g_accum{100};
 
 template <typename T>
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((noinline))
+#elif defined(_MSC_VER)
+__declspec(noinline)
+#endif
 inline T bump_inline(T x, T y) {
     return x + y;
 }
