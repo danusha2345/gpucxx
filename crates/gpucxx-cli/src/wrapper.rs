@@ -2217,4 +2217,157 @@ int main() {
 
         let _ = std::fs::remove_dir_all(&work_dir);
     }
+
+    #[test]
+    fn e2e_standalone_cpp20_atomic_global_cmath_and_cstdio_comdat_link() {
+        use gpucxx_ir::SymbolLinkage;
+
+        let Some(clangxx) = discover_clangxx() else {
+            eprintln!(
+                "skipping e2e_standalone_cpp20_atomic_global_cmath_and_cstdio_comdat_link (clang++ not found)"
+            );
+            return;
+        };
+
+        let work_dir = env::temp_dir().join(format!(
+            "gpucxx_e2e_standalone_comdat_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&work_dir);
+        std::fs::create_dir_all(&work_dir).expect("create standalone comdat temp dir");
+
+        // Single standalone C++20 TU containing `int main()`, `#include <atomic>`, `<cmath>`, `<cstdio>`,
+        // mutable `static std::atomic<int64_t> g_accum{100};`, `fetch_add`, `compare_exchange_weak`,
+        // `std::sqrt`, and `std::printf` (exercising MSVC UCRT `__local_stdio_printf_options` +
+        // `_OptionsStorage` COMDAT deduplication against `libcmt.lib` / `legacy_stdio_definitions.lib`
+        // AND writable `.data` atomic RMW/CAS!).
+        let standalone_cpp = work_dir.join("standalone.cpp");
+        let standalone_src = r#"#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+
+static std::atomic<int64_t> g_accum{100};
+
+template <typename T>
+inline T bump_inline(T x, T y) {
+    return x + y;
+}
+
+int main() {
+    int64_t prev = g_accum.fetch_add(bump_inline<int64_t>(20, 5), std::memory_order_seq_cst);
+    int64_t expected = 125;
+    while (!g_accum.compare_exchange_weak(
+        expected, 144, std::memory_order_acq_rel, std::memory_order_acquire))
+    {
+    }
+    int64_t final_val = g_accum.load(std::memory_order_seq_cst);
+    int64_t root = static_cast<int64_t>(std::sqrt(static_cast<double>(final_val)));
+    std::printf(
+        "STANDALONE_OK prev=%lld final=%lld sqrt=%lld\n",
+        static_cast<long long>(prev),
+        static_cast<long long>(final_val),
+        static_cast<long long>(root));
+    return (prev == 100 && final_val == 144 && root == 12) ? 0 : 1;
+}
+"#;
+        std::fs::write(&standalone_cpp, standalone_src).expect("write standalone.cpp");
+
+        let standalone_ll = work_dir.join("standalone.ll");
+        let emit_out = Command::new(&clangxx)
+            .args([
+                "-std=c++20",
+                "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH",
+                "-O2",
+                "-S",
+                "-emit-llvm",
+            ])
+            .arg(&standalone_cpp)
+            .arg("-o")
+            .arg(&standalone_ll)
+            .output()
+            .expect("spawn clang++ -S -emit-llvm for standalone.cpp");
+        assert!(
+            emit_out.status.success(),
+            "clang++ -O2 -S -emit-llvm failed:\n{}",
+            String::from_utf8_lossy(&emit_out.stderr)
+        );
+
+        let ll_text =
+            std::fs::read_to_string(&standalone_ll).expect("read standalone.ll");
+        let (mut module, report) =
+            gpucxx_llvm::parse_llvm_ir_with_report(&ll_text).expect("parse standalone.ll");
+
+        assert!(
+            module.func_names.iter().any(|n| n == "main"),
+            "main missing from lowered standalone module (imported={}/{}, skips={:?})",
+            report.imported_fns,
+            report.total_fns,
+            report.skip_reasons
+        );
+        // Verify mutable global `g_accum` was lowered as a writable `DataSymbol` initialized to 100!
+        assert!(
+            module.data_symbols.iter().any(|d| {
+                d.name.contains("g_accum")
+                    && d.writable
+                    && d.bytes == 100i64.to_le_bytes()
+            }),
+            "expected writable g_accum=100 DataSymbol in {:?}",
+            module.data_symbols
+        );
+        // On Windows MSVC target, `__local_stdio_printf_options` and `std::atomic` methods are WeakOdr COMDATs!
+        assert!(
+            module.func_linkages.contains(&SymbolLinkage::WeakOdr),
+            "expected WeakOdr COMDAT functions in standalone C++20 TU: names={:?}, linkages={:?}",
+            module.func_names,
+            module.func_linkages
+        );
+
+        optimize_ir_module(&mut module);
+        let abi = TargetAbi::host_default();
+        let (codegen, _backend_label, _cg_ms) =
+            codegen_ir_module(&module, "auto", abi).expect("codegen standalone C++20 TU");
+
+        let (obj_bytes, obj_ext) = match abi {
+            TargetAbi::Win64 => (write_coff_x64(&codegen), "obj"),
+            TargetAbi::SysV => (write_elf64_x86_64(&codegen), "o"),
+        };
+        let obj_path = work_dir.join(format!("standalone.{obj_ext}"));
+        std::fs::write(&obj_path, &obj_bytes).expect("write standalone object");
+
+        // Link ONLY the gpucxx-generated object file directly with `clang++` (no host .cpp files!)
+        let exe_path = work_dir.join(if cfg!(windows) {
+            "standalone_app.exe"
+        } else {
+            "standalone_app"
+        });
+        let link_out = Command::new(&clangxx)
+            .arg(&obj_path)
+            .arg("-o")
+            .arg(&exe_path)
+            .output()
+            .expect("link standalone gpucxx object with clang++");
+        assert!(
+            link_out.status.success() && exe_path.is_file(),
+            "clang++ link of standalone gpucxx object failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&link_out.stdout),
+            String::from_utf8_lossy(&link_out.stderr)
+        );
+
+        // Execute the linked standalone executable and verify exact output and exit code 0!
+        let run_out = Command::new(&exe_path)
+            .output()
+            .expect("run standalone_app");
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        let stderr = String::from_utf8_lossy(&run_out.stderr);
+        assert!(
+            run_out.status.success(),
+            "standalone_app exited non-zero ({:?}):\nstdout: {stdout}\nstderr: {stderr}",
+            run_out.status.code()
+        );
+        let norm = stdout.replace("\r\n", "\n");
+        assert_eq!(norm, "STANDALONE_OK prev=100 final=144 sqrt=12\n");
+
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
 }

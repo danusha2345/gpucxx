@@ -1,6 +1,6 @@
 # `gpucxx` Benchmarks & Reproducibility Guide
 
-This document records verified benchmark results across **`v0.1.0`** → **`v0.4.0`** (including live **`AMD EPYC 9J15 (32C/64T)`** vs **`1× & 2× NVIDIA GeForce RTX 3090 (24 GB / 48 GB)`** and **`AMD Ryzen 9 7950X (16C/32T)`** `clang++`/`g++` comparisons), lists the CUDA kernel `ptxas` spill audit, and provides exact commands to reproduce every benchmark.
+This document records verified benchmark results across **`v0.1.0`** → **`v0.6.0`** (including live **`AMD EPYC 9J15 (32C/64T)`** vs **`1× & 2× NVIDIA GeForce RTX 3090 (24 GB / 48 GB)`** across **7 upstream repositories / `11.74M LOC`** and **5 real CMake + Ninja projects / `249.6K` C/C++ functions**), lists the CUDA kernel `ptxas` spill audit, and provides exact commands to reproduce every benchmark.
 
 ---
 
@@ -24,27 +24,29 @@ This document records verified benchmark results across **`v0.1.0`** → **`v0.4
 
 ### 1.2 Real-World C/C++ Corpus GPU DFA Lexing: AMD EPYC 9J15 vs 1× & 2× RTX 3090
 
-Measured across 6 upstream GitHub C/C++ repositories (**18,458 files, 10,046,239 LOC, 379.54 MB, 58,032,801 tokens** — 100% identical token & keyword counts across CPU, 1× GPU, and 2× GPU):
+Measured across 7 upstream GitHub C/C++ repositories (**23,705 files, 11,737,475 LOC, 460.14 MB, 75,450,514 tokens** — 100% identical token & keyword counts across CPU, 1× GPU, and 2× GPU):
 
 | Upstream Repository | Files | Lines (LOC) | Size | EPYC 9J15 CPU | 1× RTX 3090 | **2× RTX 3090** | Speedup vs CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **`llvm/llvm-project`** (`llvm`+`clang`+`lld`+`mlir`) | 11,807 | 6,455,467 | 241.57 MB | `604.08 ms` (`10.69 MLOC/s`) | `75.22 ms` (`85.82 MLOC/s`) | **`41.98 ms` (`153.77 MLOC/s`, `5.75 GB/s`)** | **`14.4×` (`+1,338%`)** |
 | **`opencv/opencv`** | 4,100 | 1,974,064 | 72.05 MB | `161.54 ms` (`12.22 MLOC/s`) | `23.15 ms` (`85.27 MLOC/s`) | **`14.68 ms` (`134.51 MLOC/s`, `4.91 GB/s`)** | **`11.0×` (`+1,001%`)** |
+| **`duckdb/duckdb`** (`--backend verify` PASS) | 5,247 | 1,691,236 | 80.60 MB | `174.18 ms` (`9.71 MLOC/s`) | `25.37 ms` (`66.65 MLOC/s`) | **`14.46 ms` (`116.93 MLOC/s`, `5.57 GB/s`)** | **`12.0×` (`+1,105%`)** |
 | **`ggml-org/llama.cpp`** | 1,555 | 1,122,968 | 47.15 MB | `109.81 ms` (`10.23 MLOC/s`) | `14.78 ms` (`75.98 MLOC/s`) | **`8.61 ms` (`130.38 MLOC/s`, `5.47 GB/s`)** | **`12.8×` (`+1,175%`)** |
 | **`nlohmann/json`** | 644 | 274,092 | 10.64 MB | — | `3.95 ms` (`69.43 MLOC/s`) | — | — |
 | **`facebook/zstd`** | 277 | 148,345 | 5.58 MB | — | `2.33 ms` (`63.53 MLOC/s`) | — | — |
-| **`fmtlib/fmt`** (`--backend verify`) | 75 | 71,303 | 2.55 MB | — | **PASS (GPU==CPU bit-exact)** | — | 100% parity |
-| **All 6 Repos Combined** | **18,458** | **10,046,239** | **379.54 MB** | `930.18 ms` (`10.80 MLOC/s`) | `116.38 ms` (`86.33 MLOC/s`) | **`69.41 ms` (`144.74 MLOC/s`, `5.47 GB/s`)** | **`13.4×` (`+1,240%`)** |
+| **`fmtlib/fmt`** (`--backend verify` PASS) | 75 | 71,303 | 2.55 MB | — | **PASS (GPU==CPU bit-exact)** | — | 100% parity |
+| **All 7 Repos Combined** | **23,705** | **11,737,475** | **460.14 MB** | `1,046.41 ms` (`11.22 MLOC/s`) | `140.03 ms` (`83.82 MLOC/s`) | **`80.12 ms` (`146.50 MLOC/s`, `5.74 GB/s`)** | **`13.1×` (`+1,206%`)** |
 
-### 1.3 Real Production CMake + Ninja Builds (`v0.2.0` → `v0.4.0` → `v0.5.0`)
+### 1.3 Real Production CMake + Ninja Builds (`v0.2.0` → `v0.5.0` → `v0.6.0`)
 
-| Upstream Project | Target | `v0.2.0` `.text` | `v0.4.0` `.text` | **`v0.5.0` Funcs** | **`v0.5.0` `.text`** | Gain vs `v0.2.0` | Host Build |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | :---: |
-| **`facebook/zstd`** | `libzstd_static` | `153,408 B` | `1,135,824 B` | **560 / 591** (**`94.8%`**) | **`5,978,373 B`** (`5.70 MB`) | **`39.0×`** | `exit=0` |
-| **`ggml-org/llama.cpp`** | `--target llama` | `829,954 B` | `3,839,237 B` | **9,412 / 10,560** (**`89.1%`**) | **`38,014,352 B`** (`36.25 MB`) | **`45.8×`** | `exit=0` |
-| **`fmtlib/fmt`** | `fmt.lib` | `4,381 B` | `9,873 B` | **234 / 275** (**`85.1%`**) | **`1,131,586 B`** (`1.08 MB`) | **`258.3×`** | `exit=0` |
-| **`opencv/opencv`** | `opencv_core` | — | *202 steps* | *Smoke verified* | — | — | `exit=0` |
-| **3-Project Combined Total** | — | **`987,743 B`** (`0.94 MB`) | **`4,984,934 B`** (`4.75 MB`) | **10,206 / 11,426** (**`89.3%`**) | **`45,124,311 B`** (**`43.03 MB`**) | **`45.7×`** | **`exit=0`** |
+| Upstream Project | Target | `v0.5.0` Funcs | **`v0.6.0` Units** | **`v0.6.0` Funcs** | **`v0.6.0` `.text`** | Host Build & Runtime |
+| --- | --- | ---: | ---: | ---: | ---: | :---: |
+| **`fmtlib/fmt`** | `fmt.lib` | `234 / 275` (`85.1%`) | **2 / 2** (`100%`) | **274 / 275** (**`99.64%`**) | **`1,618,408 B`** (`1.54 MiB`) | `exit=0` |
+| **`duckdb/duckdb`** | `duckdb` + `shell` (`duckdb.exe`) | — *(added in v0.6)* | **351 / 357** (`98.3%`) | **132,765 / 133,997** (**`99.08%`**) | **`482,209,310 B`** (`459.87 MiB`) | `exit=0` (SQL verified) |
+| **`opencv/opencv`** | `opencv_core` | *Smoke verified* | **197 / 200** (`98.5%`) | **102,237 / 104,158** (**`98.16%`**) | **`131,980,110 B`** (`125.87 MiB`) | `exit=0` |
+| **`facebook/zstd`** | `libzstd_static` | `560 / 591` (`94.8%`) | **28 / 30** (`93.3%`) | **560 / 591** (**`94.75%`**) | **`5,978,353 B`** (`5.70 MiB`) | `exit=0` |
+| **`ggml-org/llama.cpp`** | `--target llama` | `9,412 / 10,560` (`89.1%`) | **69 / 75** (`92.0%`) | **9,917 / 10,556** (**`93.95%`**) | **`40,727,983 B`** (`38.84 MiB`) | `exit=0` |
+| **5-Project Combined Total** | — | `10,206 / 11,426` (`89.3%`) | **647 / 664** (`97.4%`) | **245,753 / 249,577** (**`98.47%`**) | **`662,514,164 B`** (**`631.82 MiB`**) | **`exit=0`** |
 
 ---
 
@@ -56,7 +58,8 @@ Measured across 6 upstream GitHub C/C++ repositories (**18,458 files, 10,046,239
 | **`v0.2.0`** | 100% VRAM E2E GPU C++ pipeline (16 CUDA kernels), Clang LLVM IR (`.ll`) lowerer (`gpucxx-llvm`), `CMAKE_CXX_COMPILER_LAUNCHER`, `0.94 MB` real `.text` offloaded | `7.42 MB` (`7,416,200 B`) | **`0 B`** |
 | **`v0.3.0`** | Live RTX 3090 verified (`20.67 MLOC/s` E2E, `85.77 MLOC/s` OpenCV); `PreprocCache`, `template<typename T>`, `T&`, Itanium mangling; inline `memcpy`/`memset`, SLP vectors, `sret`, overflow/sat intrinsics, CFG jump-threading → `3.02 MB` real `.text`; Linux x64 release verified | `7.42 MB` (`7,416,200 B`) | **`0 B`** |
 | **`v0.4.0`** | **Multi-GPU (`2× RTX 3090`, `--gpus all`)**: `153.77 MLOC/s` on `LLVM/Clang`, `144.74 MLOC/s` on `10.05M LOC` (100% exact parity), `34.72 MLOC/s` E2E (`64.7 MLOC/s` GPU-only); **16-param Win64/SysV stack args**, **`IrOp::StackAddr`** escaping allocas, **256 labels / 512 fixups** → `4.75 MB` real `.text`; persistent multi-GPU `gpucxx daemon` | `7.43 MB` (`7,785,856 B`) | **`0 B`** |
-| **`v0.5.0`** | **Universal Linkable C++17/C++20/STL**: `IrOp::CallExtern` (41), `IrOp::GlobalAddr` (42), `IrOp::CallIndirect` (43) virtual/callback calls, C++ `invoke`, 128/256-bit vector SLP (`<16 x i8>`, `<32 x i8>`), full Win64 COFF `.rdata`/relocs & SysV ELF64 `.rodata`/`.rela.text`, zero-atomic deterministic GPU relocations → **`89.3%` real-world C/C++ coverage (`10,206` funcs, `43.03 MB` `.text`: `94.8%` `libzstd`, `89.1%` `llama.cpp`, `85.1%` `{fmt}`)**; real C++20 `.obj` compiled ON RTX 3090 linked with `clang++` and executed (`EXIT=0`); 80/80 tests PASS (`0` warnings) | `6.13 MB` (`6,429,952 B`) | **`0 B`** |
+| **`v0.5.0`** | **Universal Linkable C++17/C++20/STL**: `IrOp::CallExtern` (41), `IrOp::GlobalAddr` (42), `IrOp::CallIndirect` (43) virtual/callback calls, C++ `invoke`, 128/256-bit vector SLP (`<16 x i8>`, `<32 x i8>`), full Win64 COFF `.rdata`/relocs & SysV ELF64 `.rodata`/`.rela.text`, zero-atomic deterministic GPU relocations → **`89.3%` real-world C/C++ coverage (`10,206` funcs, `43.03 MB` `.text`)**; 80/80 tests PASS (`0` warnings) | `6.13 MB` (`6,429,952 B`) | **`0 B`** |
+| **`v0.6.0`** | **C++20 Hardware Atomics, SSE2 `sqrtsd`, `i128`, COFF `COMDAT` / ELF `STB_WEAK` & Writable `.data` + DuckDB**: `IrOp::AtomicRmw` (44, `lock xadd`/`xchg`/`lock cmpxchg`), `IrOp::AtomicCmpXchg` (45), `IrOp::Fence` (46, `mfence`), `IrOp::FSqrt64` (47, `sqrtsd`), `i128` 2×u64 lowering, COFF `IMAGE_SCN_LNK_COMDAT` + `.data` & ELF64 `STB_WEAK`/`STB_LOCAL`; corpus expanded to **7 repos (`11.74M LOC`, `460 MB`: DuckDB `14.46 ms` / `116.93 MLOC/s` / `12.0×`, total `80.12 ms` / `146.50 MLOC/s` / `13.1×` on `2× RTX 3090`)**; **5-project CMake offload reaches `98.47%` (`245,753 / 249,577` funcs, `631.82 MiB` `.text`: `{fmt}` `99.6%`, `DuckDB` `99.1%`, `OpenCV` `98.2%`, `zstd` `94.8%`, `llama.cpp` `94.0%`)**; 88/88 Windows + 79/79 Linux tests PASS (`0` warnings) | `6.69 MiB` (`7,009,984 B`) | **`0 B`** |
 
 ---
 

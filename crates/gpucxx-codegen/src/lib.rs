@@ -8,7 +8,7 @@
 
 use gpucxx_ir::{
     CodeReloc, CodegenFuncMeta, CodegenResult, IrFuncHeader, IrInst, IrModule, IrOp, RelocKind,
-    TargetAbi,
+    SymbolLinkage, TargetAbi,
 };
 use std::collections::HashMap;
 
@@ -275,9 +275,9 @@ impl RegAlloc {
                 }
             }
             match inst.op {
-                0 | 20 | 21 => {}
+                0 | 20 | 21 | 46 => {}
                 1 => bump(&mut reg_uses, &mut reg_score, inst.dst, w),
-                2 | 13 | 29 | 31 | 37 | 38 => {
+                2 | 13 | 29 | 31 | 37 | 38 | 47 => {
                     bump(&mut reg_uses, &mut reg_score, inst.dst, w);
                     bump(&mut reg_uses, &mut reg_score, inst.lhs, w);
                 }
@@ -285,7 +285,14 @@ impl RegAlloc {
                     bump(&mut reg_uses, &mut reg_score, inst.lhs, w);
                     bump(&mut reg_uses, &mut reg_score, inst.rhs, w);
                 }
-                3..=12 | 14..=19 | 27 | 28 | 33..=36 | 39 => {
+                3..=12 | 14..=19 | 27 | 28 | 33..=36 | 39 | 44 => {
+                    bump(&mut reg_uses, &mut reg_score, inst.dst, w);
+                    bump(&mut reg_uses, &mut reg_score, inst.lhs, w);
+                    bump(&mut reg_uses, &mut reg_score, inst.rhs, w);
+                }
+                45 => {
+                    let desired = ((inst.imm >> 16) & 0xFFFF) as u16;
+                    bump(&mut reg_uses, &mut reg_score, desired, w);
                     bump(&mut reg_uses, &mut reg_score, inst.dst, w);
                     bump(&mut reg_uses, &mut reg_score, inst.lhs, w);
                     bump(&mut reg_uses, &mut reg_score, inst.rhs, w);
@@ -531,15 +538,24 @@ pub fn optimize_ir_module(module: &mut IrModule) {
 
         let mut max_reg = func.reg_count as usize;
         for inst in src_slice {
-            if inst.op == IrOp::StackAddr as u16
+            if inst.op == IrOp::Fence as u16 {
+                continue;
+            } else if inst.op == IrOp::StackAddr as u16
                 || inst.op == IrOp::CallExtern as u16
                 || inst.op == IrOp::GlobalAddr as u16
             {
                 max_reg = max_reg.max(inst.dst as usize + 1);
-            } else if inst.op == IrOp::CallIndirect as u16 {
+            } else if inst.op == IrOp::CallIndirect as u16 || inst.op == IrOp::FSqrt64 as u16 {
                 max_reg = max_reg
                     .max(inst.dst as usize + 1)
                     .max(inst.lhs as usize + 1);
+            } else if inst.op == IrOp::AtomicCmpXchg as u16 {
+                let desired = ((inst.imm >> 16) & 0xFFFF) as usize;
+                max_reg = max_reg
+                    .max(inst.dst as usize + 1)
+                    .max(inst.lhs as usize + 1)
+                    .max(inst.rhs as usize + 1)
+                    .max(desired + 1);
             } else {
                 max_reg = max_reg
                     .max(inst.dst as usize + 1)
@@ -613,7 +629,8 @@ pub fn optimize_ir_module(module: &mut IrModule) {
                     || x == IrOp::Load32 as u16
                     || x == IrOp::I64ToF64 as u16
                     || x == IrOp::F64ToI64 as u16
-                    || x == IrOp::CallIndirect as u16 =>
+                    || x == IrOp::CallIndirect as u16
+                    || x == IrOp::FSqrt64 as u16 =>
                 {
                     inst.lhs = resolve_copy(inst.lhs, &copy_of);
                 }
@@ -623,10 +640,17 @@ pub fn optimize_ir_module(module: &mut IrModule) {
                     || x == IrOp::Store8 as u16
                     || x == IrOp::Store32 as u16
                     || (x >= IrOp::FAdd64 as u16 && x <= IrOp::FDiv64 as u16)
-                    || x == IrOp::FCmpLt64 as u16 =>
+                    || x == IrOp::FCmpLt64 as u16
+                    || x == IrOp::AtomicRmw as u16 =>
                 {
                     inst.lhs = resolve_copy(inst.lhs, &copy_of);
                     inst.rhs = resolve_copy(inst.rhs, &copy_of);
+                }
+                x if x == IrOp::AtomicCmpXchg as u16 => {
+                    inst.lhs = resolve_copy(inst.lhs, &copy_of);
+                    inst.rhs = resolve_copy(inst.rhs, &copy_of);
+                    let desired = resolve_copy(((inst.imm >> 16) & 0xFFFF) as u16, &copy_of);
+                    inst.imm = (inst.imm & !(0xFFFFi64 << 16)) | ((desired as i64) << 16);
                 }
                 x if x == IrOp::Store64 as u16 => {
                     inst.lhs = resolve_copy(inst.lhs, &copy_of);
@@ -645,6 +669,9 @@ pub fn optimize_ir_module(module: &mut IrModule) {
                 || op == IrOp::Store64 as u16
                 || op == IrOp::Store8 as u16
                 || op == IrOp::Store32 as u16
+                || op == IrOp::AtomicRmw as u16
+                || op == IrOp::AtomicCmpXchg as u16
+                || op == IrOp::Fence as u16
             {
                 reset_block(&mut const_val, &mut copy_of);
                 func_insts.push(inst);
@@ -843,7 +870,8 @@ pub fn optimize_ir_module(module: &mut IrModule) {
                         || x == IrOp::Call as u16
                         || x == IrOp::StackAddr as u16
                         || x == IrOp::CallExtern as u16
-                        || x == IrOp::GlobalAddr as u16 => {}
+                        || x == IrOp::GlobalAddr as u16
+                        || x == IrOp::Fence as u16 => {}
                     x if x == IrOp::Copy as u16
                         || x == IrOp::Neg as u16
                         || x == IrOp::BrIfZero as u16
@@ -853,7 +881,8 @@ pub fn optimize_ir_module(module: &mut IrModule) {
                         || x == IrOp::Load32 as u16
                         || x == IrOp::I64ToF64 as u16
                         || x == IrOp::F64ToI64 as u16
-                        || x == IrOp::CallIndirect as u16 =>
+                        || x == IrOp::CallIndirect as u16
+                        || x == IrOp::FSqrt64 as u16 =>
                     {
                         if (inst.lhs as usize) < use_count.len() {
                             use_count[inst.lhs as usize] =
@@ -866,7 +895,8 @@ pub fn optimize_ir_module(module: &mut IrModule) {
                         || x == IrOp::Store8 as u16
                         || x == IrOp::Store32 as u16
                         || (x >= IrOp::FAdd64 as u16 && x <= IrOp::FDiv64 as u16)
-                        || x == IrOp::FCmpLt64 as u16 =>
+                        || x == IrOp::FCmpLt64 as u16
+                        || x == IrOp::AtomicRmw as u16 =>
                     {
                         if (inst.lhs as usize) < use_count.len() {
                             use_count[inst.lhs as usize] =
@@ -875,6 +905,20 @@ pub fn optimize_ir_module(module: &mut IrModule) {
                         if (inst.rhs as usize) < use_count.len() {
                             use_count[inst.rhs as usize] =
                                 use_count[inst.rhs as usize].saturating_add(1);
+                        }
+                    }
+                    x if x == IrOp::AtomicCmpXchg as u16 => {
+                        if (inst.lhs as usize) < use_count.len() {
+                            use_count[inst.lhs as usize] =
+                                use_count[inst.lhs as usize].saturating_add(1);
+                        }
+                        if (inst.rhs as usize) < use_count.len() {
+                            use_count[inst.rhs as usize] =
+                                use_count[inst.rhs as usize].saturating_add(1);
+                        }
+                        let desired = ((inst.imm >> 16) & 0xFFFF) as usize;
+                        if desired < use_count.len() {
+                            use_count[desired] = use_count[desired].saturating_add(1);
                         }
                     }
                     x if x == IrOp::Store64 as u16 => {
@@ -906,6 +950,7 @@ pub fn optimize_ir_module(module: &mut IrModule) {
                         || x == IrOp::Mul as u16
                         || (x >= IrOp::BitAnd as u16 && x <= IrOp::CmpGe as u16)
                         || (x >= IrOp::FAdd64 as u16 && x <= IrOp::FCmpLt64 as u16)
+                        || x == IrOp::FSqrt64 as u16
                 );
                 if is_pure
                     && (inst.dst as usize) < use_count.len()
@@ -1109,6 +1154,107 @@ fn emit_function_x86_64_full(
             x if x == IrOp::CallIndirect as u16 => {
                 ra.emit_load(&mut out, 10, inst.lhs, &mut rax_vreg); // r10
                 out.extend_from_slice(&[0x41, 0xFF, 0xD2]); // call r10
+                ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
+            }
+            x if x == IrOp::AtomicRmw as u16 => {
+                let width = (inst.imm & 0xFF) as u8;
+                let subop = ((inst.imm >> 8) & 0xFF) as u8;
+                if !(width == 1 || width == 4 || width == 8) || subop > 5 {
+                    return Err(format!("invalid AtomicRmw imm {:#x}", inst.imm));
+                }
+                if subop <= 2 {
+                    ra.emit_load(&mut out, 1, inst.lhs, &mut rax_vreg); // rcx = ptr
+                    ra.emit_load(&mut out, 0, inst.rhs, &mut rax_vreg); // rax = operand
+                    if subop == 1 {
+                        out.extend_from_slice(&[0x48, 0xF7, 0xD8]); // neg rax
+                    }
+                    if subop <= 1 {
+                        match width {
+                            8 => out.extend_from_slice(&[0xF0, 0x48, 0x0F, 0xC1, 0x01]), // lock xadd [rcx], rax
+                            4 => out.extend_from_slice(&[0xF0, 0x0F, 0xC1, 0x01]),       // lock xadd [rcx], eax
+                            _ => out.extend_from_slice(&[
+                                0xF0, 0x0F, 0xC0, 0x01, // lock xadd [rcx], al
+                                0x0F, 0xB6, 0xC0,       // movzx eax, al
+                            ]),
+                        }
+                    } else {
+                        match width {
+                            8 => out.extend_from_slice(&[0x48, 0x87, 0x01]), // xchg [rcx], rax
+                            4 => out.extend_from_slice(&[0x87, 0x01]),       // xchg [rcx], eax
+                            _ => out.extend_from_slice(&[
+                                0x86, 0x01,       // xchg [rcx], al
+                                0x0F, 0xB6, 0xC0, // movzx eax, al
+                            ]),
+                        }
+                    }
+                } else {
+                    let alu_op: u8 = match subop {
+                        3 => 0x21, // and rdx, rax
+                        4 => 0x09, // or  rdx, rax
+                        _ => 0x31, // xor rdx, rax
+                    };
+                    ra.emit_load(&mut out, 1, inst.lhs, &mut rax_vreg); // rcx = ptr
+                    ra.emit_load(&mut out, 2, inst.rhs, &mut rax_vreg); // rdx = operand
+                    out.extend_from_slice(&[0x66, 0x48, 0x0F, 0x6E, 0xC2]); // movq xmm0, rdx
+                    match width {
+                        8 => out.extend_from_slice(&[0x48, 0x8B, 0x01]), // mov rax, [rcx]
+                        4 => out.extend_from_slice(&[0x8B, 0x01]),       // mov eax, [rcx]
+                        _ => out.extend_from_slice(&[0x0F, 0xB6, 0x01]), // movzx eax, byte ptr [rcx]
+                    }
+                    let loop_top = out.len();
+                    out.extend_from_slice(&[
+                        0x66, 0x48, 0x0F, 0x7E, 0xC2, // movq rdx, xmm0
+                        0x48, alu_op, 0xC2,           // {and,or,xor} rdx, rax
+                    ]);
+                    out.push(0xF0);
+                    if width == 8 {
+                        out.push(0x48);
+                    }
+                    out.extend_from_slice(&[0x0F, if width == 1 { 0xB0 } else { 0xB1 }, 0x11]);
+                    out.push(0x75); // jnz loop_top
+                    let rel8 = ((loop_top as i32) - ((out.len() as i32) + 1)) as i8 as u8;
+                    out.push(rel8);
+                    if width == 1 {
+                        out.extend_from_slice(&[0x0F, 0xB6, 0xC0]); // movzx eax, al
+                    }
+                }
+                ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
+            }
+            x if x == IrOp::AtomicCmpXchg as u16 => {
+                let width = (inst.imm & 0xFF) as u8;
+                let want_flag = ((inst.imm >> 8) & 1) != 0;
+                let desired = ((inst.imm >> 16) & 0xFFFF) as u16;
+                if !(width == 1 || width == 4 || width == 8) {
+                    return Err(format!("invalid AtomicCmpXchg width {width}"));
+                }
+                ra.emit_load(&mut out, 1, inst.lhs, &mut rax_vreg); // rcx = ptr
+                ra.emit_load(&mut out, 2, desired, &mut rax_vreg);  // rdx = desired
+                ra.emit_load(&mut out, 0, inst.rhs, &mut rax_vreg); // rax = expected
+                out.push(0xF0);
+                if width == 8 {
+                    out.push(0x48);
+                }
+                out.extend_from_slice(&[0x0F, if width == 1 { 0xB0 } else { 0xB1 }, 0x11]);
+                if want_flag {
+                    out.extend_from_slice(&[0x0F, 0x94, 0xC0, 0x0F, 0xB6, 0xC0]); // sete al; movzx eax, al
+                } else if width == 1 {
+                    out.extend_from_slice(&[0x0F, 0xB6, 0xC0]); // movzx eax, al
+                } else if width == 4 {
+                    out.extend_from_slice(&[0x89, 0xC0]); // mov eax, eax
+                }
+                ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
+            }
+            x if x == IrOp::Fence as u16 => {
+                out.extend_from_slice(&[0x0F, 0xAE, 0xF0]); // mfence
+                rax_vreg = -1;
+            }
+            x if x == IrOp::FSqrt64 as u16 => {
+                ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
+                out.extend_from_slice(&[
+                    0x66, 0x48, 0x0F, 0x6E, 0xC0, // movq xmm0, rax
+                    0xF2, 0x0F, 0x51, 0xC0,       // sqrtsd xmm0, xmm0
+                    0x66, 0x48, 0x0F, 0x7E, 0xC0, // movq rax, xmm0
+                ]);
                 ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
             }
             x if x == IrOp::Load64 as u16 => {
@@ -1609,6 +1755,7 @@ pub fn codegen_module_cpu(module: &IrModule, abi: TargetAbi) -> Result<CodegenRe
     Ok(CodegenResult {
         abi,
         func_names: module.func_names.clone(),
+        func_linkages: module.func_linkages.clone(),
         metas,
         code,
         extern_symbols: module.extern_symbols.clone(),
@@ -1617,20 +1764,96 @@ pub fn codegen_module_cpu(module: &IrModule, abi: TargetAbi) -> Result<CodegenRe
     })
 }
 
-/// Write a valid relocatable Windows x64 COFF `.obj` file with `.text`,
-/// optional `.rdata` constant data section, `.text` relocations (`IMAGE_REL_AMD64_REL32`),
-/// symbol table, and string table.
-pub fn write_coff_x64(res: &CodegenResult) -> Vec<u8> {
-    let has_rdata = !res.data_symbols.is_empty();
-    let num_sections: u16 = if has_rdata { 2 } else { 1 };
+#[inline]
+fn res_func_linkage(res: &CodegenResult, idx: usize) -> SymbolLinkage {
+    res.func_linkages
+        .get(idx)
+        .copied()
+        .unwrap_or(SymbolLinkage::External)
+}
 
-    // Pack .rdata section with per-symbol alignment
+#[inline]
+fn coff_align_flag(align: u32) -> u32 {
+    if align <= 16 {
+        0x0050_0000 // IMAGE_SCN_ALIGN_16BYTES
+    } else if align <= 32 {
+        0x0060_0000 // IMAGE_SCN_ALIGN_32BYTES
+    } else if align <= 64 {
+        0x0070_0000 // IMAGE_SCN_ALIGN_64BYTES
+    } else if align <= 128 {
+        0x0080_0000 // IMAGE_SCN_ALIGN_128BYTES
+    } else if align <= 256 {
+        0x0090_0000 // IMAGE_SCN_ALIGN_256BYTES
+    } else if align <= 512 {
+        0x00A0_0000 // IMAGE_SCN_ALIGN_512BYTES
+    } else if align <= 1024 {
+        0x00B0_0000 // IMAGE_SCN_ALIGN_1024BYTES
+    } else if align <= 2048 {
+        0x00C0_0000 // IMAGE_SCN_ALIGN_2048BYTES
+    } else if align <= 4096 {
+        0x00D0_0000 // IMAGE_SCN_ALIGN_4096BYTES
+    } else {
+        0x00E0_0000 // IMAGE_SCN_ALIGN_8192BYTES
+    }
+}
+
+/// Write a valid relocatable Windows x64 COFF `.obj` file with `.text`,
+/// optional `.rdata` constant data section, optional `.data` writable data section,
+/// per-symbol `IMAGE_SCN_LNK_COMDAT` (`IMAGE_COMDAT_SELECT_ANY`) `.text`/`.rdata`/`.data`
+/// sections for `SymbolLinkage::WeakOdr`, `.text` relocations (`IMAGE_REL_AMD64_REL32`),
+/// symbol table (with Aux Format 5 section definitions), and string table.
+pub fn write_coff_x64(res: &CodegenResult) -> Vec<u8> {
+    let potential_comdat_funcs = (0..res.func_names.len())
+        .filter(|&i| res_func_linkage(res, i) == SymbolLinkage::WeakOdr)
+        .count();
+    let potential_comdat_data = res
+        .data_symbols
+        .iter()
+        .filter(|d| d.linkage == SymbolLinkage::WeakOdr)
+        .count();
+    let use_comdat = 3usize
+        .saturating_add(potential_comdat_funcs)
+        .saturating_add(potential_comdat_data)
+        <= 32_000;
+
+    // Pack non-COMDAT .rdata and .data sections with per-symbol alignment, and collect COMDAT data.
     let mut rdata_buf: Vec<u8> = Vec::new();
-    let mut rdata_offsets: HashMap<&str, u32> = HashMap::new();
+    let mut rdata_offsets: HashMap<&str, (u32, SymbolLinkage)> = HashMap::new();
     let mut rdata_max_align: u32 = 16;
-    if has_rdata {
-        for ds in &res.data_symbols {
-            let align = ds.align.max(1) as usize;
+    let mut has_rdata = false;
+
+    let mut data_buf: Vec<u8> = Vec::new();
+    let mut data_offsets: HashMap<&str, (u32, SymbolLinkage)> = HashMap::new();
+    let mut data_max_align: u32 = 16;
+    let mut has_data = false;
+
+    let mut comdat_data_indices: Vec<usize> = Vec::new();
+
+    for (di, ds) in res.data_symbols.iter().enumerate() {
+        if use_comdat && ds.linkage == SymbolLinkage::WeakOdr {
+            comdat_data_indices.push(di);
+            continue;
+        }
+        let eff_linkage = if ds.linkage == SymbolLinkage::Internal {
+            SymbolLinkage::Internal
+        } else {
+            SymbolLinkage::External
+        };
+        let align = ds.align.max(1) as usize;
+        if ds.writable {
+            has_data = true;
+            if ds.align > data_max_align {
+                data_max_align = ds.align;
+            }
+            let rem = data_buf.len() % align;
+            if rem != 0 {
+                data_buf.resize(data_buf.len() + (align - rem), 0);
+            }
+            let off = data_buf.len() as u32;
+            data_offsets.insert(ds.name.as_str(), (off, eff_linkage));
+            data_buf.extend_from_slice(&ds.bytes);
+        } else {
+            has_rdata = true;
             if ds.align > rdata_max_align {
                 rdata_max_align = ds.align;
             }
@@ -1639,13 +1862,90 @@ pub fn write_coff_x64(res: &CodegenResult) -> Vec<u8> {
                 rdata_buf.resize(rdata_buf.len() + (align - rem), 0);
             }
             let off = rdata_buf.len() as u32;
-            rdata_offsets.insert(ds.name.as_str(), off);
+            rdata_offsets.insert(ds.name.as_str(), (off, eff_linkage));
             rdata_buf.extend_from_slice(&ds.bytes);
         }
     }
 
+    let comdat_func_indices: Vec<usize> = if use_comdat {
+        (0..res.func_names.len())
+            .filter(|&i| res_func_linkage(res, i) == SymbolLinkage::WeakOdr)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    // Assign 1-based COFF section numbers:
+    // [1] main .text
+    // [opt] non-COMDAT .rdata
+    // [opt] non-COMDAT .data
+    // [opt...] COMDAT .text per WeakOdr function
+    // [opt...] COMDAT .rdata/.data per WeakOdr DataSymbol
+    let mut next_sec: u16 = 2;
+    let rdata_sec_num: Option<i16> = if has_rdata {
+        let s = next_sec as i16;
+        next_sec += 1;
+        Some(s)
+    } else {
+        None
+    };
+    let data_sec_num: Option<i16> = if has_data {
+        let s = next_sec as i16;
+        next_sec += 1;
+        Some(s)
+    } else {
+        None
+    };
+    let mut comdat_func_sec_nums: Vec<i16> = Vec::with_capacity(comdat_func_indices.len());
+    for _ in &comdat_func_indices {
+        comdat_func_sec_nums.push(next_sec as i16);
+        next_sec += 1;
+    }
+    let mut comdat_data_sec_nums: Vec<i16> = Vec::with_capacity(comdat_data_indices.len());
+    for _ in &comdat_data_indices {
+        comdat_data_sec_nums.push(next_sec as i16);
+        next_sec += 1;
+    }
+    let num_sections: u16 = next_sec - 1;
+
+    // Partition valid relocations between main .text (Section 1) and COMDAT .text sections.
+    // Sorted `(start, end, comdat_slot)` table allows binary-searching each relocation's owner.
+    let mut comdat_spans: Vec<(u32, u32, usize)> = comdat_func_indices
+        .iter()
+        .enumerate()
+        .map(|(slot, &fi)| {
+            let m = res.metas[fi];
+            (m.code_offset, m.code_offset.saturating_add(m.code_len), slot)
+        })
+        .collect();
+    comdat_spans.sort_unstable_by_key(|&(s, _, _)| s);
+
+    let mut main_raw_relocs: Vec<(u32, usize)> = Vec::new();
+    let mut comdat_raw_relocs: Vec<Vec<(u32, usize)>> =
+        vec![Vec::new(); comdat_func_indices.len()];
+
+    for r in &res.relocs {
+        let sym_pos = r.symbol_idx as usize;
+        if sym_pos >= res.extern_symbols.len() {
+            continue;
+        }
+        let pp = comdat_spans.partition_point(|&(s, _, _)| s <= r.code_offset);
+        if pp > 0 && r.code_offset < comdat_spans[pp - 1].1 {
+            let (base_off, _, slot) = comdat_spans[pp - 1];
+            comdat_raw_relocs[slot].push((r.code_offset - base_off, sym_pos));
+        } else {
+            main_raw_relocs.push((r.code_offset, sym_pos));
+        }
+    }
+
     let mut str_table = vec![0u8; 4]; // length placeholder
-    let mut syms: Vec<u8> = Vec::with_capacity((res.func_names.len() + res.extern_symbols.len()) * 18);
+    let mut syms: Vec<u8> = Vec::with_capacity(
+        (res.func_names.len()
+            + res.extern_symbols.len()
+            + res.data_symbols.len()
+            + (comdat_func_indices.len() + comdat_data_indices.len()) * 2)
+            * 18,
+    );
     let mut sym_count: u32 = 0;
     let mut sym_map: HashMap<&str, u32> = HashMap::new();
 
@@ -1656,10 +1956,11 @@ pub fn write_coff_x64(res: &CodegenResult) -> Vec<u8> {
                     value: u32,
                     section_number: i16,
                     sym_type: u16,
-                    storage_class: u8|
+                    storage_class: u8,
+                    num_aux: u8|
      -> u32 {
         let idx = *sym_count;
-        *sym_count += 1;
+        *sym_count += 1 + (num_aux as u32);
         let mut sym = [0u8; 18];
         let nb = name.as_bytes();
         if nb.len() <= 8 {
@@ -1674,12 +1975,28 @@ pub fn write_coff_x64(res: &CodegenResult) -> Vec<u8> {
         sym[12..14].copy_from_slice(&section_number.to_le_bytes());
         sym[14..16].copy_from_slice(&sym_type.to_le_bytes());
         sym[16] = storage_class;
+        sym[17] = num_aux;
         syms.extend_from_slice(&sym);
         idx
     };
 
-    // 1. All defined functions in .text (SectionNumber = 1, Type = 0x20, EXTERNAL = 2)
+    let push_comdat_sec_aux = |syms: &mut Vec<u8>, sec_len: u32, nrelocs: usize| {
+        let mut aux = [0u8; 18];
+        let nrel_u16 = nrelocs.min(0xFFFF) as u16;
+        aux[0..4].copy_from_slice(&sec_len.to_le_bytes()); // Length
+        aux[4..6].copy_from_slice(&nrel_u16.to_le_bytes()); // NumberOfRelocations
+        // NumberOfLinenumbers (6..8) = 0, CheckSum (8..12) = 0, Number (12..14) = 0
+        aux[14] = 2u8; // Selection = IMAGE_COMDAT_SELECT_ANY (2)
+        syms.extend_from_slice(&aux);
+    };
+
+    // 1a. Strong / Internal functions in main .text (SectionNumber = 1, Type = 0x20)
     for (i, name) in res.func_names.iter().enumerate() {
+        let lk = res_func_linkage(res, i);
+        if use_comdat && lk == SymbolLinkage::WeakOdr {
+            continue;
+        }
+        let storage_class = if lk == SymbolLinkage::Internal { 3u8 } else { 2u8 };
         let idx = push_sym(
             &mut syms,
             &mut str_table,
@@ -1688,9 +2005,72 @@ pub fn write_coff_x64(res: &CodegenResult) -> Vec<u8> {
             res.metas[i].code_offset,
             1,
             0x20,
-            2,
+            storage_class,
+            0,
         );
         sym_map.insert(name.as_str(), idx);
+    }
+
+    // 1b. COMDAT WeakOdr functions: Section Definition Symbol + Aux Format 5 + External Leader Symbol
+    for (slot, &fi) in comdat_func_indices.iter().enumerate() {
+        let sec_num = comdat_func_sec_nums[slot];
+        let meta = res.metas[fi];
+        let name = res.func_names[fi].as_str();
+        let _ = push_sym(
+            &mut syms,
+            &mut str_table,
+            &mut sym_count,
+            ".text",
+            0,
+            sec_num,
+            0,
+            3, // IMAGE_SYM_CLASS_STATIC
+            1, // NumberOfAuxSymbols = 1 (Aux Format 5)
+        );
+        push_comdat_sec_aux(&mut syms, meta.code_len, comdat_raw_relocs[slot].len());
+        let leader_idx = push_sym(
+            &mut syms,
+            &mut str_table,
+            &mut sym_count,
+            name,
+            0, // Value = 0 within its dedicated COMDAT section
+            sec_num,
+            0x20, // DTYPE_FUNCTION
+            2,    // IMAGE_SYM_CLASS_EXTERNAL
+            0,
+        );
+        sym_map.insert(name, leader_idx);
+    }
+
+    // 1c. COMDAT WeakOdr DataSymbols (.rdata / .data): Section Definition Symbol + Aux Format 5 + Leader
+    for (slot, &di) in comdat_data_indices.iter().enumerate() {
+        let sec_num = comdat_data_sec_nums[slot];
+        let ds = &res.data_symbols[di];
+        let sec_name = if ds.writable { ".data" } else { ".rdata" };
+        let _ = push_sym(
+            &mut syms,
+            &mut str_table,
+            &mut sym_count,
+            sec_name,
+            0,
+            sec_num,
+            0,
+            3, // IMAGE_SYM_CLASS_STATIC
+            1, // NumberOfAuxSymbols = 1 (Aux Format 5)
+        );
+        push_comdat_sec_aux(&mut syms, ds.bytes.len() as u32, 0);
+        let leader_idx = push_sym(
+            &mut syms,
+            &mut str_table,
+            &mut sym_count,
+            ds.name.as_str(),
+            0,
+            sec_num,
+            0,
+            2, // IMAGE_SYM_CLASS_EXTERNAL
+            0,
+        );
+        sym_map.insert(ds.name.as_str(), leader_idx);
     }
 
     // 2. Symbols referenced by CallExtern / GlobalAddr
@@ -1698,79 +2078,163 @@ pub fn write_coff_x64(res: &CodegenResult) -> Vec<u8> {
     for name in &res.extern_symbols {
         if let Some(&existing) = sym_map.get(name.as_str()) {
             extern_sym_indices.push(existing);
-        } else if let Some(&off) = rdata_offsets.get(name.as_str()) {
-            // Module-local .rdata symbol (SectionNumber = 2, STATIC = 3)
-            let idx = push_sym(&mut syms, &mut str_table, &mut sym_count, name, off, 2, 0, 3);
+        } else if let (Some(sec_num), Some(&(off, lk))) =
+            (rdata_sec_num, rdata_offsets.get(name.as_str()))
+        {
+            let sc = if lk == SymbolLinkage::Internal { 3u8 } else { 2u8 };
+            let idx = push_sym(&mut syms, &mut str_table, &mut sym_count, name, off, sec_num, 0, sc, 0);
+            sym_map.insert(name.as_str(), idx);
+            extern_sym_indices.push(idx);
+        } else if let (Some(sec_num), Some(&(off, lk))) =
+            (data_sec_num, data_offsets.get(name.as_str()))
+        {
+            let sc = if lk == SymbolLinkage::Internal { 3u8 } else { 2u8 };
+            let idx = push_sym(&mut syms, &mut str_table, &mut sym_count, name, off, sec_num, 0, sc, 0);
             sym_map.insert(name.as_str(), idx);
             extern_sym_indices.push(idx);
         } else {
             // Undefined external symbol (SectionNumber = 0, EXTERNAL = 2)
-            let idx = push_sym(&mut syms, &mut str_table, &mut sym_count, name, 0, 0, 0, 2);
+            let idx = push_sym(&mut syms, &mut str_table, &mut sym_count, name, 0, 0, 0, 2, 0);
             sym_map.insert(name.as_str(), idx);
             extern_sym_indices.push(idx);
+        }
+    }
+
+    // 3. Emit any remaining non-COMDAT defined DataSymbols not already referenced in extern_symbols
+    for ds in &res.data_symbols {
+        if sym_map.contains_key(ds.name.as_str()) {
+            continue;
+        }
+        if let (Some(sec_num), Some(&(off, lk))) =
+            (rdata_sec_num, rdata_offsets.get(ds.name.as_str()))
+        {
+            let sc = if lk == SymbolLinkage::Internal { 3u8 } else { 2u8 };
+            let idx = push_sym(
+                &mut syms,
+                &mut str_table,
+                &mut sym_count,
+                ds.name.as_str(),
+                off,
+                sec_num,
+                0,
+                sc,
+                0,
+            );
+            sym_map.insert(ds.name.as_str(), idx);
+        } else if let (Some(sec_num), Some(&(off, lk))) =
+            (data_sec_num, data_offsets.get(ds.name.as_str()))
+        {
+            let sc = if lk == SymbolLinkage::Internal { 3u8 } else { 2u8 };
+            let idx = push_sym(
+                &mut syms,
+                &mut str_table,
+                &mut sym_count,
+                ds.name.as_str(),
+                off,
+                sec_num,
+                0,
+                sc,
+                0,
+            );
+            sym_map.insert(ds.name.as_str(), idx);
         }
     }
 
     let st_len = str_table.len() as u32;
     str_table[0..4].copy_from_slice(&st_len.to_le_bytes());
 
-    // Build .text relocations (10 bytes each: IMAGE_RELOCATION)
-    let mut reloc_entries: Vec<(u32, u32, u16)> = Vec::with_capacity(res.relocs.len());
-    for r in &res.relocs {
-        if let Some(&sym_idx) = extern_sym_indices.get(r.symbol_idx as usize) {
-            // IMAGE_REL_AMD64_REL32 (0x0004) handles both CallRel32 and RipRel32
-            reloc_entries.push((r.code_offset, sym_idx, 0x0004u16));
-        }
-    }
-    let reloc_ovfl = reloc_entries.len() > 0xFFFF;
-    let total_reloc_records = if reloc_ovfl {
-        reloc_entries.len() + 1
-    } else {
-        reloc_entries.len()
+    // Build main .text and per-COMDAT .text relocation tables (10 bytes per IMAGE_RELOCATION)
+    let build_reloc_vec = |raw: &[(u32, usize)]| -> Vec<(u32, u32, u16)> {
+        raw.iter()
+            .map(|&(vaddr, sym_pos)| (vaddr, extern_sym_indices[sym_pos], 0x0004u16))
+            .collect()
     };
-    let reloc_bytes_len = (total_reloc_records * 10) as u32;
+    let main_relocs = build_reloc_vec(&main_raw_relocs);
+    let comdat_relocs: Vec<Vec<(u32, u32, u16)>> = comdat_raw_relocs
+        .iter()
+        .map(|raw| build_reloc_vec(raw))
+        .collect();
+
+    let reloc_byte_size = |n: usize| -> u32 {
+        let records = if n > 0xFFFF { n + 1 } else { n };
+        (records * 10) as u32
+    };
 
     let text_len = res.code.len() as u32;
     let rdata_len = rdata_buf.len() as u32;
+    let data_len = data_buf.len() as u32;
     let header_size = 20u32;
     let sec_hdr_size = 40u32 * (num_sections as u32);
     let text_raw_ptr = header_size + sec_hdr_size;
-    let text_reloc_ptr = if reloc_entries.is_empty() {
+
+    let mut cursor = text_raw_ptr + text_len;
+    let text_reloc_ptr = if main_relocs.is_empty() {
         0u32
     } else {
-        text_raw_ptr + text_len
-    };
-    let after_text_and_relocs = text_raw_ptr + text_len + reloc_bytes_len;
-    let rdata_raw_ptr = if has_rdata && rdata_len > 0 {
-        (after_text_and_relocs + 15) & !15
-    } else {
-        0u32
-    };
-    let sym_table_ptr = if has_rdata && rdata_len > 0 {
-        rdata_raw_ptr + rdata_len
-    } else {
-        after_text_and_relocs
+        let p = cursor;
+        cursor += reloc_byte_size(main_relocs.len());
+        p
     };
 
+    let mut comdat_func_reloc_ptrs: Vec<u32> = Vec::with_capacity(comdat_relocs.len());
+    for crels in &comdat_relocs {
+        if crels.is_empty() {
+            comdat_func_reloc_ptrs.push(0);
+        } else {
+            let p = cursor;
+            cursor += reloc_byte_size(crels.len());
+            comdat_func_reloc_ptrs.push(p);
+        }
+    }
+
+    let rdata_raw_ptr = if has_rdata && rdata_len > 0 {
+        cursor = (cursor + 15) & !15;
+        let p = cursor;
+        cursor += rdata_len;
+        p
+    } else {
+        0u32
+    };
+
+    let data_raw_ptr = if has_data && data_len > 0 {
+        cursor = (cursor + 15) & !15;
+        let p = cursor;
+        cursor += data_len;
+        p
+    } else {
+        0u32
+    };
+
+    let mut comdat_data_raw_ptrs: Vec<u32> = Vec::with_capacity(comdat_data_indices.len());
+    for &di in &comdat_data_indices {
+        let ds = &res.data_symbols[di];
+        if ds.bytes.is_empty() {
+            comdat_data_raw_ptrs.push(0);
+        } else {
+            let a = ds.align.clamp(16, 4096);
+            let rem = cursor % a;
+            if rem != 0 {
+                cursor += a - rem;
+            }
+            let p = cursor;
+            cursor += ds.bytes.len() as u32;
+            comdat_data_raw_ptrs.push(p);
+        }
+    }
+
+    let sym_table_ptr = cursor;
+
+    let main_reloc_ovfl = main_relocs.len() > 0xFFFF;
     let mut text_chars: u32 = 0x6050_0020; // CNT_CODE | ALIGN_16 | MEM_EXEC | MEM_READ
-    let text_num_relocs: u16 = if reloc_ovfl {
+    let text_num_relocs: u16 = if main_reloc_ovfl {
         text_chars |= 0x0100_0000; // IMAGE_SCN_LNK_NRELOC_OVFL
         0xFFFF
     } else {
-        reloc_entries.len() as u16
+        main_relocs.len() as u16
     };
 
-    // .rdata characteristics: CNT_INITIALIZED_DATA | MEM_READ | ALIGN_N
-    let rdata_align_flag: u32 = if rdata_max_align <= 16 {
-        0x0050_0000 // ALIGN_16BYTES
-    } else if rdata_max_align <= 32 {
-        0x0060_0000 // ALIGN_32BYTES
-    } else if rdata_max_align <= 64 {
-        0x0070_0000 // ALIGN_64BYTES
-    } else {
-        0x0080_0000 // ALIGN_128BYTES
-    };
-    let rdata_chars: u32 = 0x4000_0040 | rdata_align_flag; // 0x4050_0040 for <= 16B align
+    let rdata_chars: u32 = 0x4000_0040 | coff_align_flag(rdata_max_align);
+    let data_chars: u32 = 0xC000_0040 | coff_align_flag(data_max_align);
 
     let mut out = Vec::with_capacity((sym_table_ptr as usize) + syms.len() + str_table.len());
     // COFF File Header (20 bytes)
@@ -1782,54 +2246,148 @@ pub fn write_coff_x64(res: &CodegenResult) -> Vec<u8> {
     out.extend_from_slice(&0u16.to_le_bytes()); // SizeOfOptionalHeader
     out.extend_from_slice(&0u16.to_le_bytes()); // Characteristics
 
-    // Section 1 Header: ".text" (40 bytes)
-    out.extend_from_slice(b".text\0\0\0");
-    out.extend_from_slice(&0u32.to_le_bytes()); // VirtualSize
-    out.extend_from_slice(&0u32.to_le_bytes()); // VirtualAddress
-    out.extend_from_slice(&text_len.to_le_bytes()); // SizeOfRawData
-    out.extend_from_slice(&text_raw_ptr.to_le_bytes());
-    out.extend_from_slice(&text_reloc_ptr.to_le_bytes()); // PointerToRelocations
-    out.extend_from_slice(&0u32.to_le_bytes()); // PointerToLinenumbers
-    out.extend_from_slice(&text_num_relocs.to_le_bytes()); // NumberOfRelocations
-    out.extend_from_slice(&0u16.to_le_bytes()); // NumberOfLinenumbers
-    out.extend_from_slice(&text_chars.to_le_bytes());
+    let push_coff_shdr = |buf: &mut Vec<u8>,
+                          name: &[u8; 8],
+                          raw_size: u32,
+                          raw_ptr: u32,
+                          reloc_ptr: u32,
+                          num_relocs: u16,
+                          chars: u32| {
+        buf.extend_from_slice(name);
+        buf.extend_from_slice(&0u32.to_le_bytes()); // VirtualSize
+        buf.extend_from_slice(&0u32.to_le_bytes()); // VirtualAddress
+        buf.extend_from_slice(&raw_size.to_le_bytes()); // SizeOfRawData
+        buf.extend_from_slice(&raw_ptr.to_le_bytes()); // PointerToRawData
+        buf.extend_from_slice(&reloc_ptr.to_le_bytes()); // PointerToRelocations
+        buf.extend_from_slice(&0u32.to_le_bytes()); // PointerToLinenumbers
+        buf.extend_from_slice(&num_relocs.to_le_bytes()); // NumberOfRelocations
+        buf.extend_from_slice(&0u16.to_le_bytes()); // NumberOfLinenumbers
+        buf.extend_from_slice(&chars.to_le_bytes()); // Characteristics
+    };
 
-    // Section 2 Header (optional): ".rdata" (40 bytes)
+    // Section 1 Header: main ".text"
+    push_coff_shdr(
+        &mut out,
+        b".text\0\0\0",
+        text_len,
+        text_raw_ptr,
+        text_reloc_ptr,
+        text_num_relocs,
+        text_chars,
+    );
+
+    // Optional non-COMDAT ".rdata"
     if has_rdata {
-        out.extend_from_slice(b".rdata\0\0");
-        out.extend_from_slice(&0u32.to_le_bytes()); // VirtualSize
-        out.extend_from_slice(&0u32.to_le_bytes()); // VirtualAddress
-        out.extend_from_slice(&rdata_len.to_le_bytes()); // SizeOfRawData
-        out.extend_from_slice(&rdata_raw_ptr.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes()); // PointerToRelocations
-        out.extend_from_slice(&0u32.to_le_bytes()); // PointerToLinenumbers
-        out.extend_from_slice(&0u16.to_le_bytes()); // NumberOfRelocations
-        out.extend_from_slice(&0u16.to_le_bytes()); // NumberOfLinenumbers
-        out.extend_from_slice(&rdata_chars.to_le_bytes());
+        push_coff_shdr(&mut out, b".rdata\0\0", rdata_len, rdata_raw_ptr, 0, 0, rdata_chars);
+    }
+
+    // Optional non-COMDAT ".data"
+    if has_data {
+        push_coff_shdr(&mut out, b".data\0\0\0", data_len, data_raw_ptr, 0, 0, data_chars);
+    }
+
+    // COMDAT ".text" headers (pointing directly into each function's slice in res.code!)
+    for (slot, &fi) in comdat_func_indices.iter().enumerate() {
+        let meta = res.metas[fi];
+        let crels = &comdat_relocs[slot];
+        let ovfl = crels.len() > 0xFFFF;
+        let mut cchars: u32 = 0x6050_1020; // CNT_CODE | LNK_COMDAT | ALIGN_16 | MEM_EXEC | MEM_READ
+        let cnrel: u16 = if ovfl {
+            cchars |= 0x0100_0000;
+            0xFFFF
+        } else {
+            crels.len() as u16
+        };
+        let cptr = if meta.code_len > 0 {
+            text_raw_ptr + meta.code_offset
+        } else {
+            0
+        };
+        push_coff_shdr(
+            &mut out,
+            b".text\0\0\0",
+            meta.code_len,
+            cptr,
+            comdat_func_reloc_ptrs[slot],
+            cnrel,
+            cchars,
+        );
+    }
+
+    // COMDAT ".rdata" / ".data" headers
+    for (slot, &di) in comdat_data_indices.iter().enumerate() {
+        let ds = &res.data_symbols[di];
+        let sec_name: &[u8; 8] = if ds.writable { b".data\0\0\0" } else { b".rdata\0\0" };
+        let base_chars: u32 = if ds.writable {
+            0xC000_1040 // CNT_INITIALIZED_DATA | LNK_COMDAT | MEM_READ | MEM_WRITE
+        } else {
+            0x4000_1040 // CNT_INITIALIZED_DATA | LNK_COMDAT | MEM_READ
+        };
+        let chars = base_chars | coff_align_flag(ds.align);
+        push_coff_shdr(
+            &mut out,
+            sec_name,
+            ds.bytes.len() as u32,
+            comdat_data_raw_ptrs[slot],
+            0,
+            0,
+            chars,
+        );
     }
 
     // Raw .text payload
     out.extend_from_slice(&res.code);
 
-    // .text relocations
-    if reloc_ovfl {
-        let ovfl_count = (reloc_entries.len() + 1) as u32;
-        out.extend_from_slice(&ovfl_count.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-    }
-    for (vaddr, sym_idx, rtype) in reloc_entries {
-        out.extend_from_slice(&vaddr.to_le_bytes());
-        out.extend_from_slice(&sym_idx.to_le_bytes());
-        out.extend_from_slice(&rtype.to_le_bytes());
+    let emit_reloc_block = |buf: &mut Vec<u8>, rels: &[(u32, u32, u16)]| {
+        if rels.len() > 0xFFFF {
+            let ovfl_count = (rels.len() + 1) as u32;
+            buf.extend_from_slice(&ovfl_count.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+        }
+        for &(vaddr, sym_idx, rtype) in rels {
+            buf.extend_from_slice(&vaddr.to_le_bytes());
+            buf.extend_from_slice(&sym_idx.to_le_bytes());
+            buf.extend_from_slice(&rtype.to_le_bytes());
+        }
+    };
+
+    // Main .text relocations + COMDAT .text relocations
+    emit_reloc_block(&mut out, &main_relocs);
+    for crels in &comdat_relocs {
+        emit_reloc_block(&mut out, crels);
     }
 
-    // Raw .rdata payload (padded to rdata_raw_ptr)
+    // Raw non-COMDAT .rdata payload
     if has_rdata && rdata_len > 0 {
         while (out.len() as u32) < rdata_raw_ptr {
             out.push(0);
         }
         out.extend_from_slice(&rdata_buf);
+    }
+
+    // Raw non-COMDAT .data payload
+    if has_data && data_len > 0 {
+        while (out.len() as u32) < data_raw_ptr {
+            out.push(0);
+        }
+        out.extend_from_slice(&data_buf);
+    }
+
+    // Raw COMDAT .rdata / .data payloads
+    for (slot, &di) in comdat_data_indices.iter().enumerate() {
+        let ds = &res.data_symbols[di];
+        let raw_ptr = comdat_data_raw_ptrs[slot];
+        if !ds.bytes.is_empty() {
+            while (out.len() as u32) < raw_ptr {
+                out.push(0);
+            }
+            out.extend_from_slice(&ds.bytes);
+        }
+    }
+
+    while (out.len() as u32) < sym_table_ptr {
+        out.push(0);
     }
 
     // Symbol table + string table
@@ -1839,18 +2397,35 @@ pub fn write_coff_x64(res: &CodegenResult) -> Vec<u8> {
 }
 
 /// Write a valid relocatable Linux x86-64 ELF64 `.o` object file containing
-/// `.text`, optional `.rodata`, optional `.rela.text`, `.symtab`, `.strtab`,
-/// and `.shstrtab`.
+/// `.text`, optional `.rodata`, optional `.data`, optional `.rela.text`, `.symtab`
+/// (with `STB_LOCAL`, `STB_GLOBAL`, and `STB_WEAK`), `.strtab`, and `.shstrtab`.
 pub fn write_elf64_x86_64(res: &CodegenResult) -> Vec<u8> {
-    let has_rodata = !res.data_symbols.is_empty();
+    let has_rodata = res.data_symbols.iter().any(|d| !d.writable);
+    let has_data = res.data_symbols.iter().any(|d| d.writable);
 
-    // Pack .rodata with per-symbol alignment
+    // Pack .rodata and .data with per-symbol alignment
     let mut rodata_buf: Vec<u8> = Vec::new();
     let mut rodata_info: HashMap<&str, (u32, u64)> = HashMap::new(); // name -> (offset, size)
     let mut rodata_align: u64 = 16;
-    if has_rodata {
-        for ds in &res.data_symbols {
-            let align = ds.align.max(1) as usize;
+
+    let mut data_buf: Vec<u8> = Vec::new();
+    let mut data_info: HashMap<&str, (u32, u64)> = HashMap::new(); // name -> (offset, size)
+    let mut data_align: u64 = 16;
+
+    for ds in &res.data_symbols {
+        let align = ds.align.max(1) as usize;
+        if ds.writable {
+            if (align as u64) > data_align {
+                data_align = align as u64;
+            }
+            let rem = data_buf.len() % align;
+            if rem != 0 {
+                data_buf.resize(data_buf.len() + (align - rem), 0);
+            }
+            let off = data_buf.len() as u32;
+            data_info.insert(ds.name.as_str(), (off, ds.bytes.len() as u64));
+            data_buf.extend_from_slice(&ds.bytes);
+        } else {
             if (align as u64) > rodata_align {
                 rodata_align = align as u64;
             }
@@ -1867,9 +2442,16 @@ pub fn write_elf64_x86_64(res: &CodegenResult) -> Vec<u8> {
     let has_rela = !res.relocs.is_empty();
 
     // Assign section indices:
-    // [0] NULL, [1] .text, [optional .rodata], [optional .rela.text], .symtab, .strtab, .shstrtab
+    // [0] NULL, [1] .text, [optional .rodata], [optional .data], [optional .rela.text], .symtab, .strtab, .shstrtab
     let mut next_shndx: u16 = 2;
     let rodata_shndx: Option<u16> = if has_rodata {
+        let idx = next_shndx;
+        next_shndx += 1;
+        Some(idx)
+    } else {
+        None
+    };
+    let data_shndx: Option<u16> = if has_data {
         let idx = next_shndx;
         next_shndx += 1;
         Some(idx)
@@ -1899,6 +2481,13 @@ pub fn write_elf64_x86_64(res: &CodegenResult) -> Vec<u8> {
     } else {
         0
     };
+    let sh_data_name = if has_data {
+        let off = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".data\0");
+        off
+    } else {
+        0
+    };
     let sh_rela_name = if has_rela {
         let off = shstrtab.len() as u32;
         shstrtab.extend_from_slice(b".rela.text\0");
@@ -1914,10 +2503,12 @@ pub fn write_elf64_x86_64(res: &CodegenResult) -> Vec<u8> {
     shstrtab.extend_from_slice(b".shstrtab\0");
 
     // Symbol string table (.strtab) + Symbol table (.symtab)
-    // ELF64 invariant: ALL STB_LOCAL symbols MUST precede ALL STB_GLOBAL symbols,
-    // and .symtab sh_info = index of first STB_GLOBAL symbol.
+    // ELF64 invariant: ALL STB_LOCAL (0 << 4) symbols MUST precede ALL STB_GLOBAL/STB_WEAK symbols,
+    // and .symtab sh_info = index of first non-local symbol (`first_global_sym`).
     let mut strtab = vec![0u8];
-    let mut symtab = Vec::with_capacity((res.func_names.len() + res.extern_symbols.len() + 1) * 24);
+    let mut symtab = Vec::with_capacity(
+        (res.func_names.len() + res.data_symbols.len() + res.extern_symbols.len() + 1) * 24,
+    );
     let mut sym_count: u32 = 1; // Symbol 0 = STN_UNDEF
     symtab.extend_from_slice(&[0u8; 24]);
 
@@ -1952,47 +2543,98 @@ pub fn write_elf64_x86_64(res: &CodegenResult) -> Vec<u8> {
         idx
     };
 
-    // 1. STB_LOCAL symbols: module-local .rodata symbols referenced by extern_symbols
-    if let Some(ro_idx) = rodata_shndx {
-        for name in &res.extern_symbols {
-            if !sym_map.contains_key(name.as_str())
-                && !func_name_set.contains_key(name.as_str())
-            {
-                if let Some(&(off, sz)) = rodata_info.get(name.as_str()) {
-                    // STB_LOCAL (0 << 4) | STT_OBJECT (1)
-                    let idx = push_elf_sym(
-                        &mut symtab,
-                        &mut strtab,
-                        &mut sym_count,
-                        name,
-                        1u8,
-                        ro_idx,
-                        off as u64,
-                        sz,
-                    );
-                    sym_map.insert(name.as_str(), idx);
-                }
+    // 1a. STB_LOCAL functions (`SymbolLinkage::Internal` -> STB_LOCAL (0 << 4) | STT_FUNC (2))
+    for (i, name) in res.func_names.iter().enumerate() {
+        if res_func_linkage(res, i) == SymbolLinkage::Internal {
+            let meta = res.metas[i];
+            let idx = push_elf_sym(
+                &mut symtab,
+                &mut strtab,
+                &mut sym_count,
+                name,
+                2u8, // (0 << 4) | STT_FUNC
+                1u16,
+                meta.code_offset as u64,
+                meta.code_len as u64,
+            );
+            sym_map.insert(name.as_str(), idx);
+        }
+    }
+
+    // 1b. STB_LOCAL data symbols (`SymbolLinkage::Internal` -> STB_LOCAL (0 << 4) | STT_OBJECT (1))
+    for ds in &res.data_symbols {
+        if ds.linkage == SymbolLinkage::Internal
+            && !sym_map.contains_key(ds.name.as_str())
+            && !func_name_set.contains_key(ds.name.as_str())
+        {
+            let loc = if ds.writable {
+                data_shndx.zip(data_info.get(ds.name.as_str()).copied())
+            } else {
+                rodata_shndx.zip(rodata_info.get(ds.name.as_str()).copied())
+            };
+            if let Some((shndx, (off, sz))) = loc {
+                let idx = push_elf_sym(
+                    &mut symtab,
+                    &mut strtab,
+                    &mut sym_count,
+                    ds.name.as_str(),
+                    1u8, // (0 << 4) | STT_OBJECT
+                    shndx,
+                    off as u64,
+                    sz,
+                );
+                sym_map.insert(ds.name.as_str(), idx);
             }
         }
     }
 
     let first_global_sym = sym_count;
 
-    // 2. STB_GLOBAL defined .text function symbols
+    // 2a. STB_GLOBAL / STB_WEAK defined .text function symbols
     for (i, name) in res.func_names.iter().enumerate() {
+        let lk = res_func_linkage(res, i);
+        if lk == SymbolLinkage::Internal {
+            continue;
+        }
         let meta = res.metas[i];
-        // STB_GLOBAL (1 << 4) | STT_FUNC (2)
+        let bind: u8 = if lk == SymbolLinkage::WeakOdr { 2u8 } else { 1u8 };
         let idx = push_elf_sym(
             &mut symtab,
             &mut strtab,
             &mut sym_count,
             name,
-            (1u8 << 4) | 2u8,
+            (bind << 4) | 2u8,
             1u16,
             meta.code_offset as u64,
             meta.code_len as u64,
         );
         sym_map.insert(name.as_str(), idx);
+    }
+
+    // 2b. STB_GLOBAL / STB_WEAK defined .rodata / .data symbols
+    for ds in &res.data_symbols {
+        if ds.linkage == SymbolLinkage::Internal || sym_map.contains_key(ds.name.as_str()) {
+            continue;
+        }
+        let loc = if ds.writable {
+            data_shndx.zip(data_info.get(ds.name.as_str()).copied())
+        } else {
+            rodata_shndx.zip(rodata_info.get(ds.name.as_str()).copied())
+        };
+        if let Some((shndx, (off, sz))) = loc {
+            let bind: u8 = if ds.linkage == SymbolLinkage::WeakOdr { 2u8 } else { 1u8 };
+            let idx = push_elf_sym(
+                &mut symtab,
+                &mut strtab,
+                &mut sym_count,
+                ds.name.as_str(),
+                (bind << 4) | 1u8, // STT_OBJECT
+                shndx,
+                off as u64,
+                sz,
+            );
+            sym_map.insert(ds.name.as_str(), idx);
+        }
     }
 
     // 3. STB_GLOBAL undefined external symbols
@@ -2053,6 +2695,20 @@ pub fn write_elf64_x86_64(res: &CodegenResult) -> Vec<u8> {
     };
     let rodata_len = rodata_buf.len() as u64;
 
+    let data_off = if has_data {
+        let a = data_align.max(1);
+        let rem = cursor % a;
+        if rem != 0 {
+            cursor += a - rem;
+        }
+        let off = cursor;
+        cursor += data_buf.len() as u64;
+        off
+    } else {
+        0
+    };
+    let data_len = data_buf.len() as u64;
+
     let rela_off = if has_rela {
         cursor = (cursor + 7) & !7;
         let off = cursor;
@@ -2106,6 +2762,12 @@ pub fn write_elf64_x86_64(res: &CodegenResult) -> Vec<u8> {
             out.push(0);
         }
         out.extend_from_slice(&rodata_buf);
+    }
+    if has_data {
+        while (out.len() as u64) < data_off {
+            out.push(0);
+        }
+        out.extend_from_slice(&data_buf);
     }
     if has_rela {
         while (out.len() as u64) < rela_off {
@@ -2165,6 +2827,21 @@ pub fn write_elf64_x86_64(res: &CodegenResult) -> Vec<u8> {
             0,
         );
     }
+    // [optional] .data (SHT_PROGBITS = 1, SHF_ALLOC | SHF_WRITE = 3)
+    if has_data {
+        push_shdr(
+            &mut out,
+            sh_data_name,
+            1,
+            0x3,
+            data_off,
+            data_len,
+            0,
+            0,
+            data_align,
+            0,
+        );
+    }
     // [optional] .rela.text (SHT_RELA = 4, SHF_INFO_LINK = 0x40, link = symtab, info = .text)
     if has_rela {
         let _ = rela_shndx;
@@ -2203,7 +2880,9 @@ pub fn write_elf64_x86_64(res: &CodegenResult) -> Vec<u8> {
 }
 
 /// Execute a compiled x86-64 function directly in memory (Windows x64 JIT).
-/// Copies the entire module buffer so intra-module calls & recursion work seamlessly.
+/// Allocates `res.code` + `res.data_symbols` inside one RWX buffer and patches any
+/// intra-module `CallRel32` / `RipRel32` relocations targeting defined functions
+/// (including `WeakOdr` COMDAT functions) or module `DataSymbol`s (`.rdata` & `.data`).
 #[cfg(windows)]
 pub fn jit_exec_i64(res: &CodegenResult, fn_name: &str, args: &[i64]) -> Result<i64, String> {
     unsafe extern "system" {
@@ -2230,7 +2909,31 @@ pub fn jit_exec_i64(res: &CodegenResult, fn_name: &str, args: &[i64]) -> Result<
     if end > res.code.len() || res.code.is_empty() {
         return Err(format!("function '{fn_name}' code range out of bounds"));
     }
-    let alloc_sz = res.code.len().max(4096);
+
+    // Lay out `res.code` followed by aligned `res.data_symbols` in the same <2GiB RWX allocation.
+    let mut cursor = res.code.len();
+    let mut data_layout: Vec<(usize, usize)> = Vec::with_capacity(res.data_symbols.len());
+    let mut sym_targets: HashMap<&str, usize> = HashMap::new();
+    for (fi, name) in res.func_names.iter().enumerate() {
+        if let Some(fm) = res.metas.get(fi) {
+            if fm.status == 0 {
+                sym_targets.insert(name.as_str(), fm.code_offset as usize);
+            }
+        }
+    }
+    for (di, ds) in res.data_symbols.iter().enumerate() {
+        let align = (ds.align.clamp(1, 64) as usize).next_power_of_two();
+        let rem = cursor % align;
+        if rem != 0 {
+            cursor += align - rem;
+        }
+        let off = cursor;
+        sym_targets.entry(ds.name.as_str()).or_insert(off);
+        data_layout.push((di, off));
+        cursor += ds.bytes.len().max(1);
+    }
+
+    let alloc_sz = cursor.max(4096);
     unsafe {
         let mem = VirtualAlloc(
             core::ptr::null_mut(),
@@ -2242,6 +2945,34 @@ pub fn jit_exec_i64(res: &CodegenResult, fn_name: &str, args: &[i64]) -> Result<
             return Err("VirtualAlloc failed".into());
         }
         core::ptr::copy_nonoverlapping(res.code.as_ptr(), mem, res.code.len());
+        for &(di, off) in &data_layout {
+            let bytes = &res.data_symbols[di].bytes;
+            if !bytes.is_empty() {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), mem.add(off), bytes.len());
+            }
+        }
+        // Patch intra-module CallRel32 and RipRel32 relocations (`disp32 = target - (disp_pos + 4)`).
+        for r in &res.relocs {
+            let disp_pos = r.code_offset as usize;
+            if disp_pos.saturating_add(4) > res.code.len() {
+                continue;
+            }
+            let Some(sym_name) = res.extern_symbols.get(r.symbol_idx as usize) else {
+                continue;
+            };
+            let Some(&target_off) = sym_targets.get(sym_name.as_str()) else {
+                continue;
+            };
+            let rel = (target_off as i64) - ((disp_pos as i64) + 4);
+            if let Ok(disp32) = i32::try_from(rel) {
+                core::ptr::copy_nonoverlapping(
+                    disp32.to_le_bytes().as_ptr(),
+                    mem.add(disp_pos),
+                    4,
+                );
+            }
+        }
+
         let entry = mem.add(meta.code_offset as usize);
         let a = |i: usize| -> i64 { *args.get(i).unwrap_or(&0) };
         let ret = if args.len() <= 4 {
@@ -3042,6 +3773,8 @@ mod tests {
             name: ".str.wave5_tag".into(),
             align: 16,
             bytes: b"gpucxx-wave5\0".to_vec(),
+            writable: false,
+            linkage: SymbolLinkage::Internal,
         });
 
         let insts = vec![
@@ -3263,5 +3996,463 @@ int main() {
                 assert_eq!(norm, "TAG=gpucxx-wave5 LEN=12 X=5\nRES=193\n");
             }
         }
+    }
+
+    #[test]
+    fn jit_executes_atomic_rmw_cmpxchg_fence_and_fsqrt64() {
+        let rmw_imm = |width: i64, subop: i64| -> i64 { (width & 0xFF) | ((subop & 0xFF) << 8) };
+        let cas_imm = |width: i64, want_flag: bool, desired: u16| -> i64 {
+            (width & 0xFF) | ((want_flag as i64) << 8) | ((desired as i64) << 16)
+        };
+
+        // Build a comprehensive module testing:
+        // 0. atomic_rmw_fn(ptr, val) for each (width in {8, 4, 1}, subop in {0..=5}) + Fence
+        // 1. atomic_cas_old_8(ptr, exp, des), atomic_cas_flag_8(ptr, exp, des)
+        // 2. atomic_cas_old_4(ptr, exp, des), atomic_cas_flag_4(ptr, exp, des)
+        // 3. atomic_cas_old_1(ptr, exp, des), atomic_cas_flag_1(ptr, exp, des)
+        // 4. fsqrt64_fn(bits)
+        let mut m = IrModule::default();
+        let mut add_fn = |name: &str, param_count: u32, reg_count: u32, insts: Vec<IrInst>| {
+            let off = m.insts.len() as u32;
+            let cnt = insts.len() as u32;
+            m.func_names.push(name.into());
+            m.funcs.push(IrFuncHeader {
+                inst_offset: off,
+                inst_count: cnt,
+                reg_count,
+                param_count,
+            });
+            m.insts.extend(insts);
+        };
+
+        for &w in &[8i64, 4, 1] {
+            for subop in 0..=5i64 {
+                let name = format!("rmw_w{w}_s{subop}");
+                add_fn(
+                    &name,
+                    2,
+                    5,
+                    vec![
+                        IrInst::new(IrOp::Param, 0, 0, 0, 0), // ptr
+                        IrInst::new(IrOp::Param, 1, 0, 0, 1), // val
+                        IrInst::new(IrOp::Copy, 2, 1, 0, 0),  // copy-prop into AtomicRmw
+                        IrInst::new(IrOp::AtomicRmw, 3, 0, 2, rmw_imm(w, subop)),
+                        IrInst::new(IrOp::Fence, 0, 0, 0, 0),
+                        IrInst::new(IrOp::Ret, 0, 3, 0, 0),
+                    ],
+                );
+            }
+            for &want_flag in &[false, true] {
+                let suffix = if want_flag { "flag" } else { "old" };
+                let name = format!("cas_w{w}_{suffix}");
+                add_fn(
+                    &name,
+                    3,
+                    6,
+                    vec![
+                        IrInst::new(IrOp::Param, 0, 0, 0, 0), // ptr
+                        IrInst::new(IrOp::Param, 1, 0, 0, 1), // expected
+                        IrInst::new(IrOp::Param, 2, 0, 0, 2), // desired
+                        IrInst::new(IrOp::Copy, 3, 2, 0, 0),  // copy-prop & DCE test on desired!
+                        IrInst::new(IrOp::AtomicCmpXchg, 4, 0, 1, cas_imm(w, want_flag, 3)),
+                        IrInst::new(IrOp::Fence, 0, 0, 0, 0),
+                        IrInst::new(IrOp::Ret, 0, 4, 0, 0),
+                    ],
+                );
+            }
+        }
+
+        // Also test single-use ConstI64 passed ONLY as `desired` of AtomicCmpXchg across DCE!
+        add_fn(
+            "cas_const_desired",
+            2,
+            4,
+            vec![
+                IrInst::new(IrOp::Param, 0, 0, 0, 0),         // ptr
+                IrInst::new(IrOp::Param, 1, 0, 0, 1),         // expected
+                IrInst::new(IrOp::ConstI64, 2, 0, 0, 0x7777), // single-use desired const!
+                IrInst::new(IrOp::AtomicCmpXchg, 3, 0, 1, cas_imm(8, false, 2)),
+                IrInst::new(IrOp::Ret, 0, 3, 0, 0),
+            ],
+        );
+
+        // FSqrt64 + Fence
+        add_fn(
+            "fsqrt64_fn",
+            1,
+            4,
+            vec![
+                IrInst::new(IrOp::Param, 0, 0, 0, 0),
+                IrInst::new(IrOp::Copy, 1, 0, 0, 0),
+                IrInst::new(IrOp::Fence, 0, 0, 0, 0),
+                IrInst::new(IrOp::FSqrt64, 2, 1, 0, 0),
+                IrInst::new(IrOp::Ret, 0, 2, 0, 0),
+            ],
+        );
+
+        optimize_ir_module(&mut m);
+        // Ensure Fence, AtomicRmw, AtomicCmpXchg, FSqrt64, and ConstI64(0x7777) survived DCE!
+        assert!(m.insts.iter().any(|i| i.op == IrOp::Fence as u16));
+        assert!(m.insts.iter().any(|i| i.op == IrOp::FSqrt64 as u16));
+        assert!(
+            m.insts
+                .iter()
+                .any(|i| i.op == IrOp::ConstI64 as u16 && i.imm == 0x7777),
+            "DCE must preserve ConstI64 used only as AtomicCmpXchg desired_vreg"
+        );
+
+        let res_win = codegen_module_cpu(&m, TargetAbi::Win64).unwrap();
+        let res_sysv = codegen_module_cpu(&m, TargetAbi::SysV).unwrap();
+        assert!(res_sysv.metas.iter().all(|mt| mt.status == 0));
+        // Verify mfence (`0F AE F0`) and sqrtsd (`F2 0F 51 C0`) machine bytes are present
+        assert!(res_win.code.windows(3).any(|w| w == [0x0F, 0xAE, 0xF0]));
+        assert!(res_win.code.windows(4).any(|w| w == [0xF2, 0x0F, 0x51, 0xC0]));
+
+        #[cfg(windows)]
+        {
+            // 1. 64-bit AtomicRmw: Add, Sub, Xchg, And, Or, Xor
+            let mut v64: u64 = 100;
+            let p64 = (&mut v64 as *mut u64) as i64;
+            assert_eq!(jit_exec_i64(&res_win, "rmw_w8_s0", &[p64, 25]).unwrap(), 100);
+            assert_eq!(v64, 125);
+            assert_eq!(jit_exec_i64(&res_win, "rmw_w8_s1", &[p64, 35]).unwrap(), 125);
+            assert_eq!(v64, 90);
+            assert_eq!(jit_exec_i64(&res_win, "rmw_w8_s2", &[p64, 0xF0F0]).unwrap(), 90);
+            assert_eq!(v64, 0xF0F0);
+            assert_eq!(jit_exec_i64(&res_win, "rmw_w8_s3", &[p64, 0xFF00]).unwrap(), 0xF0F0);
+            assert_eq!(v64, 0xF000);
+            assert_eq!(jit_exec_i64(&res_win, "rmw_w8_s4", &[p64, 0x00AA]).unwrap(), 0xF000);
+            assert_eq!(v64, 0xF0AA);
+            assert_eq!(jit_exec_i64(&res_win, "rmw_w8_s5", &[p64, 0xFFFF]).unwrap(), 0xF0AA);
+            assert_eq!(v64, 0x0F55);
+
+            // 2. 32-bit AtomicRmw (verify neighboring 32-bit lane is untouched + zero-ext return)
+            let mut v32: [u32; 2] = [0x8000_0010, 0xCAFE_BABE];
+            let p32 = v32.as_mut_ptr() as i64;
+            assert_eq!(
+                jit_exec_i64(&res_win, "rmw_w4_s0", &[p32, 5]).unwrap(),
+                0x8000_0010i64
+            );
+            assert_eq!(v32, [0x8000_0015, 0xCAFE_BABE]);
+            assert_eq!(
+                jit_exec_i64(&res_win, "rmw_w4_s1", &[p32, 0x15]).unwrap(),
+                0x8000_0015i64
+            );
+            assert_eq!(v32, [0x8000_0000, 0xCAFE_BABE]);
+            assert_eq!(
+                jit_exec_i64(&res_win, "rmw_w4_s2", &[p32, 0x1234_5678]).unwrap(),
+                0x8000_0000i64
+            );
+            assert_eq!(v32, [0x1234_5678, 0xCAFE_BABE]);
+            assert_eq!(
+                jit_exec_i64(&res_win, "rmw_w4_s3", &[p32, 0x0000_FFFF]).unwrap(),
+                0x1234_5678i64
+            );
+            assert_eq!(v32, [0x0000_5678, 0xCAFE_BABE]);
+            assert_eq!(
+                jit_exec_i64(&res_win, "rmw_w4_s4", &[p32, 0xA000_0001]).unwrap(),
+                0x0000_5678i64
+            );
+            assert_eq!(v32, [0xA000_5679, 0xCAFE_BABE]);
+            assert_eq!(
+                jit_exec_i64(&res_win, "rmw_w4_s5", &[p32, 0xA000_0009]).unwrap(),
+                0xA000_5679i64
+            );
+            assert_eq!(v32, [0x0000_5670, 0xCAFE_BABE]);
+
+            // 3. 8-bit AtomicRmw (verify neighboring bytes untouched + zero-ext return)
+            let mut v8: [u8; 4] = [0xF0, 0x11, 0x22, 0x33];
+            let p8 = v8.as_mut_ptr() as i64;
+            assert_eq!(jit_exec_i64(&res_win, "rmw_w1_s0", &[p8, 0x05]).unwrap(), 0xF0);
+            assert_eq!(v8, [0xF5, 0x11, 0x22, 0x33]);
+            assert_eq!(jit_exec_i64(&res_win, "rmw_w1_s1", &[p8, 0x05]).unwrap(), 0xF5);
+            assert_eq!(v8, [0xF0, 0x11, 0x22, 0x33]);
+            assert_eq!(jit_exec_i64(&res_win, "rmw_w1_s2", &[p8, 0xAA]).unwrap(), 0xF0);
+            assert_eq!(v8, [0xAA, 0x11, 0x22, 0x33]);
+            assert_eq!(jit_exec_i64(&res_win, "rmw_w1_s3", &[p8, 0x0F]).unwrap(), 0xAA);
+            assert_eq!(v8, [0x0A, 0x11, 0x22, 0x33]);
+            assert_eq!(jit_exec_i64(&res_win, "rmw_w1_s4", &[p8, 0x50]).unwrap(), 0x0A);
+            assert_eq!(v8, [0x5A, 0x11, 0x22, 0x33]);
+            assert_eq!(jit_exec_i64(&res_win, "rmw_w1_s5", &[p8, 0xFF]).unwrap(), 0x5A);
+            assert_eq!(v8, [0xA5, 0x11, 0x22, 0x33]);
+
+            // 4. AtomicCmpXchg (64-bit, 32-bit, 8-bit; old value + i1 flag; success + failure)
+            v64 = 1000;
+            assert_eq!(jit_exec_i64(&res_win, "cas_w8_old", &[p64, 999, 2000]).unwrap(), 1000);
+            assert_eq!(v64, 1000);
+            assert_eq!(jit_exec_i64(&res_win, "cas_w8_old", &[p64, 1000, 2000]).unwrap(), 1000);
+            assert_eq!(v64, 2000);
+            assert_eq!(jit_exec_i64(&res_win, "cas_w8_flag", &[p64, 1000, 3000]).unwrap(), 0);
+            assert_eq!(v64, 2000);
+            assert_eq!(jit_exec_i64(&res_win, "cas_w8_flag", &[p64, 2000, 3000]).unwrap(), 1);
+            assert_eq!(v64, 3000);
+            assert_eq!(jit_exec_i64(&res_win, "cas_const_desired", &[p64, 3000]).unwrap(), 3000);
+            assert_eq!(v64, 0x7777);
+
+            // Pass negative i64 (-5 = 0xFFFF_FFFF_FFFF_FFFB) to verify 32-bit zero-ext on match!
+            v32[0] = (-5i32) as u32;
+            assert_eq!(
+                jit_exec_i64(&res_win, "cas_w4_old", &[p32, -5i64, 77]).unwrap(),
+                ((-5i32) as u32) as i64
+            );
+            assert_eq!(v32, [77, 0xCAFE_BABE]);
+            assert_eq!(jit_exec_i64(&res_win, "cas_w4_flag", &[p32, 0, 88]).unwrap(), 0);
+            assert_eq!(jit_exec_i64(&res_win, "cas_w4_flag", &[p32, 77, 88]).unwrap(), 1);
+            assert_eq!(v32, [88, 0xCAFE_BABE]);
+
+            v8[0] = 0xFE;
+            assert_eq!(jit_exec_i64(&res_win, "cas_w1_old", &[p8, -2i64, 0x42]).unwrap(), 0xFE);
+            assert_eq!(v8, [0x42, 0x11, 0x22, 0x33]);
+            assert_eq!(jit_exec_i64(&res_win, "cas_w1_flag", &[p8, 0x00, 0x99]).unwrap(), 0);
+            assert_eq!(jit_exec_i64(&res_win, "cas_w1_flag", &[p8, 0x42, 0x99]).unwrap(), 1);
+            assert_eq!(v8, [0x99, 0x11, 0x22, 0x33]);
+
+            // 5. FSqrt64: sqrt(2.25) == 1.5, sqrt(144.0) == 12.0
+            let r_1_5 = jit_exec_i64(&res_win, "fsqrt64_fn", &[2.25f64.to_bits() as i64]).unwrap();
+            assert_eq!(r_1_5 as u64, 1.5f64.to_bits());
+            let r_12 = jit_exec_i64(&res_win, "fsqrt64_fn", &[144.0f64.to_bits() as i64]).unwrap();
+            assert_eq!(r_12 as u64, 12.0f64.to_bits());
+        }
+    }
+
+    #[test]
+    fn coff_comdat_and_elf64_weak_local_writable_data_and_jit() {
+        use gpucxx_ir::DataSymbol;
+
+        // Build a module exercising ALL 3 SymbolLinkages (`External`, `Internal`, `WeakOdr`)
+        // on both functions and data symbols (read-only `.rdata`/`.rodata` AND writable `.data`):
+        // - fn 0 `entry_ext` (External): calls `internal_bump` (Internal via Call) and `comdat_fn`
+        //   (WeakOdr via CallExtern), reads `.rdata` constant `ro_const`, mutates `.data` `g_accum`.
+        // - fn 1 `internal_bump` (Internal): `x + 10`
+        // - fn 2 `comdat_fn` (WeakOdr): loads & increments COMDAT `.data` `_OptionsStorage`, adds `x`.
+        let mut m = IrModule::default();
+        m.extern_symbols.push("comdat_fn".into());       // 0 -> WeakOdr function
+        m.extern_symbols.push("ro_const".into());        // 1 -> Internal .rdata/.rodata
+        m.extern_symbols.push("g_accum".into());         // 2 -> Internal writable .data
+        m.extern_symbols.push("_OptionsStorage".into()); // 3 -> WeakOdr writable COMDAT .data
+        m.extern_symbols.push("comdat_str".into());      // 4 -> WeakOdr read-only COMDAT .rdata
+
+        m.data_symbols.push(DataSymbol {
+            name: "ro_const".into(),
+            align: 8,
+            bytes: 42i64.to_le_bytes().to_vec(),
+            writable: false,
+            linkage: SymbolLinkage::Internal,
+        });
+        m.data_symbols.push(DataSymbol {
+            name: "g_accum".into(),
+            align: 8,
+            bytes: 100i64.to_le_bytes().to_vec(),
+            writable: true,
+            linkage: SymbolLinkage::Internal,
+        });
+        m.data_symbols.push(DataSymbol {
+            name: "_OptionsStorage".into(),
+            align: 8,
+            bytes: 7i64.to_le_bytes().to_vec(),
+            writable: true,
+            linkage: SymbolLinkage::WeakOdr,
+        });
+        m.data_symbols.push(DataSymbol {
+            name: "comdat_str".into(),
+            align: 8,
+            bytes: b"OK\0\0\0\0\0\0".to_vec(),
+            writable: false,
+            linkage: SymbolLinkage::WeakOdr,
+        });
+        m.data_symbols.push(DataSymbol {
+            name: "exported_data".into(),
+            align: 8,
+            bytes: 999i64.to_le_bytes().to_vec(),
+            writable: true,
+            linkage: SymbolLinkage::External,
+        });
+
+        // fn 0: entry_ext(x):
+        //   r1 = internal_bump(x)          [Call fn 1]
+        //   r2 = comdat_fn(r1)             [CallExtern sym 0]
+        //   p_ro = &ro_const               [GlobalAddr sym 1]
+        //   v_ro = *p_ro (42)
+        //   p_acc = &g_accum               [GlobalAddr sym 2]
+        //   old_acc = atomic_fetch_add(p_acc, v_ro) (100 -> 142)
+        //   new_acc = *p_acc (142)
+        //   return r2 + old_acc + new_acc
+        let f0 = vec![
+            IrInst::new(IrOp::Param, 0, 0, 0, 0),
+            IrInst::new(IrOp::Arg, 0, 0, 0, 0),
+            IrInst::new(IrOp::Call, 1, 0, 0, 1),
+            IrInst::new(IrOp::Arg, 0, 1, 0, 0),
+            IrInst::new(IrOp::CallExtern, 2, 0, 0, 0),
+            IrInst::new(IrOp::GlobalAddr, 3, 0, 0, 1),
+            IrInst::new(IrOp::ConstI64, 4, 0, 0, 0),
+            IrInst::new(IrOp::Load64, 5, 3, 4, 0),
+            IrInst::new(IrOp::GlobalAddr, 6, 0, 0, 2),
+            IrInst::new(IrOp::AtomicRmw, 7, 6, 5, 8), // width=8, subop=0 (Add)
+            IrInst::new(IrOp::Load64, 8, 6, 4, 0),
+            IrInst::new(IrOp::Add, 9, 2, 7, 0),
+            IrInst::new(IrOp::Add, 10, 9, 8, 0),
+            IrInst::new(IrOp::Ret, 0, 10, 0, 0),
+        ];
+        // fn 1: internal_bump(x) -> x + 10
+        let f1 = vec![
+            IrInst::new(IrOp::Param, 0, 0, 0, 0),
+            IrInst::new(IrOp::ConstI64, 1, 0, 0, 10),
+            IrInst::new(IrOp::Add, 2, 0, 1, 0),
+            IrInst::new(IrOp::Ret, 0, 2, 0, 0),
+        ];
+        // fn 2: comdat_fn(y): loads `_OptionsStorage` (7) + first byte of `comdat_str` ('O'=79) + y
+        let f2 = vec![
+            IrInst::new(IrOp::Param, 0, 0, 0, 0),
+            IrInst::new(IrOp::GlobalAddr, 1, 0, 0, 3),
+            IrInst::new(IrOp::ConstI64, 2, 0, 0, 0),
+            IrInst::new(IrOp::Load64, 3, 1, 2, 0),
+            IrInst::new(IrOp::GlobalAddr, 4, 0, 0, 4),
+            IrInst::new(IrOp::Load8, 5, 4, 0, 0),
+            IrInst::new(IrOp::Add, 6, 0, 3, 0),
+            IrInst::new(IrOp::Add, 7, 6, 5, 0),
+            IrInst::new(IrOp::Ret, 0, 7, 0, 0),
+        ];
+
+        let mut push_f = |name: &str, lk: SymbolLinkage, pc: u32, rc: u32, body: Vec<IrInst>| {
+            let off = m.insts.len() as u32;
+            let cnt = body.len() as u32;
+            m.func_names.push(name.into());
+            m.func_linkages.push(lk);
+            m.funcs.push(IrFuncHeader {
+                inst_offset: off,
+                inst_count: cnt,
+                reg_count: rc,
+                param_count: pc,
+            });
+            m.insts.extend(body);
+        };
+        push_f("entry_ext", SymbolLinkage::External, 1, 11, f0);
+        push_f("internal_bump", SymbolLinkage::Internal, 1, 3, f1);
+        push_f("comdat_fn", SymbolLinkage::WeakOdr, 1, 8, f2);
+
+        // --- 1. COFF x64 validation ---
+        let res_win = codegen_module_cpu(&m, TargetAbi::Win64).unwrap();
+        let coff = write_coff_x64(&res_win);
+        assert_eq!(u16::from_le_bytes([coff[0], coff[1]]), 0x8664);
+        // Sections:
+        // [1] main .text (0x6050_0020)
+        // [2] non-COMDAT .rdata (0x4050_0040)
+        // [3] non-COMDAT .data  (0xC050_0040)
+        // [4] COMDAT .text for `comdat_fn` (0x6050_1020)
+        // [5] COMDAT .data for `_OptionsStorage` (0xC050_1040)
+        // [6] COMDAT .rdata for `comdat_str` (0x4050_1040)
+        assert_eq!(u16::from_le_bytes([coff[2], coff[3]]), 6);
+
+        let shdr_chars = |sec_idx_0: usize| -> u32 {
+            let b = 20 + sec_idx_0 * 40;
+            u32::from_le_bytes(coff[b + 36..b + 40].try_into().unwrap())
+        };
+        assert_eq!(shdr_chars(0), 0x6050_0020);
+        assert_eq!(shdr_chars(1), 0x4050_0040);
+        assert_eq!(shdr_chars(2), 0xC050_0040);
+        assert_eq!(shdr_chars(3), 0x6050_1020);
+        assert_eq!(shdr_chars(4), 0xC050_1040);
+        assert_eq!(shdr_chars(5), 0x4050_1040);
+
+        // Verify COMDAT .text section [4] has 2 relocations with section-relative VirtualAddress < code_len!
+        let ctext_b = 20 + 3 * 40;
+        let ctext_sz = u32::from_le_bytes(coff[ctext_b + 16..ctext_b + 20].try_into().unwrap());
+        let ctext_rel_ptr =
+            u32::from_le_bytes(coff[ctext_b + 24..ctext_b + 28].try_into().unwrap()) as usize;
+        let ctext_nrel = u16::from_le_bytes(coff[ctext_b + 32..ctext_b + 34].try_into().unwrap());
+        assert_eq!(ctext_sz, res_win.metas[2].code_len);
+        assert_eq!(ctext_nrel, 2);
+        for ri in 0..2usize {
+            let rb = ctext_rel_ptr + ri * 10;
+            let vaddr = u32::from_le_bytes(coff[rb..rb + 4].try_into().unwrap());
+            assert!(
+                vaddr + 4 <= ctext_sz,
+                "COMDAT reloc VirtualAddress {vaddr} must be relative to COMDAT section (size {ctext_sz})"
+            );
+        }
+
+        // Verify COFF symbol table: `entry_ext` (EXTERNAL=2), `internal_bump` (STATIC=3),
+        // followed by COMDAT section symbol (.text, STATIC=3, num_aux=1) + Aux Format 5 (Selection=2) + leader (`comdat_fn`, Value=0, Sec=4, EXTERNAL=2)
+        let sym_ptr = u32::from_le_bytes(coff[8..12].try_into().unwrap()) as usize;
+        assert_eq!(coff[sym_ptr + 16], 2); // entry_ext -> EXTERNAL
+        assert_eq!(coff[sym_ptr + 18 + 16], 3); // internal_bump -> STATIC
+        let csec_sym = sym_ptr + 2 * 18;
+        assert_eq!(&coff[csec_sym..csec_sym + 8], b".text\0\0\0");
+        assert_eq!(i16::from_le_bytes(coff[csec_sym + 12..csec_sym + 14].try_into().unwrap()), 4);
+        assert_eq!(coff[csec_sym + 16], 3); // STATIC
+        assert_eq!(coff[csec_sym + 17], 1); // 1 Aux record
+        let csec_aux = csec_sym + 18;
+        assert_eq!(
+            u32::from_le_bytes(coff[csec_aux..csec_aux + 4].try_into().unwrap()),
+            ctext_sz
+        );
+        assert_eq!(u16::from_le_bytes(coff[csec_aux + 4..csec_aux + 6].try_into().unwrap()), 2);
+        assert_eq!(coff[csec_aux + 14], 2); // IMAGE_COMDAT_SELECT_ANY = 2
+        let cleader = csec_aux + 18;
+        assert_eq!(u32::from_le_bytes(coff[cleader + 8..cleader + 12].try_into().unwrap()), 0); // Value = 0
+        assert_eq!(i16::from_le_bytes(coff[cleader + 12..cleader + 14].try_into().unwrap()), 4); // Section 4
+        assert_eq!(u16::from_le_bytes(coff[cleader + 14..cleader + 16].try_into().unwrap()), 0x20); // DTYPE_FUNCTION
+        assert_eq!(coff[cleader + 16], 2); // EXTERNAL
+
+        // Verify Windows JIT patches WeakOdr CallExtern + .rdata + mutable .data seamlessly!
+        #[cfg(windows)]
+        {
+            // x = 5:
+            //   internal_bump(5) = 15
+            //   comdat_fn(15) = 15 + 7 + 79 ('O') = 101
+            //   old_acc = 100, new_acc = 142
+            //   total = 101 + 100 + 142 = 343
+            assert_eq!(jit_exec_i64(&res_win, "entry_ext", &[5]).unwrap(), 343);
+        }
+
+        // --- 2. ELF64 x86-64 validation ---
+        let res_sysv = codegen_module_cpu(&m, TargetAbi::SysV).unwrap();
+        let elf = write_elf64_x86_64(&res_sysv);
+        assert_eq!(&elf[0..4], b"\x7FELF");
+        // Sections: [0] NULL, [1] .text, [2] .rodata, [3] .data, [4] .rela.text, [5] .symtab, [6] .strtab, [7] .shstrtab
+        assert_eq!(u16::from_le_bytes([elf[60], elf[61]]), 8);
+        let shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+
+        // Check .data section header flags == SHF_ALLOC | SHF_WRITE (0x3)
+        let data_sh = shoff + 3 * 64;
+        let data_flags = u64::from_le_bytes(elf[data_sh + 8..data_sh + 16].try_into().unwrap());
+        assert_eq!(data_flags, 0x3);
+
+        // Check .symtab ordering: ALL symbols < sh_info must have STB_LOCAL (0),
+        // and ALL symbols >= sh_info must have STB_GLOBAL (1) or STB_WEAK (2)!
+        let sym_sh = shoff + 5 * 64;
+        let elf_sym_off =
+            u64::from_le_bytes(elf[sym_sh + 24..sym_sh + 32].try_into().unwrap()) as usize;
+        let elf_sym_sz =
+            u64::from_le_bytes(elf[sym_sh + 32..sym_sh + 40].try_into().unwrap()) as usize;
+        let first_global =
+            u32::from_le_bytes(elf[sym_sh + 44..sym_sh + 48].try_into().unwrap()) as usize;
+        let nsyms = elf_sym_sz / 24;
+        // [0]=UNDEF, [1]=internal_bump (LOCAL FUNC), [2]=ro_const (LOCAL OBJ), [3]=g_accum (LOCAL OBJ)
+        assert_eq!(first_global, 4);
+        assert_eq!(nsyms, 9); // + entry_ext(GLOBAL), comdat_fn(WEAK), _OptionsStorage(WEAK), comdat_str(WEAK), exported_data(GLOBAL)
+        let mut saw_weak_func = false;
+        let mut saw_weak_obj = false;
+        for si in 1..nsyms {
+            let st_info = elf[elf_sym_off + si * 24 + 4];
+            let bind = st_info >> 4;
+            let stype = st_info & 0x0F;
+            if si < first_global {
+                assert_eq!(bind, 0, "symbol #{si} before first_global must be STB_LOCAL");
+            } else {
+                assert!(
+                    bind == 1 || bind == 2,
+                    "symbol #{si} at/after first_global must be STB_GLOBAL or STB_WEAK (got {bind})"
+                );
+                if bind == 2 && stype == 2 {
+                    saw_weak_func = true;
+                }
+                if bind == 2 && stype == 1 {
+                    saw_weak_obj = true;
+                }
+            }
+        }
+        assert!(saw_weak_func, "expected STB_WEAK | STT_FUNC in ELF64 .symtab");
+        assert!(saw_weak_obj, "expected STB_WEAK | STT_OBJECT in ELF64 .symtab");
     }
 }

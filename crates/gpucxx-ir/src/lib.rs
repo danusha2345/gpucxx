@@ -207,6 +207,21 @@ pub enum IrOp {
     /// loads `lhs` into `r10` (scratch in both Win64 & SysV) and emits `call r10` (`41 FF D2`),
     /// storing return value (`rax`) into `dst`.
     CallIndirect = 43,
+    /// Atomic read-modify-write (`atomicrmw`):
+    /// `lhs` = pointer vreg, `rhs` = operand vreg, `dst` = previous value loaded atomically.
+    /// `imm` encodes `(width_bytes & 0xFF) | ((subop & 0xFF) << 8)` where:
+    /// `width_bytes` in `{1, 4, 8}` and `subop`: `0=Add`, `1=Sub`, `2=Xchg`, `3=And`, `4=Or`, `5=Xor`.
+    AtomicRmw = 44,
+    /// Atomic compare-exchange (`cmpxchg`):
+    /// `lhs` = pointer vreg, `rhs` = expected vreg, `(imm >> 16) as u16` = desired vreg,
+    /// `width_bytes = (imm & 0xFF)` in `{1, 4, 8}`, `want_success_flag = ((imm >> 8) & 1) != 0`.
+    /// Emits `lock cmpxchg [ptr], desired` and stores either old value (`RAX`, zero-extended)
+    /// or `ZF` (`0`/`1` success flag) into `dst`.
+    AtomicCmpXchg = 45,
+    /// Hardware `mfence` memory barrier (`0F AE F0`) for `fence seq_cst`.
+    Fence = 46,
+    /// Hardware SSE2 `sqrtsd`: `dst_f64_bits = sqrt(lhs_f64_bits)` (`F2 0F 51 C0`).
+    FSqrt64 = 47,
 }
 
 /// Relocation kind for emitted x86-64 machine code (shared between CPU and CUDA backends).
@@ -231,12 +246,24 @@ pub struct CodeReloc {
     pub kind: u32,
 }
 
-/// Module-local read-only data blob emitted into `.rdata` (COFF) / `.rodata` (ELF64).
+/// Symbol linkage & deduplication semantics shared across LLVM importer and COFF/ELF64 writers.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SymbolLinkage {
+    #[default]
+    External = 0,
+    Internal = 1,
+    WeakOdr = 2,
+}
+
+/// Module-local or exported data blob emitted into `.rdata`/`.data` (COFF) or `.rodata`/`.data` (ELF64).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DataSymbol {
     pub name: String,
     pub align: u32,
     pub bytes: Vec<u8>,
+    pub writable: bool,
+    pub linkage: SymbolLinkage,
 }
 
 /// Flat 16-byte IR instruction (identical layout to `GpuIrInst` in `cuda/gpucxx_kernels.cu`).
@@ -271,13 +298,15 @@ pub struct IrFuncHeader {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IrModule {
     pub func_names: Vec<String>,
+    /// Optional per-function symbol linkage (`External` when omitted or shorter than `func_names`).
+    pub func_linkages: Vec<SymbolLinkage>,
     pub funcs: Vec<IrFuncHeader>,
     pub insts: Vec<IrInst>,
     /// Symbols referenced by `IrOp::CallExtern` and `IrOp::GlobalAddr`.
-    /// Entries whose name also appears in `data_symbols` resolve to `.rdata`/`.rodata`;
+    /// Entries whose name also appears in `data_symbols` resolve to `.rdata`/`.rodata`/`.data`;
     /// all others are emitted as external undefined symbols for the native linker.
     pub extern_symbols: Vec<String>,
-    /// Module-local constant data blobs (string literals, lookup tables, constant arrays).
+    /// Constant and mutable static data blobs (string literals, lookup tables, scalar/struct globals).
     pub data_symbols: Vec<DataSymbol>,
 }
 
@@ -314,6 +343,7 @@ pub struct CodegenFuncMeta {
 pub struct CodegenResult {
     pub abi: TargetAbi,
     pub func_names: Vec<String>,
+    pub func_linkages: Vec<SymbolLinkage>,
     pub metas: Vec<CodegenFuncMeta>,
     pub code: Vec<u8>,
     pub extern_symbols: Vec<String>,

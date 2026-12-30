@@ -813,7 +813,7 @@ __global__ void k_find_cxx_spans_ordered(
 
 // ============================================================================
 // Phase 3: Massively Parallel Per-Function x86-64 Codegen (1 thread / fn)
-// Matches gpucxx-ir & gpucxx-codegen byte-for-byte across all IrOp 0..=43!
+// Matches gpucxx-ir & gpucxx-codegen byte-for-byte across all IrOp 0..=47!
 // ============================================================================
 struct GpuIrInst {
     uint16_t op;
@@ -1005,6 +1005,14 @@ static __device__ __forceinline__ void emit_imul_rm_rbp(uint8_t *buf, uint32_t &
         emit_u8(buf, pos, cap, modrm, err);
         emit_i32(buf, pos, cap, disp, err);
     }
+}
+
+static __device__ __forceinline__ void emit_lock_cmpxchg_rcx_rdx(uint8_t *buf, uint32_t &pos, uint32_t cap, uint8_t width, uint32_t &err) {
+    emit_u8(buf, pos, cap, 0xF0, err);
+    if (width == 8u) emit_u8(buf, pos, cap, 0x48, err);
+    emit_u8(buf, pos, cap, 0x0F, err);
+    emit_u8(buf, pos, cap, (width == 1u) ? 0xB0 : 0xB1, err);
+    emit_u8(buf, pos, cap, 0x11, err);
 }
 
 static __device__ __forceinline__ void emit_mov_imm64_reg(uint8_t *buf, uint32_t &pos, uint32_t cap, uint8_t dst, int64_t imm, uint32_t &err) {
@@ -1318,6 +1326,13 @@ static __device__ __forceinline__ void ir_to_x86_64_impl(
                 b_dst = true;
             } else if (in.op == 43u) {
                 has_call = true; b_dst = true; b_lhs = true;
+            } else if (in.op == 44u) {
+                b_dst = true; b_lhs = true; b_rhs = true;
+            } else if (in.op == 45u) {
+                bump_use(ra, sc.ra.u.reg_score, (uint16_t)(((uint64_t)in.imm >> 16) & 0xFFFFu), w);
+                b_dst = true; b_lhs = true; b_rhs = true;
+            } else if (in.op == 47u) {
+                b_dst = true; b_lhs = true;
             }
         } else switch (in.op) {
         case 0: case 20: case 21: break;
@@ -1929,6 +1944,120 @@ static __device__ __forceinline__ void ir_to_x86_64_impl(
             emit_u8(buf, pos, stride_bytes, 0x41, err);
             emit_u8(buf, pos, stride_bytes, 0xFF, err);
             emit_u8(buf, pos, stride_bytes, 0xD2, err);
+            need_store_rax = true;
+            break;
+        }
+        case 44: { // AtomicRmw
+            uint8_t width = (uint8_t)(in.imm & 0xFF);
+            uint8_t subop = (uint8_t)((in.imm >> 8) & 0xFF);
+            if (!(width == 1u || width == 4u || width == 8u) || subop > 5u) {
+                err = 10;
+                break;
+            }
+            if (subop <= 2u) {
+                ra_emit_load(ra, buf, pos, stride_bytes, 1, in.lhs, rax_vreg, err);
+                ra_emit_load(ra, buf, pos, stride_bytes, 0, in.rhs, rax_vreg, err);
+                if (subop == 1u) {
+                    emit_u8(buf, pos, stride_bytes, 0x48, err);
+                    emit_u8(buf, pos, stride_bytes, 0xF7, err);
+                    emit_u8(buf, pos, stride_bytes, 0xD8, err);
+                }
+                if (subop <= 1u) {
+                    emit_u8(buf, pos, stride_bytes, 0xF0, err);
+                    if (width == 8u) emit_u8(buf, pos, stride_bytes, 0x48, err);
+                    emit_u8(buf, pos, stride_bytes, 0x0F, err);
+                    emit_u8(buf, pos, stride_bytes, (width == 1u) ? 0xC0 : 0xC1, err);
+                    emit_u8(buf, pos, stride_bytes, 0x01, err);
+                } else {
+                    if (width == 8u) emit_u8(buf, pos, stride_bytes, 0x48, err);
+                    emit_u8(buf, pos, stride_bytes, (width == 1u) ? 0x86 : 0x87, err);
+                    emit_u8(buf, pos, stride_bytes, 0x01, err);
+                }
+            } else {
+                uint8_t alu_op = (subop == 3u) ? 0x21 : ((subop == 4u) ? 0x09 : 0x31);
+                ra_emit_load(ra, buf, pos, stride_bytes, 1, in.lhs, rax_vreg, err);
+                ra_emit_load(ra, buf, pos, stride_bytes, 2, in.rhs, rax_vreg, err);
+                emit_u8(buf, pos, stride_bytes, 0x66, err);
+                emit_u8(buf, pos, stride_bytes, 0x48, err);
+                emit_u8(buf, pos, stride_bytes, 0x0F, err);
+                emit_u8(buf, pos, stride_bytes, 0x6E, err);
+                emit_u8(buf, pos, stride_bytes, 0xC2, err);
+                if (width == 8u) {
+                    emit_u8(buf, pos, stride_bytes, 0x48, err);
+                    emit_u8(buf, pos, stride_bytes, 0x8B, err);
+                    emit_u8(buf, pos, stride_bytes, 0x01, err);
+                } else if (width == 4u) {
+                    emit_u8(buf, pos, stride_bytes, 0x8B, err);
+                    emit_u8(buf, pos, stride_bytes, 0x01, err);
+                } else {
+                    emit_u8(buf, pos, stride_bytes, 0x0F, err);
+                    emit_u8(buf, pos, stride_bytes, 0xB6, err);
+                    emit_u8(buf, pos, stride_bytes, 0x01, err);
+                }
+                uint32_t loop_top = pos;
+                emit_u8(buf, pos, stride_bytes, 0x66, err);
+                emit_u8(buf, pos, stride_bytes, 0x48, err);
+                emit_u8(buf, pos, stride_bytes, 0x0F, err);
+                emit_u8(buf, pos, stride_bytes, 0x7E, err);
+                emit_u8(buf, pos, stride_bytes, 0xC2, err);
+                emit_u8(buf, pos, stride_bytes, 0x48, err);
+                emit_u8(buf, pos, stride_bytes, alu_op, err);
+                emit_u8(buf, pos, stride_bytes, 0xC2, err);
+                emit_lock_cmpxchg_rcx_rdx(buf, pos, stride_bytes, width, err);
+                emit_u8(buf, pos, stride_bytes, 0x75, err);
+                uint8_t rel8 = (uint8_t)(int8_t)((int32_t)loop_top - ((int32_t)pos + 1));
+                emit_u8(buf, pos, stride_bytes, rel8, err);
+            }
+            if (width == 1u) {
+                emit_u8(buf, pos, stride_bytes, 0x0F, err);
+                emit_u8(buf, pos, stride_bytes, 0xB6, err);
+                emit_u8(buf, pos, stride_bytes, 0xC0, err);
+            }
+            need_store_rax = true;
+            break;
+        }
+        case 45: { // AtomicCmpXchg
+            uint8_t width = (uint8_t)(in.imm & 0xFF);
+            bool want_flag = (((uint64_t)in.imm >> 8) & 1ull) != 0ull;
+            uint16_t desired = (uint16_t)(((uint64_t)in.imm >> 16) & 0xFFFFu);
+            if (!(width == 1u || width == 4u || width == 8u)) {
+                err = 10;
+                break;
+            }
+            ra_emit_load(ra, buf, pos, stride_bytes, 1, in.lhs, rax_vreg, err);
+            ra_emit_load(ra, buf, pos, stride_bytes, 2, desired, rax_vreg, err);
+            ra_emit_load(ra, buf, pos, stride_bytes, 0, in.rhs, rax_vreg, err);
+            emit_lock_cmpxchg_rcx_rdx(buf, pos, stride_bytes, width, err);
+            if (want_flag) {
+                emit_u8(buf, pos, stride_bytes, 0x0F, err);
+                emit_u8(buf, pos, stride_bytes, 0x94, err);
+                emit_u8(buf, pos, stride_bytes, 0xC0, err);
+                emit_u8(buf, pos, stride_bytes, 0x0F, err);
+                emit_u8(buf, pos, stride_bytes, 0xB6, err);
+                emit_u8(buf, pos, stride_bytes, 0xC0, err);
+            } else if (width == 1u) {
+                emit_u8(buf, pos, stride_bytes, 0x0F, err);
+                emit_u8(buf, pos, stride_bytes, 0xB6, err);
+                emit_u8(buf, pos, stride_bytes, 0xC0, err);
+            } else if (width == 4u) {
+                emit_u8(buf, pos, stride_bytes, 0x89, err);
+                emit_u8(buf, pos, stride_bytes, 0xC0, err);
+            }
+            need_store_rax = true;
+            break;
+        }
+        case 46: { // Fence (mfence)
+            emit_u8(buf, pos, stride_bytes, 0x0F, err);
+            emit_u8(buf, pos, stride_bytes, 0xAE, err);
+            emit_u8(buf, pos, stride_bytes, 0xF0, err);
+            rax_vreg = -1;
+            break;
+        }
+        case 47: { // FSqrt64 (sqrtsd)
+            ra_emit_load(ra, buf, pos, stride_bytes, 0, in.lhs, rax_vreg, err);
+            emit_u8(buf, pos, stride_bytes, 0x66, err); emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0x0F, err); emit_u8(buf, pos, stride_bytes, 0x6E, err); emit_u8(buf, pos, stride_bytes, 0xC0, err);
+            emit_u8(buf, pos, stride_bytes, 0xF2, err); emit_u8(buf, pos, stride_bytes, 0x0F, err); emit_u8(buf, pos, stride_bytes, 0x51, err); emit_u8(buf, pos, stride_bytes, 0xC0, err);
+            emit_u8(buf, pos, stride_bytes, 0x66, err); emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0x0F, err); emit_u8(buf, pos, stride_bytes, 0x7E, err); emit_u8(buf, pos, stride_bytes, 0xC0, err);
             need_store_rax = true;
             break;
         }
@@ -3168,18 +3297,30 @@ __global__ __launch_bounds__(64, 8) void k_optimize_ir_gpu(
 
         // Copy-propagate read operands
         if (op == 2u || op == 13u || op == 22u || op == 23u || op == 25u
-            || op == 29u || op == 31u || op == 37u || op == 38u || op == 43u) {
+            || op == 29u || op == 31u || op == 37u || op == 38u || op == 43u || op == 47u) {
             if (in.lhs < 64u && ((has_copy_mask >> in.lhs) & 1ull)) {
                 in.lhs = (uint16_t)copy_of[in.lhs];
             }
         } else if ((op >= 3u && op <= 12u) || (op >= 14u && op <= 19u)
             || op == 27u || op == 30u || op == 32u
-            || (op >= 33u && op <= 36u) || op == 39u) {
+            || (op >= 33u && op <= 36u) || op == 39u || op == 44u) {
             if (in.lhs < 64u && ((has_copy_mask >> in.lhs) & 1ull)) {
                 in.lhs = (uint16_t)copy_of[in.lhs];
             }
             if (in.rhs < 64u && ((has_copy_mask >> in.rhs) & 1ull)) {
                 in.rhs = (uint16_t)copy_of[in.rhs];
+            }
+        } else if (op == 45u) { // AtomicCmpXchg
+            if (in.lhs < 64u && ((has_copy_mask >> in.lhs) & 1ull)) {
+                in.lhs = (uint16_t)copy_of[in.lhs];
+            }
+            if (in.rhs < 64u && ((has_copy_mask >> in.rhs) & 1ull)) {
+                in.rhs = (uint16_t)copy_of[in.rhs];
+            }
+            uint16_t des = (uint16_t)(((uint64_t)in.imm >> 16) & 0xFFFFu);
+            if (des < 64u && ((has_copy_mask >> des) & 1ull)) {
+                des = (uint16_t)copy_of[des];
+                in.imm = (in.imm & ~(0xFFFFLL << 16)) | (((int64_t)des) << 16);
             }
         } else if (op == 28u) { // Store64
             if (in.lhs < 64u && ((has_copy_mask >> in.lhs) & 1ull)) {
@@ -3194,7 +3335,8 @@ __global__ __launch_bounds__(64, 8) void k_optimize_ir_gpu(
         }
 
         // Block barriers that read operands before resetting state
-        if (op == 22u || op == 23u || op == 26u || op == 28u || op == 30u || op == 32u || op == 41u || op == 43u) {
+        if (op == 22u || op == 23u || op == 26u || op == 28u || op == 30u || op == 32u
+            || op == 41u || op == 43u || op == 44u || op == 45u || op == 46u) {
             has_const_mask = 0ull;
             has_copy_mask = 0ull;
             fi[k] = in;
@@ -3433,17 +3575,23 @@ __global__ __launch_bounds__(64, 8) void k_optimize_ir_gpu(
         for (uint32_t k = 0u; k < count; ++k) {
             GpuIrInst in = fi[k];
             uint16_t op = in.op;
-            if (op == 0u || op == 1u || op == 20u || op == 21u || op == 24u || op == 26u || op == 40u || op == 41u || op == 42u) {
+            if (op == 0u || op == 1u || op == 20u || op == 21u || op == 24u || op == 26u
+                || op == 40u || op == 41u || op == 42u || op == 46u) {
                 continue;
             }
             if (op == 2u || op == 13u || op == 22u || op == 23u || op == 25u
-                || op == 29u || op == 31u || op == 37u || op == 38u || op == 43u) {
+                || op == 29u || op == 31u || op == 37u || op == 38u || op == 43u || op == 47u) {
                 if (in.lhs < 64u) used_mask |= (1ull << in.lhs);
             } else if ((op >= 3u && op <= 12u) || (op >= 14u && op <= 19u)
                 || op == 27u || op == 30u || op == 32u
-                || (op >= 33u && op <= 36u) || op == 39u) {
+                || (op >= 33u && op <= 36u) || op == 39u || op == 44u) {
                 if (in.lhs < 64u) used_mask |= (1ull << in.lhs);
                 if (in.rhs < 64u) used_mask |= (1ull << in.rhs);
+            } else if (op == 45u) { // AtomicCmpXchg
+                if (in.lhs < 64u) used_mask |= (1ull << in.lhs);
+                if (in.rhs < 64u) used_mask |= (1ull << in.rhs);
+                uint16_t des = (uint16_t)(((uint64_t)in.imm >> 16) & 0xFFFFu);
+                if (des < 64u) used_mask |= (1ull << des);
             } else if (op == 28u) { // Store64
                 if (in.lhs < 64u) used_mask |= (1ull << in.lhs);
                 if (in.rhs < 64u) used_mask |= (1ull << in.rhs);
@@ -3457,7 +3605,8 @@ __global__ __launch_bounds__(64, 8) void k_optimize_ir_gpu(
             uint16_t op = in.op;
             bool is_pure = (op == 1u || op == 2u || op == 3u || op == 4u || op == 5u
                 || (op >= 8u && op <= 19u)
-                || (op >= 33u && op <= 39u));
+                || (op >= 33u && op <= 39u)
+                || op == 47u);
             if (is_pure && in.dst < 64u && (((used_mask >> in.dst) & 1ull) == 0ull)) {
                 fi[k].op = 0u;
                 changed = true;

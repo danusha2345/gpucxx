@@ -659,6 +659,7 @@ impl GpuCompilerContext {
             return Ok(CodegenResult {
                 abi,
                 func_names: Vec::new(),
+                func_linkages: Vec::new(),
                 metas: Vec::new(),
                 code: Vec::new(),
                 extern_symbols: module.extern_symbols.clone(),
@@ -678,7 +679,7 @@ impl GpuCompilerContext {
             .map(|f| f.reg_count)
             .max()
             .unwrap_or(0);
-        let stride = ((max_insts * 36 + 128 + 15) & !15) as u32;
+        let stride = ((max_insts * 48 + 128 + 15) & !15) as u32;
         let mut use_small_kernel = max_reg_count <= 64 && stride <= u16::MAX as u32;
         let mut fn_reloc_offsets = Vec::with_capacity(nf);
         let mut total_relocs: usize = 0;
@@ -876,6 +877,7 @@ impl GpuCompilerContext {
                 Ok(CodegenResult {
                     abi,
                     func_names: module.func_names.clone(),
+                    func_linkages: module.func_linkages.clone(),
                     metas,
                     code,
                     extern_symbols: module.extern_symbols.clone(),
@@ -1263,6 +1265,7 @@ impl GpuCompilerContext {
                 CodegenResult {
                     abi,
                     func_names: Vec::new(),
+                    func_linkages: Vec::new(),
                     metas: Vec::new(),
                     code: Vec::new(),
                     extern_symbols: Vec::new(),
@@ -1925,6 +1928,7 @@ impl GpuCompilerContext {
                         CodegenResult {
                             abi,
                             func_names,
+                            func_linkages: Vec::new(),
                             metas,
                             code,
                             extern_symbols: Vec::new(),
@@ -2342,6 +2346,8 @@ mod tests {
             name: ".str.gpu_wave5".into(),
             align: 16,
             bytes: b"gpu\0".to_vec(),
+            writable: false,
+            linkage: gpucxx_ir::SymbolLinkage::Internal,
         });
 
         let f0 = vec![
@@ -2434,6 +2440,217 @@ mod tests {
         assert_eq!(res_big.relocs.len(), 2);
         assert_eq!(res_big.relocs[0].kind, RelocKind::RipRel32 as u32);
         assert_eq!(res_big.relocs[1].kind, RelocKind::CallRel32 as u32);
+    }
+
+    #[test]
+    fn gpu_codegen_executes_atomic_rmw_cmpxchg_fence_and_fsqrt64() {
+        let Some(ctx) = try_open_ctx() else {
+            return;
+        };
+
+        let rmw_imm = |width: i64, subop: i64| -> i64 { (width & 0xFF) | ((subop & 0xFF) << 8) };
+        let cas_imm = |width: i64, want_flag: bool, desired: u16| -> i64 {
+            (width & 0xFF) | ((want_flag as i64) << 8) | ((desired as i64) << 16)
+        };
+
+        let mut m = IrModule::default();
+        let mut add_fn = |name: &str, param_count: u32, reg_count: u32, insts: Vec<IrInst>| {
+            let off = m.insts.len() as u32;
+            let cnt = insts.len() as u32;
+            m.func_names.push(name.into());
+            m.funcs.push(IrFuncHeader {
+                inst_offset: off,
+                inst_count: cnt,
+                reg_count,
+                param_count,
+            });
+            m.insts.extend(insts);
+        };
+
+        // 0..17: 3 widths (8, 4, 1) x 6 subops (Add, Sub, Xchg, And, Or, Xor) + Fence
+        for &w in &[8i64, 4, 1] {
+            for subop in 0..=5i64 {
+                add_fn(
+                    &format!("rmw_w{w}_s{subop}"),
+                    2,
+                    3,
+                    vec![
+                        IrInst::new(IrOp::Param, 0, 0, 0, 0),
+                        IrInst::new(IrOp::Param, 1, 0, 0, 1),
+                        IrInst::new(IrOp::AtomicRmw, 2, 0, 1, rmw_imm(w, subop)),
+                        IrInst::new(IrOp::Fence, 0, 0, 0, 0),
+                        IrInst::new(IrOp::Ret, 0, 2, 0, 0),
+                    ],
+                );
+            }
+        }
+
+        // 18..23: AtomicCmpXchg across widths 8, 4, 1 (old value & i1 flag, desired = ConstI64 0x42)
+        for &w in &[8i64, 4, 1] {
+            for &want_flag in &[false, true] {
+                add_fn(
+                    &format!("cas_w{w}_f{}", want_flag as u8),
+                    2,
+                    4,
+                    vec![
+                        IrInst::new(IrOp::Param, 0, 0, 0, 0),      // ptr
+                        IrInst::new(IrOp::Param, 1, 0, 0, 1),      // expected
+                        IrInst::new(IrOp::ConstI64, 2, 0, 0, 0x42),// desired = 0x42
+                        IrInst::new(IrOp::AtomicCmpXchg, 3, 0, 1, cas_imm(w, want_flag, 2)),
+                        IrInst::new(IrOp::Fence, 0, 0, 0, 0),
+                        IrInst::new(IrOp::Ret, 0, 3, 0, 0),
+                    ],
+                );
+            }
+        }
+
+        // 24: FSqrt64 + Fence
+        add_fn(
+            "fsqrt64_fn",
+            1,
+            3,
+            vec![
+                IrInst::new(IrOp::Param, 0, 0, 0, 0),
+                IrInst::new(IrOp::Fence, 0, 0, 0, 0),
+                IrInst::new(IrOp::FSqrt64, 1, 0, 0, 0),
+                IrInst::new(IrOp::Ret, 0, 1, 0, 0),
+            ],
+        );
+
+        let res = ctx
+            .codegen_module_gpu(&m, TargetAbi::Win64)
+            .expect("codegen_module_gpu (Wave 6 atomics & fsqrt64) failed");
+        for (idx, mt) in res.metas.iter().enumerate() {
+            assert_eq!(mt.status, 0, "func {idx} ({}) failed with status {}", m.func_names[idx], mt.status);
+        }
+        // Also test SysV ABI compilation on GPU
+        let res_sysv = ctx
+            .codegen_module_gpu(&m, TargetAbi::SysV)
+            .expect("codegen_module_gpu SysV (Wave 6) failed");
+        assert!(res_sysv.metas.iter().all(|mt| mt.status == 0));
+
+        // 1. 64-bit AtomicRmw (funcs 0..6)
+        let mut v64: u64 = 100;
+        let p64 = (&mut v64 as *mut u64) as i64;
+        assert_eq!(jit_eval_i64(&res, 0, p64, 25), 100);
+        assert_eq!(v64, 125);
+        assert_eq!(jit_eval_i64(&res, 1, p64, 35), 125);
+        assert_eq!(v64, 90);
+        assert_eq!(jit_eval_i64(&res, 2, p64, 0xF0F0), 90);
+        assert_eq!(v64, 0xF0F0);
+        assert_eq!(jit_eval_i64(&res, 3, p64, 0xFF00), 0xF0F0);
+        assert_eq!(v64, 0xF000);
+        assert_eq!(jit_eval_i64(&res, 4, p64, 0x00AA), 0xF000);
+        assert_eq!(v64, 0xF0AA);
+        assert_eq!(jit_eval_i64(&res, 5, p64, 0xFFFF), 0xF0AA);
+        assert_eq!(v64, 0x0F55);
+
+        // 2. 32-bit AtomicRmw (funcs 6..12)
+        let mut v32: [u32; 2] = [0x8000_0010, 0xCAFE_BABE];
+        let p32 = v32.as_mut_ptr() as i64;
+        assert_eq!(jit_eval_i64(&res, 6, p32, 5), 0x8000_0010);
+        assert_eq!(v32, [0x8000_0015, 0xCAFE_BABE]);
+        assert_eq!(jit_eval_i64(&res, 7, p32, 0x15), 0x8000_0015);
+        assert_eq!(v32, [0x8000_0000, 0xCAFE_BABE]);
+        assert_eq!(jit_eval_i64(&res, 8, p32, 0x1234_5678), 0x8000_0000);
+        assert_eq!(v32, [0x1234_5678, 0xCAFE_BABE]);
+        assert_eq!(jit_eval_i64(&res, 9, p32, 0x0000_FFFF), 0x1234_5678);
+        assert_eq!(v32, [0x0000_5678, 0xCAFE_BABE]);
+        assert_eq!(jit_eval_i64(&res, 10, p32, 0xA000_0001), 0x0000_5678);
+        assert_eq!(v32, [0xA000_5679, 0xCAFE_BABE]);
+        assert_eq!(jit_eval_i64(&res, 11, p32, 0xA000_0009), 0xA000_5679);
+        assert_eq!(v32, [0x0000_5670, 0xCAFE_BABE]);
+
+        // 3. 8-bit AtomicRmw (funcs 12..18)
+        let mut v8: [u8; 4] = [0xF0, 0x11, 0x22, 0x33];
+        let p8 = v8.as_mut_ptr() as i64;
+        assert_eq!(jit_eval_i64(&res, 12, p8, 0x05), 0xF0);
+        assert_eq!(v8, [0xF5, 0x11, 0x22, 0x33]);
+        assert_eq!(jit_eval_i64(&res, 13, p8, 0x05), 0xF5);
+        assert_eq!(v8, [0xF0, 0x11, 0x22, 0x33]);
+        assert_eq!(jit_eval_i64(&res, 14, p8, 0xAA), 0xF0);
+        assert_eq!(v8, [0xAA, 0x11, 0x22, 0x33]);
+        assert_eq!(jit_eval_i64(&res, 15, p8, 0x0F), 0xAA);
+        assert_eq!(v8, [0x0A, 0x11, 0x22, 0x33]);
+        assert_eq!(jit_eval_i64(&res, 16, p8, 0x50), 0x0A);
+        assert_eq!(v8, [0x5A, 0x11, 0x22, 0x33]);
+        assert_eq!(jit_eval_i64(&res, 17, p8, 0xFF), 0x5A);
+        assert_eq!(v8, [0xA5, 0x11, 0x22, 0x33]);
+
+        // 4. AtomicCmpXchg (funcs 18..24)
+        v64 = 777;
+        assert_eq!(jit_eval_i64(&res, 18, p64, 555), 777); // mismatch -> returns old
+        assert_eq!(v64, 777);
+        assert_eq!(jit_eval_i64(&res, 18, p64, 777), 777); // match -> writes 0x42
+        assert_eq!(v64, 0x42);
+        v64 = 888;
+        assert_eq!(jit_eval_i64(&res, 19, p64, 111), 0); // mismatch -> flag 0
+        assert_eq!(jit_eval_i64(&res, 19, p64, 888), 1); // match -> flag 1
+        assert_eq!(v64, 0x42);
+
+        v32[0] = (-5i32) as u32;
+        assert_eq!(jit_eval_i64(&res, 20, p32, -5i64), ((-5i32) as u32) as i64);
+        assert_eq!(v32, [0x42, 0xCAFE_BABE]);
+        assert_eq!(jit_eval_i64(&res, 21, p32, 0), 0);
+        v32[0] = 99;
+        assert_eq!(jit_eval_i64(&res, 21, p32, 99), 1);
+        assert_eq!(v32, [0x42, 0xCAFE_BABE]);
+
+        v8[0] = 0xFE;
+        assert_eq!(jit_eval_i64(&res, 22, p8, -2i64), 0xFE);
+        assert_eq!(v8, [0x42, 0x11, 0x22, 0x33]);
+        assert_eq!(jit_eval_i64(&res, 23, p8, 0), 0);
+        v8[0] = 0x77;
+        assert_eq!(jit_eval_i64(&res, 23, p8, 0x77), 1);
+        assert_eq!(v8, [0x42, 0x11, 0x22, 0x33]);
+
+        // 5. FSqrt64 (func 24): sqrt(2.25) == 1.5, sqrt(144.0) == 12.0
+        assert_eq!(
+            jit_eval_i64(&res, 24, 2.25f64.to_bits() as i64, 0) as u64,
+            1.5f64.to_bits()
+        );
+        assert_eq!(
+            jit_eval_i64(&res, 24, 144.0f64.to_bits() as i64, 0) as u64,
+            12.0f64.to_bits()
+        );
+
+        // 6. General kernel (> 64 vregs): exercise AtomicRmw, AtomicCmpXchg, Fence, FSqrt64
+        let mut m_big = IrModule::default();
+        let mut big = vec![
+            IrInst::new(IrOp::Param, 0, 0, 0, 0), // ptr
+            IrInst::new(IrOp::Param, 1, 0, 0, 1), // f64 bits
+        ];
+        for r in 2u16..70u16 {
+            big.push(IrInst::new(IrOp::ConstI64, r, 0, 0, 1));
+        }
+        big.push(IrInst::new(IrOp::AtomicRmw, 70, 0, 69, rmw_imm(8, 0))); // *ptr += 1 -> old
+        big.push(IrInst::new(IrOp::ConstI64, 71, 0, 0, 500));
+        big.push(IrInst::new(IrOp::ConstI64, 72, 0, 0, 101));
+        big.push(IrInst::new(IrOp::AtomicCmpXchg, 73, 0, 72, cas_imm(8, true, 71))); // *ptr: 101 -> 500 (flag=1)
+        big.push(IrInst::new(IrOp::Fence, 0, 0, 0, 0));
+        big.push(IrInst::new(IrOp::FSqrt64, 74, 1, 0, 0)); // sqrt(144.0) -> 12.0
+        big.push(IrInst::new(IrOp::F64ToI64, 75, 74, 0, 0)); // 12
+        big.push(IrInst::new(IrOp::Add, 76, 70, 73, 0)); // 100 + 1 = 101
+        big.push(IrInst::new(IrOp::Add, 77, 76, 75, 0)); // 101 + 12 = 113
+        big.push(IrInst::new(IrOp::Ret, 0, 77, 0, 0));
+        m_big.func_names.push("big_wave6".into());
+        m_big.funcs.push(IrFuncHeader {
+            inst_offset: 0,
+            inst_count: big.len() as u32,
+            reg_count: 78,
+            param_count: 2,
+        });
+        m_big.insts = big;
+
+        let res_big = ctx
+            .codegen_module_gpu(&m_big, TargetAbi::Win64)
+            .expect("codegen_module_gpu (big Wave 6) failed");
+        v64 = 100;
+        assert_eq!(
+            jit_eval_i64(&res_big, 0, p64, 144.0f64.to_bits() as i64),
+            113
+        );
+        assert_eq!(v64, 500);
     }
 
     #[test]

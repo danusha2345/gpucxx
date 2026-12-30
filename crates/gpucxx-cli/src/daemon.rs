@@ -39,7 +39,9 @@ use gpucxx_codegen::{
     codegen_module_cpu, optimize_ir_module, write_coff_x64, write_elf64_x86_64,
 };
 use gpucxx_cuda::GpuCompilerContext;
-use gpucxx_ir::{CodegenResult, DataSymbol, IrFuncHeader, IrInst, IrModule, TargetAbi};
+use gpucxx_ir::{
+    CodegenResult, DataSymbol, IrFuncHeader, IrInst, IrModule, SymbolLinkage, TargetAbi,
+};
 
 use crate::{find_kernel_binary, format_gpu_device_label};
 use crate::wrapper::json_escape;
@@ -48,6 +50,7 @@ use crate::wrapper::json_escape;
 pub const DEFAULT_PORT: u16 = 45901;
 
 const FRAME_MAGIC: [u8; 4] = *b"GCXD";
+const V06_LINKAGE_MAGIC: [u8; 4] = *b"GCV6";
 const OP_STATUS: u8 = 1;
 const OP_STOP: u8 = 2;
 const OP_COMPILE_IR: u8 = 3;
@@ -623,7 +626,7 @@ fn write_error_response(stream: &mut TcpStream, msg: &str) -> std::io::Result<()
 }
 
 /// Encode a `COMPILE_IR` request payload (abi, emit format, optimize flag, and flat `IrModule`
-/// including `extern_symbols` and `data_symbols`).
+/// including `extern_symbols`, `data_symbols`, `func_linkages`, and data mutability/linkage).
 pub fn encode_compile_payload(
     module: &IrModule,
     abi: TargetAbi,
@@ -637,6 +640,13 @@ pub fn encode_compile_payload(
             module.funcs.len()
         ));
     }
+    if module.func_linkages.len() > module.funcs.len() {
+        return Err(format!(
+            "IrModule func_linkages len ({}) > funcs len ({})",
+            module.func_linkages.len(),
+            module.funcs.len()
+        ));
+    }
     let num_funcs = u32::try_from(module.funcs.len())
         .map_err(|_| "IrModule function count exceeds u32::MAX".to_string())?;
     let num_insts = u32::try_from(module.insts.len())
@@ -645,6 +655,12 @@ pub fn encode_compile_payload(
         .map_err(|_| "IrModule extern_symbols count exceeds u32::MAX".to_string())?;
     let num_data = u32::try_from(module.data_symbols.len())
         .map_err(|_| "IrModule data_symbols count exceeds u32::MAX".to_string())?;
+    let emit_v06_tail = !module.func_linkages.is_empty() || !module.data_symbols.is_empty();
+    let v06_tail_bytes = if emit_v06_tail {
+        4 + 4 + module.func_linkages.len() + module.data_symbols.len() * 2
+    } else {
+        0
+    };
 
     let names_bytes: usize = module.func_names.iter().map(|n| 2 + n.len()).sum();
     let externs_bytes: usize = module.extern_symbols.iter().map(|s| 2 + s.len()).sum();
@@ -660,7 +676,8 @@ pub fn encode_compile_payload(
         + 4
         + externs_bytes
         + 4
-        + data_bytes;
+        + data_bytes
+        + v06_tail_bytes;
     let mut buf = Vec::with_capacity(total_cap);
 
     let abi_byte: u8 = match abi {
@@ -718,6 +735,21 @@ pub fn encode_compile_payload(
         buf.extend_from_slice(&ds.align.to_le_bytes());
         buf.extend_from_slice(&blen.to_le_bytes());
         buf.extend_from_slice(&ds.bytes);
+    }
+
+    // Appended v0.6+ linkage & writable-data metadata section.
+    if emit_v06_tail {
+        let num_fl = u32::try_from(module.func_linkages.len())
+            .map_err(|_| "IrModule func_linkages count exceeds u32::MAX".to_string())?;
+        buf.extend_from_slice(&V06_LINKAGE_MAGIC);
+        buf.extend_from_slice(&num_fl.to_le_bytes());
+        for &lk in &module.func_linkages {
+            buf.push(lk as u8);
+        }
+        for ds in &module.data_symbols {
+            buf.push(u8::from(ds.writable));
+            buf.push(ds.linkage as u8);
+        }
     }
 
     Ok(buf)
@@ -830,9 +862,10 @@ pub fn decode_compile_payload(payload: &[u8]) -> Result<(TargetAbi, bool, bool, 
         });
     }
 
-    // Backwards-friendly optional v0.5+ tail: extern_symbols + data_symbols.
+    // Backwards-friendly optional v0.5+ tail: extern_symbols + data_symbols (+ optional v0.6 linkage tail).
     let mut extern_symbols = Vec::new();
     let mut data_symbols = Vec::new();
+    let mut func_linkages = Vec::new();
     if pos < payload.len() {
         if pos + 4 > payload.len() {
             return Err("truncated COMPILE_IR extern_symbols count".to_string());
@@ -888,7 +921,59 @@ pub fn decode_compile_payload(payload: &[u8]) -> Result<(TargetAbi, bool, bool, 
             let bytes = payload[pos..pos + blen].to_vec();
             pos += blen;
 
-            data_symbols.push(DataSymbol { name, align, bytes });
+            data_symbols.push(DataSymbol {
+                name,
+                align,
+                bytes,
+                writable: false,
+                linkage: SymbolLinkage::External,
+            });
+        }
+
+        // Optional v0.6 linkage & writable-data tail (`"GCV6"`).
+        if pos < payload.len() {
+            if pos + 8 > payload.len() || payload[pos..pos + 4] != V06_LINKAGE_MAGIC {
+                return Err(format!(
+                    "COMPILE_IR payload has {} unexpected trailing byte(s)",
+                    payload.len() - pos
+                ));
+            }
+            pos += 4;
+            let num_fl = u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if num_fl > num_funcs {
+                return Err(format!(
+                    "COMPILE_IR func_linkages count ({num_fl}) exceeds num_funcs ({num_funcs})"
+                ));
+            }
+            let needed = num_fl
+                .checked_add(num_data.saturating_mul(2))
+                .ok_or_else(|| "COMPILE_IR v0.6 tail size overflow".to_string())?;
+            if pos + needed > payload.len() {
+                return Err("truncated COMPILE_IR v0.6 linkage metadata".to_string());
+            }
+            let decode_lk = |b: u8| -> Result<SymbolLinkage, String> {
+                match b {
+                    0 => Ok(SymbolLinkage::External),
+                    1 => Ok(SymbolLinkage::Internal),
+                    2 => Ok(SymbolLinkage::WeakOdr),
+                    other => Err(format!("invalid SymbolLinkage byte `{other}`")),
+                }
+            };
+            func_linkages.reserve(num_fl);
+            for _ in 0..num_fl {
+                func_linkages.push(decode_lk(payload[pos])?);
+                pos += 1;
+            }
+            for ds in &mut data_symbols {
+                ds.writable = match payload[pos] {
+                    0 => false,
+                    1 => true,
+                    other => return Err(format!("invalid DataSymbol writable byte `{other}`")),
+                };
+                ds.linkage = decode_lk(payload[pos + 1])?;
+                pos += 2;
+            }
         }
 
         if pos != payload.len() {
@@ -905,6 +990,7 @@ pub fn decode_compile_payload(payload: &[u8]) -> Result<(TargetAbi, bool, bool, 
         optimize,
         IrModule {
             func_names,
+            func_linkages,
             funcs,
             insts,
             extern_symbols,
@@ -1096,6 +1182,7 @@ mod tests {
         ];
         IrModule {
             func_names: vec!["fib".to_string()],
+            func_linkages: Vec::new(),
             funcs: vec![IrFuncHeader {
                 inst_offset: 0,
                 inst_count: insts.len() as u32,
@@ -1274,6 +1361,7 @@ mod tests {
 
         let module = IrModule {
             func_names: vec!["format_lut".to_string()],
+            func_linkages: vec![SymbolLinkage::WeakOdr],
             funcs: vec![IrFuncHeader {
                 inst_offset: 0,
                 inst_count: insts.len() as u32,
@@ -1291,11 +1379,15 @@ mod tests {
                     name: ".str.0".to_string(),
                     align: 1,
                     bytes: b"gpucxx-real-cpp\0".to_vec(),
+                    writable: false,
+                    linkage: SymbolLinkage::Internal,
                 },
                 DataSymbol {
                     name: "LUT".to_string(),
                     align: 8,
                     bytes: lut_bytes,
+                    writable: true,
+                    linkage: SymbolLinkage::WeakOdr,
                 },
             ],
         };

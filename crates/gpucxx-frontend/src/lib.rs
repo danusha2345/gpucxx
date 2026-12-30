@@ -235,6 +235,7 @@ impl<'a> Parser<'a> {
 
         Ok(IrModule {
             func_names,
+            func_linkages: Vec::new(),
             funcs,
             insts,
             extern_symbols: Vec::new(),

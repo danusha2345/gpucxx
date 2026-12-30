@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use gpucxx_ir::{DataSymbol, IrFuncHeader, IrInst, IrModule, IrOp};
+use gpucxx_ir::{DataSymbol, IrFuncHeader, IrInst, IrModule, IrOp, SymbolLinkage};
 
 /// Codegen limits shared with `gpucxx-codegen` and CUDA kernels.
 const MAX_LABELS: usize = 256;
@@ -381,6 +381,36 @@ enum BinOpKind {
     FSub,
     FMul,
     FDiv,
+    FRem,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AtomicOrdering {
+    Unordered,
+    Monotonic,
+    Acquire,
+    Release,
+    AcqRel,
+    SeqCst,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AtomicRmwOp {
+    Add,
+    Sub,
+    Xchg,
+    And,
+    Or,
+    Xor,
+    Nand,
+    Max,
+    Min,
+    UMax,
+    UMin,
+    FAdd,
+    FSub,
+    FMax,
+    FMin,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -502,6 +532,24 @@ enum ParsedInst {
         ty: LlvmType,
         val: Val,
         ptr: Val,
+        is_seq_cst: bool,
+    },
+    AtomicRmw {
+        dst: String,
+        op: AtomicRmwOp,
+        ty: LlvmType,
+        ptr: Val,
+        val: Val,
+    },
+    CmpXchg {
+        dst: String,
+        ty: LlvmType,
+        ptr: Val,
+        cmp: Val,
+        new_val: Val,
+    },
+    Fence {
+        is_hw_seq_cst: bool,
     },
     Call {
         dst: Option<String>,
@@ -618,7 +666,16 @@ impl ParsedInst {
                 };
                 Some((dst.as_str(), res_ty))
             }
-            ParsedInst::Load { dst, ty, .. } => Some((dst.as_str(), ty.clone())),
+            ParsedInst::Load { dst, ty, .. } | ParsedInst::AtomicRmw { dst, ty, .. } => {
+                Some((dst.as_str(), ty.clone()))
+            }
+            ParsedInst::CmpXchg { dst, ty, .. } => Some((
+                dst.as_str(),
+                LlvmType::Struct {
+                    packed: false,
+                    fields: vec![ty.clone(), LlvmType::Int(1)],
+                },
+            )),
             ParsedInst::Call {
                 dst: Some(d),
                 ret_ty,
@@ -696,6 +753,10 @@ struct ParsedFunc {
     is_varargs: bool,
     /// True if defined with `internal` or `private` linkage (not externally linkable across `.obj`s).
     is_internal: bool,
+    /// Resolved symbol linkage (`External`, `Internal`, or `WeakOdr`).
+    linkage: SymbolLinkage,
+    /// True if defined with `available_externally` (inline hint only; never emitted into object files).
+    is_available_externally: bool,
     blocks: Vec<ParsedBlock>,
     header_error: Option<String>,
 }
@@ -703,8 +764,10 @@ struct ParsedFunc {
 #[derive(Debug, Default)]
 struct ParsedModule {
     structs: HashMap<String, LlvmType>,
-    /// Parsed module-local constant data (`private`/`internal`/`unnamed_addr` constants <= 64 KiB).
-    const_globals: HashMap<String, DataSymbol>,
+    /// Parsed module constant and mutable static data symbols (`<= 64 KiB` pure data initializers).
+    data_globals: HashMap<String, DataSymbol>,
+    /// Source-ordered names of `data_globals` so exported globals emit deterministically.
+    data_global_order: Vec<String>,
     funcs: Vec<ParsedFunc>,
 }
 
@@ -1508,6 +1571,7 @@ fn parse_val(c: &mut Cursor<'_>, expected_ty: Option<&LlvmType>) -> Result<Val, 
             } else {
                 let v = tok
                     .parse::<i128>()
+                    .or_else(|_| tok.parse::<u128>().map(|u| u as i128))
                     .map_err(|e| format!("invalid integer literal `{tok}`: {e}"))?;
                 Ok(Val::Int(v))
             }
@@ -1586,7 +1650,7 @@ fn decode_const_init(
     *c = saved_kw;
 
     match resolved {
-        LlvmType::Int(w) if matches!(w, 1 | 8 | 16 | 32 | 64) => {
+        LlvmType::Int(w) if matches!(w, 1 | 8 | 16 | 32 | 64 | 128) => {
             let val = parse_val(c, Some(&LlvmType::Int(w)))?;
             let n = match val {
                 Val::Int(v) => v,
@@ -1598,6 +1662,7 @@ fn decode_const_init(
                 16 => out.extend_from_slice(&(n as u16).to_le_bytes()),
                 32 => out.extend_from_slice(&(n as u32).to_le_bytes()),
                 64 => out.extend_from_slice(&(n as u64).to_le_bytes()),
+                128 => out.extend_from_slice(&(n as u128).to_le_bytes()),
                 _ => unreachable!(),
             }
             Ok(())
@@ -1761,87 +1826,91 @@ fn decode_const_init(
     }
 }
 
-/// Parse a top-level `@name = ... constant ...` declaration into a [`DataSymbol`] when it is a
-/// module-local constant (`private`/`internal`/`unnamed_addr` / `local_unnamed_addr`) with pure
-/// static data <= `MAX_DATA_SYMBOL_BYTES`. Exported/mutable/relocated globals return `None` and
-/// are referenced purely as external symbol relocations.
-fn parse_global_constant(
+/// Parse a top-level `@name = ... (constant|global) ...` declaration into a [`DataSymbol`] when
+/// it has pure static data `<= MAX_DATA_SYMBOL_BYTES` (no pointer/symbol relocations, no TLS,
+/// no custom section, and not an `external` / `available_externally` / `dllimport` declaration).
+fn parse_global_data(
     line: &str,
     structs: &HashMap<String, LlvmType>,
 ) -> Option<DataSymbol> {
     let clean = strip_trailing_metadata(line);
     let mut c = Cursor::new(clean);
     let name = c.read_sigil_name(b'@').ok()?;
-    if !c.eat_byte(b'=') {
+    if name.starts_with("llvm.") || !c.eat_byte(b'=') {
         return None;
     }
 
-    let mut is_local_eligible = false;
-    let mut is_constant = false;
-    let mut is_thread_local = false;
+    let mut linkage = SymbolLinkage::External;
+    let mut saw_comdat = false;
 
-    loop {
+    let writable = loop {
         c.skip_ws();
         let Some(w) = c.read_word() else {
             return None;
         };
         match w {
-            "constant" => {
-                is_constant = true;
-                break;
+            "constant" => break false,
+            "global" => break true,
+            "alias" | "ifunc" => {
+                return None;
             }
-            "global" | "alias" | "ifunc" => {
-                break;
-            }
-            "private" | "internal" | "unnamed_addr" | "local_unnamed_addr" => {
-                is_local_eligible = true;
-            }
-            "thread_local" => {
-                is_thread_local = true;
-                if c.peek() == Some(b'(') {
-                    let _ = c.read_balanced(b'(', b')');
-                }
-            }
-            "addrspace" | "comdat" => {
-                if c.peek() == Some(b'(') {
-                    let _ = c.read_balanced(b'(', b')');
-                }
-            }
-            "dso_local"
-            | "dso_preemptable"
-            | "linkonce_odr"
-            | "linkonce"
-            | "weak_odr"
-            | "weak"
+            "thread_local"
             | "external"
-            | "common"
-            | "appending"
             | "extern_weak"
             | "available_externally"
+            | "dllimport"
+            | "appending" => {
+                return None;
+            }
+            "private" | "internal" => {
+                linkage = SymbolLinkage::Internal;
+            }
+            "linkonce_odr" | "linkonce" | "weak_odr" | "weak" | "common" => {
+                linkage = SymbolLinkage::WeakOdr;
+            }
+            "comdat" => {
+                saw_comdat = true;
+                if c.peek() == Some(b'(') {
+                    let _ = c.read_balanced(b'(', b')');
+                }
+            }
+            "addrspace" => {
+                if c.peek() == Some(b'(') {
+                    let _ = c.read_balanced(b'(', b')');
+                }
+            }
+            "unnamed_addr"
+            | "local_unnamed_addr"
+            | "dso_local"
+            | "dso_preemptable"
             | "default"
             | "hidden"
             | "protected"
-            | "dllimport"
             | "dllexport"
             | "externally_initialized" => {}
             _ => {
                 return None;
             }
         }
-    }
-
-    if !is_constant || !is_local_eligible || is_thread_local {
-        return None;
-    }
+    };
 
     let ty = parse_type(&mut c).ok()?;
-    let mut bytes = Vec::new();
-    decode_const_init(&mut c, &ty, structs, &mut bytes, 0).ok()?;
-    if bytes.is_empty() || bytes.len() > MAX_DATA_SYMBOL_BYTES {
+    c.skip_ws();
+    if c.is_eof() || c.peek() == Some(b',') {
+        // External declaration without initializer.
         return None;
     }
 
-    // Parse optional trailing `, align N` (skipping `, comdat`, `, section "..."`, etc.).
+    let mut bytes = Vec::new();
+    decode_const_init(&mut c, &ty, structs, &mut bytes, 0).ok()?;
+    if bytes.is_empty() {
+        bytes.push(0);
+    }
+    if bytes.len() > MAX_DATA_SYMBOL_BYTES {
+        return None;
+    }
+
+    // Parse optional trailing `, align N`, `, comdat(...)`, etc. Reject explicit custom sections.
     let mut align = type_size_align(&ty, structs, 0)
         .map(|(_, a)| a)
         .unwrap_or(1)
@@ -1853,20 +1922,32 @@ fn parse_global_constant(
                 align = align.max(a);
             }
         } else if c.eat_keyword("comdat") {
+            saw_comdat = true;
             if c.peek() == Some(b'(') {
                 let _ = c.read_balanced(b'(', b')');
             }
         } else if c.eat_keyword("section") {
+            return None;
+        } else if c.eat_keyword("partition") || c.eat_keyword("code_model") {
             let _ = c.read_quoted();
+        } else if c.eat_keyword("no_sanitize_address")
+            || c.eat_keyword("sanitize_address_dyninit")
+        {
         } else {
             break;
         }
+    }
+
+    if saw_comdat && linkage == SymbolLinkage::External {
+        linkage = SymbolLinkage::WeakOdr;
     }
 
     Some(DataSymbol {
         name,
         align: align.min(4096) as u32,
         bytes,
+        writable,
+        linkage,
     })
 }
 
@@ -2017,17 +2098,22 @@ fn parse_module(ll: &str) -> ParsedModule {
             }
 
             let func = parse_function(&header, &body_lines);
-            module.funcs.push(func);
+            if !func.is_available_externally {
+                module.funcs.push(func);
+            }
             continue;
         }
 
         idx += 1;
     }
 
-    // Decode constant globals after all `%struct = type ...` definitions are known.
+    // Decode constant and writable globals after all `%struct = type ...` definitions are known.
     for gline in &raw_globals {
-        if let Some(ds) = parse_global_constant(gline, &module.structs) {
-            module.const_globals.insert(ds.name.clone(), ds);
+        if let Some(ds) = parse_global_data(gline, &module.structs) {
+            if !module.data_globals.contains_key(&ds.name) {
+                module.data_global_order.push(ds.name.clone());
+            }
+            module.data_globals.insert(ds.name.clone(), ds);
         }
     }
 
@@ -2075,6 +2161,8 @@ fn parse_function(header: &str, body_lines: &[String]) -> ParsedFunc {
             sret_param_idx: None,
             is_varargs: false,
             is_internal: false,
+            linkage: SymbolLinkage::External,
+            is_available_externally: false,
             blocks: Vec::new(),
             header_error: Some(format!("malformed define header: `{header_no_brace}`")),
         };
@@ -2092,6 +2180,8 @@ fn parse_function(header: &str, body_lines: &[String]) -> ParsedFunc {
                 sret_param_idx: None,
                 is_varargs: false,
                 is_internal: false,
+                linkage: SymbolLinkage::External,
+                is_available_externally: false,
                 blocks: Vec::new(),
                 header_error: Some(format!("failed to parse function name: {e}")),
             };
@@ -2104,20 +2194,30 @@ fn parse_function(header: &str, body_lines: &[String]) -> ParsedFunc {
         .strip_prefix("define")
         .unwrap_or(&header_no_brace[..at_pos])
         .trim();
-    let is_internal = {
+    let (mut linkage, is_available_externally) = {
         let mut lc = Cursor::new(prefix);
-        let mut found = false;
+        let mut lk = SymbolLinkage::External;
+        let mut avail_ext = false;
         while let Some(w) = lc.read_word() {
-            if matches!(w, "internal" | "private") {
-                found = true;
-                break;
+            match w {
+                "available_externally" => {
+                    avail_ext = true;
+                }
+                "internal" | "private" => {
+                    lk = SymbolLinkage::Internal;
+                }
+                "linkonce_odr" | "linkonce" | "weak_odr" | "weak" | "comdat" => {
+                    lk = SymbolLinkage::WeakOdr;
+                }
+                _ => {}
             }
             if lc.peek() == Some(b'(') {
                 let _ = lc.read_balanced(b'(', b')');
             }
         }
-        found
+        (lk, avail_ext)
     };
+    let is_internal = linkage == SymbolLinkage::Internal;
     let mut pc = Cursor::new(prefix);
     skip_attrs(&mut pc);
     let ret_ty = match parse_type(&mut pc) {
@@ -2130,6 +2230,8 @@ fn parse_function(header: &str, body_lines: &[String]) -> ParsedFunc {
                 sret_param_idx: None,
                 is_varargs: false,
                 is_internal,
+                linkage,
+                is_available_externally,
                 blocks: Vec::new(),
                 header_error: Some(format!("failed to parse return type in `{prefix}`: {e}")),
             };
@@ -2147,11 +2249,48 @@ fn parse_function(header: &str, body_lines: &[String]) -> ParsedFunc {
                 sret_param_idx: None,
                 is_varargs: false,
                 is_internal,
+                linkage,
+                is_available_externally,
                 blocks: Vec::new(),
                 header_error: Some(format!("failed to parse parameter list: {e}")),
             };
         }
     };
+    // Scan trailing function attributes after `(...)` for `comdat` / `comdat($...)`.
+    if linkage == SymbolLinkage::External {
+        let mut sc = nc;
+        loop {
+            sc.skip_ws();
+            match sc.peek() {
+                None => break,
+                Some(b'"') => {
+                    if sc.read_quoted().is_err() {
+                        break;
+                    }
+                }
+                Some(b'(') => {
+                    if sc.read_balanced(b'(', b')').is_err() {
+                        break;
+                    }
+                }
+                Some(b'[') => {
+                    if sc.read_balanced(b'[', b']').is_err() {
+                        break;
+                    }
+                }
+                Some(_) => {
+                    if let Some(w) = sc.read_word() {
+                        if w == "comdat" {
+                            linkage = SymbolLinkage::WeakOdr;
+                            break;
+                        }
+                    } else {
+                        sc.pos += 1;
+                    }
+                }
+            }
+        }
+    }
     let params_inner = raw_params[1..raw_params.len() - 1].trim();
     let mut params = Vec::new();
     let mut sret_param_idx: Option<usize> = None;
@@ -2176,6 +2315,8 @@ fn parse_function(header: &str, body_lines: &[String]) -> ParsedFunc {
                         sret_param_idx,
                         is_varargs,
                         is_internal,
+                        linkage,
+                        is_available_externally,
                         blocks: Vec::new(),
                         header_error: Some(format!("failed to parse param `{p}`: {e}")),
                     };
@@ -2192,6 +2333,8 @@ fn parse_function(header: &str, body_lines: &[String]) -> ParsedFunc {
                     sret_param_idx,
                     is_varargs,
                     is_internal,
+                    linkage,
+                    is_available_externally,
                     blocks: Vec::new(),
                     header_error: Some(format!("unsupported aggregate ABI param `{p}`")),
                 };
@@ -2205,6 +2348,8 @@ fn parse_function(header: &str, body_lines: &[String]) -> ParsedFunc {
                         sret_param_idx,
                         is_varargs,
                         is_internal,
+                        linkage,
+                        is_available_externally,
                         blocks: Vec::new(),
                         header_error: Some(format!("unsupported aggregate ABI param `{p}`")),
                     };
@@ -2274,6 +2419,8 @@ fn parse_function(header: &str, body_lines: &[String]) -> ParsedFunc {
         sret_param_idx,
         is_varargs,
         is_internal,
+        linkage,
+        is_available_externally,
         blocks,
         header_error: None,
     }
@@ -2339,7 +2486,7 @@ fn parse_instruction(line: &str) -> ParsedInst {
         "alloca" => parse_alloca(dst, &mut c),
         "phi" => parse_phi(dst, &mut c),
         "add" | "sub" | "mul" | "sdiv" | "udiv" | "srem" | "urem" | "and" | "or" | "xor"
-        | "shl" | "ashr" | "lshr" | "fadd" | "fsub" | "fmul" | "fdiv" => {
+        | "shl" | "ashr" | "lshr" | "fadd" | "fsub" | "fmul" | "fdiv" | "frem" => {
             parse_binop(dst, opcode, &mut c)
         }
         "fneg" => parse_fneg(dst, &mut c),
@@ -2354,6 +2501,9 @@ fn parse_instruction(line: &str) -> ParsedInst {
         "ptradd" => parse_ptradd(dst, &mut c),
         "load" => parse_load(dst, &mut c),
         "store" => parse_store(&mut c),
+        "atomicrmw" => parse_atomicrmw(dst, &mut c),
+        "cmpxchg" => parse_cmpxchg(dst, &mut c),
+        "fence" => parse_fence(&mut c),
         "call" => parse_call(dst, &mut c),
         "invoke" => parse_invoke(dst, &mut c),
         "freeze" => parse_freeze(dst, &mut c),
@@ -2457,6 +2607,7 @@ fn parse_binop(dst: Option<String>, opcode: &str, c: &mut Cursor<'_>) -> Result<
         "fsub" => BinOpKind::FSub,
         "fmul" => BinOpKind::FMul,
         "fdiv" => BinOpKind::FDiv,
+        "frem" => BinOpKind::FRem,
         _ => unreachable!(),
     };
     // Strip integer overflow/exact/disjoint flags and FP fast-math flags.
@@ -2652,34 +2803,168 @@ fn parse_gep(dst: Option<String>, c: &mut Cursor<'_>) -> Result<ParsedInst, Stri
     })
 }
 
+fn parse_syncscope_and_ordering(
+    c: &mut Cursor<'_>,
+) -> Result<(Option<String>, AtomicOrdering), String> {
+    let mut scope = None;
+    if c.eat_keyword("syncscope") {
+        let raw = c.read_balanced(b'(', b')')?;
+        let inner = raw[1..raw.len() - 1].trim();
+        let mut sc = Cursor::new(inner);
+        if let Ok(s) = sc.read_quoted() {
+            scope = Some(s);
+        }
+    }
+    let ord_str = c
+        .read_word()
+        .ok_or_else(|| "expected atomic memory ordering".to_string())?;
+    let ord = match ord_str {
+        "unordered" => AtomicOrdering::Unordered,
+        "monotonic" => AtomicOrdering::Monotonic,
+        "acquire" => AtomicOrdering::Acquire,
+        "release" => AtomicOrdering::Release,
+        "acq_rel" => AtomicOrdering::AcqRel,
+        "seq_cst" => AtomicOrdering::SeqCst,
+        other => return Err(format!("unknown atomic ordering `{other}`")),
+    };
+    Ok((scope, ord))
+}
+
 fn parse_load(dst: Option<String>, c: &mut Cursor<'_>) -> Result<ParsedInst, String> {
     let dst = dst.ok_or_else(|| "load missing destination".to_string())?;
-    if c.eat_keyword("atomic") {
-        return Err("unsupported atomic load".into());
+    let mut is_atomic = false;
+    loop {
+        if c.eat_keyword("atomic") {
+            is_atomic = true;
+        } else if c.eat_keyword("volatile") {
+        } else {
+            break;
+        }
     }
-    let _ = c.eat_keyword("volatile");
     let ty = parse_type(c)?;
+    if is_atomic && !ty.is_scalar_value() {
+        return Err(format!("unsupported non-scalar atomic load `{ty:?}`"));
+    }
     if !c.eat_byte(b',') {
         return Err("expected ',' in load".into());
     }
     let ptr_ty = parse_type(c)?;
     let ptr = parse_val(c, Some(&ptr_ty))?;
+    if is_atomic {
+        let _ = parse_syncscope_and_ordering(c)?;
+    }
     Ok(ParsedInst::Load { dst, ty, ptr })
 }
 
 fn parse_store(c: &mut Cursor<'_>) -> Result<ParsedInst, String> {
-    if c.eat_keyword("atomic") {
-        return Err("unsupported atomic store".into());
+    let mut is_atomic = false;
+    loop {
+        if c.eat_keyword("atomic") {
+            is_atomic = true;
+        } else if c.eat_keyword("volatile") {
+        } else {
+            break;
+        }
     }
-    let _ = c.eat_keyword("volatile");
     let ty = parse_type(c)?;
+    if is_atomic && !ty.is_scalar_value() {
+        return Err(format!("unsupported non-scalar atomic store `{ty:?}`"));
+    }
     let val = parse_val(c, Some(&ty))?;
     if !c.eat_byte(b',') {
         return Err("expected ',' in store".into());
     }
     let ptr_ty = parse_type(c)?;
     let ptr = parse_val(c, Some(&ptr_ty))?;
-    Ok(ParsedInst::Store { ty, val, ptr })
+    let mut is_seq_cst = false;
+    if is_atomic {
+        let (scope, ord) = parse_syncscope_and_ordering(c)?;
+        if ord == AtomicOrdering::SeqCst && scope.as_deref() != Some("singlethread") {
+            is_seq_cst = true;
+        }
+    }
+    Ok(ParsedInst::Store {
+        ty,
+        val,
+        ptr,
+        is_seq_cst,
+    })
+}
+
+fn parse_atomicrmw(dst: Option<String>, c: &mut Cursor<'_>) -> Result<ParsedInst, String> {
+    let dst = dst.ok_or_else(|| "atomicrmw missing destination".to_string())?;
+    let _ = c.eat_keyword("volatile");
+    let op_str = c
+        .read_word()
+        .ok_or_else(|| "atomicrmw missing operation".to_string())?;
+    let op = match op_str {
+        "add" => AtomicRmwOp::Add,
+        "sub" => AtomicRmwOp::Sub,
+        "xchg" => AtomicRmwOp::Xchg,
+        "and" => AtomicRmwOp::And,
+        "or" => AtomicRmwOp::Or,
+        "xor" => AtomicRmwOp::Xor,
+        "nand" => AtomicRmwOp::Nand,
+        "max" => AtomicRmwOp::Max,
+        "min" => AtomicRmwOp::Min,
+        "umax" => AtomicRmwOp::UMax,
+        "umin" => AtomicRmwOp::UMin,
+        "fadd" => AtomicRmwOp::FAdd,
+        "fsub" => AtomicRmwOp::FSub,
+        "fmax" => AtomicRmwOp::FMax,
+        "fmin" => AtomicRmwOp::FMin,
+        other => return Err(format!("unsupported atomicrmw op `{other}`")),
+    };
+    let ptr_ty = parse_type(c)?;
+    let ptr = parse_val(c, Some(&ptr_ty))?;
+    if !c.eat_byte(b',') {
+        return Err("expected ',' in atomicrmw".into());
+    }
+    let ty = parse_type(c)?;
+    let val = parse_val(c, Some(&ty))?;
+    let _ = parse_syncscope_and_ordering(c)?;
+    Ok(ParsedInst::AtomicRmw {
+        dst,
+        op,
+        ty,
+        ptr,
+        val,
+    })
+}
+
+fn parse_cmpxchg(dst: Option<String>, c: &mut Cursor<'_>) -> Result<ParsedInst, String> {
+    let dst = dst.ok_or_else(|| "cmpxchg missing destination".to_string())?;
+    while c.eat_keyword("weak") || c.eat_keyword("volatile") {}
+    let ptr_ty = parse_type(c)?;
+    let ptr = parse_val(c, Some(&ptr_ty))?;
+    if !c.eat_byte(b',') {
+        return Err("expected ',' after cmpxchg ptr".into());
+    }
+    let ty = parse_type(c)?;
+    let cmp = parse_val(c, Some(&ty))?;
+    if !c.eat_byte(b',') {
+        return Err("expected ',' after cmpxchg expected value".into());
+    }
+    let _ty2 = parse_type(c)?;
+    let new_val = parse_val(c, Some(&ty))?;
+    let _ = parse_syncscope_and_ordering(c)?;
+    let _ = c
+        .read_word()
+        .ok_or_else(|| "expected cmpxchg failure ordering".to_string())?;
+    Ok(ParsedInst::CmpXchg {
+        dst,
+        ty,
+        ptr,
+        cmp,
+        new_val,
+    })
+}
+
+fn parse_fence(c: &mut Cursor<'_>) -> Result<ParsedInst, String> {
+    let (scope, ord) = parse_syncscope_and_ordering(c)?;
+    let is_hw_seq_cst =
+        ord == AtomicOrdering::SeqCst && scope.as_deref() != Some("singlethread");
+    Ok(ParsedInst::Fence { is_hw_seq_cst })
 }
 
 fn parse_call_core(
@@ -3050,9 +3335,17 @@ fn rewrite_inst_vals(inst: &mut ParsedInst, map: &HashMap<String, Val>) {
             }
         }
         ParsedInst::Load { ptr, .. } => rewrite_val(ptr, map),
-        ParsedInst::Store { val, ptr, .. } => {
+        ParsedInst::Store { val, ptr, .. }
+        | ParsedInst::AtomicRmw { ptr, val, .. } => {
             rewrite_val(val, map);
             rewrite_val(ptr, map);
+        }
+        ParsedInst::CmpXchg {
+            ptr, cmp, new_val, ..
+        } => {
+            rewrite_val(ptr, map);
+            rewrite_val(cmp, map);
+            rewrite_val(new_val, map);
         }
         ParsedInst::Call { callee, args, .. } | ParsedInst::Invoke { callee, args, .. } => {
             if let Callee::Indirect(v) = callee {
@@ -3182,6 +3475,26 @@ fn rename_inst_all(
             rename_v(val);
             rename_v(ptr);
         }
+        ParsedInst::AtomicRmw {
+            dst, ptr, val, ..
+        } => {
+            rename_d(dst);
+            rename_v(ptr);
+            rename_v(val);
+        }
+        ParsedInst::CmpXchg {
+            dst,
+            ptr,
+            cmp,
+            new_val,
+            ..
+        } => {
+            rename_d(dst);
+            rename_v(ptr);
+            rename_v(cmp);
+            rename_v(new_val);
+        }
+        ParsedInst::Fence { .. } => {}
         ParsedInst::Call {
             dst, callee, args, ..
         } => {
@@ -3320,6 +3633,7 @@ fn propagate_single_store_ptr_allocas(func: &mut ParsedFunc) {
                         ty: LlvmType::Ptr,
                         val,
                         ptr: Val::Local(p),
+                        is_seq_cst: false,
                     } if ptr_allocas.contains(p) => {
                         mark_use(val);
                         stores.entry(p.clone()).or_default().push((bi, ii, val.clone()));
@@ -3443,9 +3757,17 @@ fn visit_inst_vals<F: FnMut(&Val)>(inst: &ParsedInst, f: &mut F) {
             }
         }
         ParsedInst::Load { ptr, .. } => visit_val_rec(ptr, f),
-        ParsedInst::Store { val, ptr, .. } => {
+        ParsedInst::Store { val, ptr, .. }
+        | ParsedInst::AtomicRmw { ptr, val, .. } => {
             visit_val_rec(val, f);
             visit_val_rec(ptr, f);
+        }
+        ParsedInst::CmpXchg {
+            ptr, cmp, new_val, ..
+        } => {
+            visit_val_rec(ptr, f);
+            visit_val_rec(cmp, f);
+            visit_val_rec(new_val, f);
         }
         ParsedInst::Call { callee, args, .. } | ParsedInst::Invoke { callee, args, .. } => {
             if let Callee::Indirect(v) = callee {
@@ -3544,11 +3866,9 @@ fn inline_alloca_escaping_calls(
             break;
         }
         let alloca_derived = collect_alloca_derived(func);
-        if alloca_derived.is_empty() {
-            break;
-        }
 
-        // Find the first call passing an alloca-derived pointer to a local defined callee.
+        // Find the first call either passing an alloca-derived pointer to a local defined callee,
+        // or calling a small internal helper whose signature uses > MAX_PARAMS or aggregate types.
         let mut target_site: Option<(usize, usize, String)> = None;
         'search: for (bi, b) in func.blocks.iter().enumerate() {
             for (ii, inst) in b.insts.iter().enumerate() {
@@ -3561,12 +3881,6 @@ fn inline_alloca_escaping_calls(
                     if is_ignorable_intrinsic(callee) || callee.starts_with("llvm.") {
                         continue;
                     }
-                    let passes_alloca = args.iter().any(|(_, v)| {
-                        matches!(v, Val::Local(n) if alloca_derived.contains(n))
-                    });
-                    if !passes_alloca {
-                        continue;
-                    }
                     if let Some(cf) = all_funcs.get(callee) {
                         if cf.header_error.is_some()
                             || cf.is_varargs
@@ -3574,6 +3888,17 @@ fn inline_alloca_escaping_calls(
                             || cf.name == func.name
                             || cf.params.len() != args.len()
                         {
+                            continue;
+                        }
+                        let passes_alloca = !alloca_derived.is_empty()
+                            && args.iter().any(|(_, v)| {
+                                matches!(v, Val::Local(n) if alloca_derived.contains(n))
+                            });
+                        let needs_abi_inline = cf.is_internal
+                            && ((cf.ret_ty != LlvmType::Void && !cf.ret_ty.is_scalar_value())
+                                || cf.params.iter().any(|(pty, _)| !pty.is_scalar_value())
+                                || cf.params.len() > MAX_PARAMS);
+                        if !passes_alloca && !needs_abi_inline {
                             continue;
                         }
                         let c_insts: usize = cf.blocks.iter().map(|cb| cb.insts.len()).sum();
@@ -3829,11 +4154,39 @@ fn rewrite_term_target(term: &mut ParsedInst, from: &str, to: &str) -> bool {
 /// chains (`A -> B`), thread empty trampoline blocks (`br label %next`), and deduplicate
 /// trivial constant-return blocks before label assignment.
 fn simplify_cfg(func: &mut ParsedFunc) {
+    // Desugar `invoke` into `call` + `br label %normal_target` upfront so unwind blocks
+    // become unreachable and linear `invoke -> normal_cont` chains merge cleanly!
+    for b in &mut func.blocks {
+        if let Some(ParsedInst::Invoke { .. }) = b.insts.last() {
+            if let Some(ParsedInst::Invoke {
+                dst,
+                ret_ty,
+                callee,
+                args,
+                is_varargs,
+                normal_target,
+                ..
+            }) = b.insts.pop()
+            {
+                b.insts.push(ParsedInst::Call {
+                    dst,
+                    ret_ty,
+                    callee,
+                    args,
+                    is_varargs,
+                });
+                b.insts.push(ParsedInst::BrUncond {
+                    target: normal_target,
+                });
+            }
+        }
+    }
+
     if func.blocks.len() <= 1 {
         return;
     }
 
-    for _round in 0..16 {
+    for _round in 0..256 {
         let mut changed = false;
 
         // 1. Fold constant / degenerate terminators.
@@ -4448,6 +4801,7 @@ fn analyze_sroa(
                     ty,
                     val,
                     ptr: Val::Local(p),
+                    ..
                 } if ptr_map.contains_key(p) => {
                     visit_val_rec(val, &mut |v| mark_if_alloca_ptr(v, &ptr_map, &mut escaped));
                     let (root, off) = ptr_map.get(p).unwrap().clone();
@@ -4740,8 +5094,110 @@ fn is_memset_intrinsic(name: &str) -> bool {
     name.starts_with("llvm.memset.")
 }
 
+/// Map standard C `<math.h>` / `<cmath>` floating-point calls (`sqrt`, `sqrtf`, `fma`, `fmaf`,
+/// `fabs`, `copysign`, `floor`, `ceil`, `trunc`, `round`, `fmin`, `fmax`, `fmod`, `ldexp`,
+/// `log`, `log2`, `log10`, `exp`, `exp2`) to in-register LLVM intrinsic names so they never
+/// fall through to GPR-only `IrOp::CallExtern` (`XMM0` vs `RCX`/`RAX` ABI mismatch).
+fn map_libm_to_llvm_intrinsic(
+    name: &str,
+    ret_ty: &LlvmType,
+    args: &[(LlvmType, Val)],
+) -> Option<&'static str> {
+    if !ret_ty.is_float_ty() {
+        return None;
+    }
+    match (name, args) {
+        ("sqrt", [(LlvmType::Double, _)]) if *ret_ty == LlvmType::Double => Some("llvm.sqrt.f64"),
+        ("sqrtf", [(LlvmType::Float, _)]) if *ret_ty == LlvmType::Float => Some("llvm.sqrt.f32"),
+        ("fabs", [(LlvmType::Double, _)]) if *ret_ty == LlvmType::Double => Some("llvm.fabs.f64"),
+        ("fabsf", [(LlvmType::Float, _)]) if *ret_ty == LlvmType::Float => Some("llvm.fabs.f32"),
+        ("floor", [(LlvmType::Double, _)]) if *ret_ty == LlvmType::Double => Some("llvm.floor.f64"),
+        ("floorf", [(LlvmType::Float, _)]) if *ret_ty == LlvmType::Float => Some("llvm.floor.f32"),
+        ("ceil", [(LlvmType::Double, _)]) if *ret_ty == LlvmType::Double => Some("llvm.ceil.f64"),
+        ("ceilf", [(LlvmType::Float, _)]) if *ret_ty == LlvmType::Float => Some("llvm.ceil.f32"),
+        ("trunc", [(LlvmType::Double, _)]) if *ret_ty == LlvmType::Double => Some("llvm.trunc.f64"),
+        ("truncf", [(LlvmType::Float, _)]) if *ret_ty == LlvmType::Float => Some("llvm.trunc.f32"),
+        ("round" | "rint" | "nearbyint", [(LlvmType::Double, _)])
+            if *ret_ty == LlvmType::Double =>
+        {
+            Some("llvm.round.f64")
+        }
+        ("roundf" | "rintf" | "nearbyintf", [(LlvmType::Float, _)])
+            if *ret_ty == LlvmType::Float =>
+        {
+            Some("llvm.round.f32")
+        }
+        ("log", [(LlvmType::Double, _)]) if *ret_ty == LlvmType::Double => Some("llvm.log.f64"),
+        ("logf", [(LlvmType::Float, _)]) if *ret_ty == LlvmType::Float => Some("llvm.log.f32"),
+        ("log2", [(LlvmType::Double, _)]) if *ret_ty == LlvmType::Double => Some("llvm.log2.f64"),
+        ("log2f", [(LlvmType::Float, _)]) if *ret_ty == LlvmType::Float => Some("llvm.log2.f32"),
+        ("log10", [(LlvmType::Double, _)]) if *ret_ty == LlvmType::Double => Some("llvm.log10.f64"),
+        ("log10f", [(LlvmType::Float, _)]) if *ret_ty == LlvmType::Float => Some("llvm.log10.f32"),
+        ("exp", [(LlvmType::Double, _)]) if *ret_ty == LlvmType::Double => Some("llvm.exp.f64"),
+        ("expf", [(LlvmType::Float, _)]) if *ret_ty == LlvmType::Float => Some("llvm.exp.f32"),
+        ("exp2", [(LlvmType::Double, _)]) if *ret_ty == LlvmType::Double => Some("llvm.exp2.f64"),
+        ("exp2f", [(LlvmType::Float, _)]) if *ret_ty == LlvmType::Float => Some("llvm.exp2.f32"),
+        ("copysign", [(LlvmType::Double, _), (LlvmType::Double, _)])
+            if *ret_ty == LlvmType::Double =>
+        {
+            Some("llvm.copysign.f64")
+        }
+        ("copysignf", [(LlvmType::Float, _), (LlvmType::Float, _)])
+            if *ret_ty == LlvmType::Float =>
+        {
+            Some("llvm.copysign.f32")
+        }
+        ("fmin", [(LlvmType::Double, _), (LlvmType::Double, _)])
+            if *ret_ty == LlvmType::Double =>
+        {
+            Some("llvm.minnum.f64")
+        }
+        ("fminf", [(LlvmType::Float, _), (LlvmType::Float, _)]) if *ret_ty == LlvmType::Float => {
+            Some("llvm.minnum.f32")
+        }
+        ("fmax", [(LlvmType::Double, _), (LlvmType::Double, _)])
+            if *ret_ty == LlvmType::Double =>
+        {
+            Some("llvm.maxnum.f64")
+        }
+        ("fmaxf", [(LlvmType::Float, _), (LlvmType::Float, _)]) if *ret_ty == LlvmType::Float => {
+            Some("llvm.maxnum.f32")
+        }
+        ("fmod", [(LlvmType::Double, _), (LlvmType::Double, _)])
+            if *ret_ty == LlvmType::Double =>
+        {
+            Some("llvm.fmod.f64")
+        }
+        ("fmodf", [(LlvmType::Float, _), (LlvmType::Float, _)]) if *ret_ty == LlvmType::Float => {
+            Some("llvm.fmod.f32")
+        }
+        ("ldexp" | "scalbn", [(LlvmType::Double, _), (LlvmType::Int(32), _)])
+            if *ret_ty == LlvmType::Double =>
+        {
+            Some("llvm.ldexp.f64.i32")
+        }
+        ("ldexpf" | "scalbnf", [(LlvmType::Float, _), (LlvmType::Int(32), _)])
+            if *ret_ty == LlvmType::Float =>
+        {
+            Some("llvm.ldexp.f32.i32")
+        }
+        ("fma", [(LlvmType::Double, _), (LlvmType::Double, _), (LlvmType::Double, _)])
+            if *ret_ty == LlvmType::Double =>
+        {
+            Some("llvm.fma.f64")
+        }
+        ("fmaf", [(LlvmType::Float, _), (LlvmType::Float, _), (LlvmType::Float, _)])
+            if *ret_ty == LlvmType::Float =>
+        {
+            Some("llvm.fma.f32")
+        }
+        _ => None,
+    }
+}
+
 struct LoweredFuncDraft {
     name: String,
+    linkage: SymbolLinkage,
     param_count: u32,
     reg_count: u32,
     insts: Vec<IrInst>,
@@ -4764,12 +5220,16 @@ fn lower_module(parsed: &ParsedModule) -> Result<(IrModule, LlvmImportReport), S
         .iter()
         .map(|f| (f.name.clone(), f.clone()))
         .collect();
-    let defined_names: HashSet<String> = func_map.keys().cloned().collect();
+    let func_linkages: HashMap<String, SymbolLinkage> = parsed
+        .funcs
+        .iter()
+        .map(|f| (f.name.clone(), f.linkage))
+        .collect();
 
     let mut drafts: Vec<LoweredFuncDraft> = Vec::new();
 
     for f in &parsed.funcs {
-        match lower_single_function(f, &parsed.structs, &func_map, &defined_names) {
+        match lower_single_function(f, &parsed.structs, &func_map, &func_linkages) {
             Ok(draft) => drafts.push(draft),
             Err(reason) => {
                 report.skipped_fns += 1;
@@ -4844,7 +5304,7 @@ fn lower_module(parsed: &ParsedModule) -> Result<(IrModule, LlvmImportReport), S
         let idx = ir_mod.extern_symbols.len();
         ir_mod.extern_symbols.push(sym.to_string());
         extern_sym_index.insert(sym.to_string(), idx);
-        if let Some(ds) = parsed.const_globals.get(sym) {
+        if let Some(ds) = parsed.data_globals.get(sym) {
             if data_sym_seen.insert(sym.to_string()) {
                 ir_mod.data_symbols.push(ds.clone());
             }
@@ -4866,6 +5326,7 @@ fn lower_module(parsed: &ParsedModule) -> Result<(IrModule, LlvmImportReport), S
         let inst_offset = ir_mod.insts.len() as u32;
         let inst_count = d.insts.len() as u32;
         ir_mod.func_names.push(d.name);
+        ir_mod.func_linkages.push(d.linkage);
         ir_mod.funcs.push(IrFuncHeader {
             inst_offset,
             inst_count,
@@ -4873,6 +5334,16 @@ fn lower_module(parsed: &ParsedModule) -> Result<(IrModule, LlvmImportReport), S
             param_count: d.param_count,
         });
         ir_mod.insts.extend(d.insts);
+    }
+
+    // Also emit exported (`External`) global variables defined in this TU even if no local
+    // function referenced them, so external TUs linking against this `.obj`/`.o` resolve them.
+    for gname in &parsed.data_global_order {
+        if let Some(ds) = parsed.data_globals.get(gname) {
+            if ds.linkage == SymbolLinkage::External && data_sym_seen.insert(gname.clone()) {
+                ir_mod.data_symbols.push(ds.clone());
+            }
+        }
     }
 
     report.imported_fns = ir_mod.funcs.len();
@@ -4914,7 +5385,7 @@ enum RoundMode {
 
 struct FnEmitter<'a> {
     structs: &'a HashMap<String, LlvmType>,
-    defined_names: &'a HashSet<String>,
+    func_linkages: &'a HashMap<String, SymbolLinkage>,
     insts: Vec<IrInst>,
     call_sites: Vec<(usize, String)>,
     extern_sym_refs: Vec<(usize, String)>,
@@ -6700,6 +7171,731 @@ impl<'a> FnEmitter<'a> {
             BinOpKind::FSub => self.emit(IrOp::FSub64, d, l, r, 0),
             BinOpKind::FMul => self.emit(IrOp::FMul64, d, l, r, 0),
             BinOpKind::FDiv => self.emit(IrOp::FDiv64, d, l, r, 0),
+            BinOpKind::FRem => {
+                let q = self.alloc_reg()?;
+                self.emit(IrOp::FDiv64, q, l, r, 0);
+                let qt = self.alloc_reg()?;
+                self.emit_f64_round_op(qt, q, RoundMode::Trunc)?;
+                let prod = self.alloc_reg()?;
+                self.emit(IrOp::FMul64, prod, qt, r, 0);
+                self.emit(IrOp::FSub64, d, l, prod, 0);
+            }
+        }
+        Ok(())
+    }
+
+    /// Pure-register IEEE-754 binary64 `ldexp(x, k)` (`x * 2^k`) using 3 monotonic normal power-of-2
+    /// factors so subnormals, overflow (`+inf`), underflow (`0.0`), `-0.0`, and `NaN` are exact.
+    fn emit_f64_ldexp(&mut self, dst: u16, x: u16, k_i64: u16) -> Result<(), String> {
+        let min_k = self.emit_const(-2098)?;
+        let max_k = self.emit_const(2098)?;
+        let lt_min = self.alloc_reg()?;
+        self.emit(IrOp::CmpLt, lt_min, k_i64, min_k, 0);
+        let kc1 = self.alloc_reg()?;
+        self.emit_select_bits(kc1, lt_min, min_k, k_i64)?;
+        let gt_max = self.alloc_reg()?;
+        self.emit(IrOp::CmpGt, gt_max, kc1, max_k, 0);
+        let kc = self.alloc_reg()?;
+        self.emit_select_bits(kc, gt_max, max_k, kc1)?;
+
+        let c3 = self.emit_const(3)?;
+        let c2 = self.emit_const(2)?;
+        let k1 = self.alloc_reg()?;
+        self.emit(IrOp::Div, k1, kc, c3, 0);
+        let rem = self.alloc_reg()?;
+        self.emit(IrOp::Sub, rem, kc, k1, 0);
+        let k2 = self.alloc_reg()?;
+        self.emit(IrOp::Div, k2, rem, c2, 0);
+        let k3 = self.alloc_reg()?;
+        self.emit(IrOp::Sub, k3, rem, k2, 0);
+
+        let bias = self.emit_const(1023)?;
+        let c52 = self.emit_const(52)?;
+        let mut cur = x;
+        for ki in [k1, k2, k3] {
+            let ei = self.alloc_reg()?;
+            self.emit(IrOp::Add, ei, ki, bias, 0);
+            let pow2 = self.alloc_reg()?;
+            self.emit(IrOp::Shl, pow2, ei, c52, 0);
+            let next = self.alloc_reg()?;
+            self.emit(IrOp::FMul64, next, cur, pow2, 0);
+            cur = next;
+        }
+        self.emit(IrOp::Copy, dst, cur, 0, 0);
+        Ok(())
+    }
+
+    /// Pure-register IEEE-754 binary64 `ln` (`mode=0`), `log2` (`mode=1`), and `log10` (`mode=2`).
+    fn emit_f64_log_family(&mut self, dst: u16, x: u16, mode: u8) -> Result<(), String> {
+        let abs_mask = self.emit_const(0x7FFF_FFFF_FFFF_FFFF)?;
+        let mant_mask = self.emit_const(0x000F_FFFF_FFFF_FFFF)?;
+        let one_f = self.emit_const((1.0f64).to_bits() as i64)?;
+        let inf_bits = self.emit_const(0x7FF0_0000_0000_0000)?;
+        let ninf_bits = self.emit_const(0xFFF0_0000_0000_0000u64 as i64)?;
+        let qnan_bits = self.emit_const(0x7FF8_0000_0000_0000)?;
+        let zero = self.emit_const(0)?;
+        let c52 = self.emit_const(52)?;
+
+        let ax = self.alloc_reg()?;
+        self.emit(IrOp::BitAnd, ax, x, abs_mask, 0);
+        let is_zero = self.alloc_reg()?;
+        self.emit(IrOp::CmpEq, is_zero, ax, zero, 0);
+        let is_nan = self.alloc_reg()?;
+        self.emit(IrOp::CmpGt, is_nan, ax, inf_bits, 0);
+        let x_lt0 = self.alloc_reg()?;
+        self.emit(IrOp::CmpLt, x_lt0, x, zero, 0);
+        let nz = self.alloc_reg()?;
+        self.emit(IrOp::CmpNe, nz, ax, zero, 0);
+        let is_neg = self.alloc_reg()?;
+        self.emit(IrOp::BitAnd, is_neg, x_lt0, nz, 0);
+        let is_pinf = self.alloc_reg()?;
+        self.emit(IrOp::CmpEq, is_pinf, x, inf_bits, 0);
+
+        // Pre-normalize subnormal positive inputs by 2^54.
+        let e_top = self.alloc_reg()?;
+        self.emit(IrOp::Shr, e_top, ax, c52, 0);
+        let e_is0 = self.alloc_reg()?;
+        self.emit(IrOp::CmpEq, e_is0, e_top, zero, 0);
+        let is_sub = self.alloc_reg()?;
+        self.emit(IrOp::BitAnd, is_sub, e_is0, nz, 0);
+        let two54 = self.emit_const((18014398509481984.0f64).to_bits() as i64)?;
+        let scale_in = self.alloc_reg()?;
+        self.emit_select_bits(scale_in, is_sub, two54, one_f)?;
+        let xn = self.alloc_reg()?;
+        self.emit(IrOp::FMul64, xn, x, scale_in, 0);
+
+        let axn = self.alloc_reg()?;
+        self.emit(IrOp::BitAnd, axn, xn, abs_mask, 0);
+        let e_raw = self.alloc_reg()?;
+        self.emit(IrOp::Shr, e_raw, axn, c52, 0);
+        let bias_norm = self.emit_const(1023)?;
+        let bias_sub = self.emit_const(1023 + 54)?;
+        let eff_bias = self.alloc_reg()?;
+        self.emit_select_bits(eff_bias, is_sub, bias_sub, bias_norm)?;
+        let k0 = self.alloc_reg()?;
+        self.emit(IrOp::Sub, k0, e_raw, eff_bias, 0);
+
+        let mant_bits = self.alloc_reg()?;
+        self.emit(IrOp::BitAnd, mant_bits, axn, mant_mask, 0);
+        let m0 = self.alloc_reg()?;
+        self.emit(IrOp::BitOr, m0, mant_bits, one_f, 0);
+
+        // Fold m0 from [1.0, 2.0) into [sqrt(0.5), sqrt(2.0)] around 1.0.
+        let sqrt2 = self.emit_const(std::f64::consts::SQRT_2.to_bits() as i64)?;
+        let half = self.emit_const((0.5f64).to_bits() as i64)?;
+        let gt_s2 = self.alloc_reg()?;
+        self.emit(IrOp::FCmpLt64, gt_s2, sqrt2, m0, 0);
+        let m_half = self.alloc_reg()?;
+        self.emit(IrOp::FMul64, m_half, m0, half, 0);
+        let m = self.alloc_reg()?;
+        self.emit_select_bits(m, gt_s2, m_half, m0)?;
+        let k = self.alloc_reg()?;
+        self.emit(IrOp::Add, k, k0, gt_s2, 0);
+        let kf = self.alloc_reg()?;
+        self.emit(IrOp::I64ToF64, kf, k, 0, 0);
+
+        // u = (m - 1) / (m + 1), |u| <= 3 - 2*sqrt(2) ~= 0.171573, t = u^2.
+        let num = self.alloc_reg()?;
+        self.emit(IrOp::FSub64, num, m, one_f, 0);
+        let den = self.alloc_reg()?;
+        self.emit(IrOp::FAdd64, den, m, one_f, 0);
+        let u = self.alloc_reg()?;
+        self.emit(IrOp::FDiv64, u, num, den, 0);
+        let two_u = self.alloc_reg()?;
+        self.emit(IrOp::FAdd64, two_u, u, u, 0);
+        let t = self.alloc_reg()?;
+        self.emit(IrOp::FMul64, t, u, u, 0);
+
+        let mut q = self.emit_const((1.0f64 / 19.0).to_bits() as i64)?;
+        for &denom in &[17.0f64, 15.0, 13.0, 11.0, 9.0, 7.0, 5.0, 3.0] {
+            let c = self.emit_const((1.0f64 / denom).to_bits() as i64)?;
+            let p = self.alloc_reg()?;
+            self.emit(IrOp::FMul64, p, q, t, 0);
+            let s = self.alloc_reg()?;
+            self.emit(IrOp::FAdd64, s, p, c, 0);
+            q = s;
+        }
+        let tq = self.alloc_reg()?;
+        self.emit(IrOp::FMul64, tq, t, q, 0);
+        let tail = self.alloc_reg()?;
+        self.emit(IrOp::FMul64, tail, two_u, tq, 0);
+        let ln_m = self.alloc_reg()?;
+        self.emit(IrOp::FAdd64, ln_m, two_u, tail, 0);
+
+        let res_norm = if mode == 1 {
+            let log2_e = self.emit_const(std::f64::consts::LOG2_E.to_bits() as i64)?;
+            let frac = self.alloc_reg()?;
+            self.emit(IrOp::FMul64, frac, ln_m, log2_e, 0);
+            let out = self.alloc_reg()?;
+            self.emit(IrOp::FAdd64, out, kf, frac, 0);
+            out
+        } else {
+            let ln2_hi = self.emit_const((0.693147180369123816490f64).to_bits() as i64)?;
+            let ln2_lo = self.emit_const((1.90821492927058770002e-10f64).to_bits() as i64)?;
+            let hi = self.alloc_reg()?;
+            self.emit(IrOp::FMul64, hi, kf, ln2_hi, 0);
+            let lo = self.alloc_reg()?;
+            self.emit(IrOp::FMul64, lo, kf, ln2_lo, 0);
+            let mid = self.alloc_reg()?;
+            self.emit(IrOp::FAdd64, mid, ln_m, lo, 0);
+            let ln_x = self.alloc_reg()?;
+            self.emit(IrOp::FAdd64, ln_x, hi, mid, 0);
+            if mode == 2 {
+                let log10_e = self.emit_const(std::f64::consts::LOG10_E.to_bits() as i64)?;
+                let out = self.alloc_reg()?;
+                self.emit(IrOp::FMul64, out, ln_x, log10_e, 0);
+                out
+            } else {
+                ln_x
+            }
+        };
+
+        let r1 = self.alloc_reg()?;
+        self.emit_select_bits(r1, is_pinf, inf_bits, res_norm)?;
+        let r2 = self.alloc_reg()?;
+        self.emit_select_bits(r2, is_zero, ninf_bits, r1)?;
+        let bad = self.alloc_reg()?;
+        self.emit(IrOp::BitOr, bad, is_nan, is_neg, 0);
+        self.emit_select_bits(dst, bad, qnan_bits, r2)
+    }
+
+    /// Pure-register IEEE-754 binary64 `exp(x)` (`is_exp2=false`) and `exp2(x)` (`is_exp2=true`).
+    fn emit_f64_exp_family(&mut self, dst: u16, x: u16, is_exp2: bool) -> Result<(), String> {
+        let is_nan = self.emit_f64_is_nan(x)?;
+        let inf_bits = self.emit_const(0x7FF0_0000_0000_0000)?;
+        let zero_f = self.emit_const(0)?;
+        let one_f = self.emit_const((1.0f64).to_bits() as i64)?;
+
+        let (hi_lim_v, lo_lim_v) = if is_exp2 {
+            (1024.0f64, -1075.0f64)
+        } else {
+            (709.782712893384f64, -745.1332191019412f64)
+        };
+        let hi_lim = self.emit_const(hi_lim_v.to_bits() as i64)?;
+        let lo_lim = self.emit_const(lo_lim_v.to_bits() as i64)?;
+        let is_ov = self.alloc_reg()?;
+        self.emit(IrOp::FCmpLt64, is_ov, hi_lim, x, 0);
+        let is_un = self.alloc_reg()?;
+        self.emit(IrOp::FCmpLt64, is_un, x, lo_lim, 0);
+
+        // Clamp working x into safe range before F64ToI64.
+        let c1 = self.alloc_reg()?;
+        self.emit_select_bits(c1, is_ov, hi_lim, x)?;
+        let xc1 = self.alloc_reg()?;
+        self.emit_select_bits(xc1, is_un, lo_lim, c1)?;
+        let xc = self.alloc_reg()?;
+        self.emit_select_bits(xc, is_nan, zero_f, xc1)?;
+
+        let scaled = if is_exp2 {
+            xc
+        } else {
+            let log2_e = self.emit_const(std::f64::consts::LOG2_E.to_bits() as i64)?;
+            let s = self.alloc_reg()?;
+            self.emit(IrOp::FMul64, s, xc, log2_e, 0);
+            s
+        };
+        let kf = self.alloc_reg()?;
+        self.emit_f64_round_op(kf, scaled, RoundMode::Round)?;
+        let k = self.alloc_reg()?;
+        self.emit(IrOp::F64ToI64, k, kf, 0, 0);
+
+        let ln2_hi = self.emit_const((0.693147180369123816490f64).to_bits() as i64)?;
+        let ln2_lo = self.emit_const((1.90821492927058770002e-10f64).to_bits() as i64)?;
+        let r = if is_exp2 {
+            let d = self.alloc_reg()?;
+            self.emit(IrOp::FSub64, d, xc, kf, 0);
+            let r_hi = self.alloc_reg()?;
+            self.emit(IrOp::FMul64, r_hi, d, ln2_hi, 0);
+            let r_lo = self.alloc_reg()?;
+            self.emit(IrOp::FMul64, r_lo, d, ln2_lo, 0);
+            let out = self.alloc_reg()?;
+            self.emit(IrOp::FAdd64, out, r_hi, r_lo, 0);
+            out
+        } else {
+            let kh = self.alloc_reg()?;
+            self.emit(IrOp::FMul64, kh, kf, ln2_hi, 0);
+            let kl = self.alloc_reg()?;
+            self.emit(IrOp::FMul64, kl, kf, ln2_lo, 0);
+            let t1 = self.alloc_reg()?;
+            self.emit(IrOp::FSub64, t1, xc, kh, 0);
+            let out = self.alloc_reg()?;
+            self.emit(IrOp::FSub64, out, t1, kl, 0);
+            out
+        };
+
+        // Degree-12 Horner series for exp(r), |r| <= ln(2)/2 ~= 0.346574.
+        const INV_FACT: [f64; 11] = [
+            1.0 / 479001600.0,
+            1.0 / 39916800.0,
+            1.0 / 3628800.0,
+            1.0 / 362880.0,
+            1.0 / 40320.0,
+            1.0 / 5040.0,
+            1.0 / 720.0,
+            1.0 / 120.0,
+            1.0 / 24.0,
+            1.0 / 6.0,
+            1.0 / 2.0,
+        ];
+        let mut poly = self.emit_const(INV_FACT[0].to_bits() as i64)?;
+        for &coeff in &INV_FACT[1..] {
+            let c = self.emit_const(coeff.to_bits() as i64)?;
+            let p = self.alloc_reg()?;
+            self.emit(IrOp::FMul64, p, poly, r, 0);
+            let s = self.alloc_reg()?;
+            self.emit(IrOp::FAdd64, s, p, c, 0);
+            poly = s;
+        }
+        let r2 = self.alloc_reg()?;
+        self.emit(IrOp::FMul64, r2, r, r, 0);
+        let tail = self.alloc_reg()?;
+        self.emit(IrOp::FMul64, tail, r2, poly, 0);
+        let r_tail = self.alloc_reg()?;
+        self.emit(IrOp::FAdd64, r_tail, r, tail, 0);
+        let er = self.alloc_reg()?;
+        self.emit(IrOp::FAdd64, er, one_f, r_tail, 0);
+
+        let scaled_res = self.alloc_reg()?;
+        self.emit_f64_ldexp(scaled_res, er, k)?;
+        let r1 = self.alloc_reg()?;
+        self.emit_select_bits(r1, is_ov, inf_bits, scaled_res)?;
+        let r2_out = self.alloc_reg()?;
+        self.emit_select_bits(r2_out, is_un, zero_f, r1)?;
+        self.emit_select_bits(dst, is_nan, x, r2_out)
+    }
+
+    /// Lower 128-bit (`[lo, hi]`) arithmetic, bitwise, and constant/variable shift operations.
+    fn emit_i128_binop(
+        &mut self,
+        d_lanes: &[u16],
+        op: BinOpKind,
+        lhs: &Val,
+        rhs: &Val,
+    ) -> Result<(), String> {
+        let ty = LlvmType::Int(128);
+        let l_lanes = self.materialize_agg_val(lhs, &ty)?;
+        let (a_lo, a_hi) = (l_lanes[0], l_lanes[1]);
+        let (d_lo, d_hi) = (d_lanes[0], d_lanes[1]);
+
+        if matches!(op, BinOpKind::Shl | BinOpKind::LShr | BinOpKind::AShr) {
+            if let Val::Int(c) = *rhs {
+                let s = (c as u128).min(128) as u32;
+                match op {
+                    BinOpKind::Shl => {
+                        if s == 0 {
+                            self.emit(IrOp::Copy, d_lo, a_lo, 0, 0);
+                            self.emit(IrOp::Copy, d_hi, a_hi, 0, 0);
+                        } else if s < 64 {
+                            let sc = self.emit_const(s as i64)?;
+                            let inv = self.emit_const((64 - s) as i64)?;
+                            let nlo = self.alloc_reg()?;
+                            self.emit(IrOp::Shl, nlo, a_lo, sc, 0);
+                            let hi_p = self.alloc_reg()?;
+                            self.emit(IrOp::Shl, hi_p, a_hi, sc, 0);
+                            let lo_c = self.alloc_reg()?;
+                            self.emit_lshr(lo_c, a_lo, inv, 64)?;
+                            self.emit(IrOp::Copy, d_lo, nlo, 0, 0);
+                            self.emit(IrOp::BitOr, d_hi, hi_p, lo_c, 0);
+                        } else if s == 64 {
+                            let z = self.emit_const(0)?;
+                            self.emit(IrOp::Copy, d_lo, z, 0, 0);
+                            self.emit(IrOp::Copy, d_hi, a_lo, 0, 0);
+                        } else if s < 128 {
+                            let z = self.emit_const(0)?;
+                            let kc = self.emit_const((s - 64) as i64)?;
+                            let nhi = self.alloc_reg()?;
+                            self.emit(IrOp::Shl, nhi, a_lo, kc, 0);
+                            self.emit(IrOp::Copy, d_lo, z, 0, 0);
+                            self.emit(IrOp::Copy, d_hi, nhi, 0, 0);
+                        } else {
+                            let z = self.emit_const(0)?;
+                            self.emit(IrOp::Copy, d_lo, z, 0, 0);
+                            self.emit(IrOp::Copy, d_hi, z, 0, 0);
+                        }
+                    }
+                    BinOpKind::LShr | BinOpKind::AShr => {
+                        let is_ashr = op == BinOpKind::AShr;
+                        if s == 0 {
+                            self.emit(IrOp::Copy, d_lo, a_lo, 0, 0);
+                            self.emit(IrOp::Copy, d_hi, a_hi, 0, 0);
+                        } else if s < 64 {
+                            let sc = self.emit_const(s as i64)?;
+                            let inv = self.emit_const((64 - s) as i64)?;
+                            let lo_p = self.alloc_reg()?;
+                            self.emit_lshr(lo_p, a_lo, sc, 64)?;
+                            let hi_c = self.alloc_reg()?;
+                            self.emit(IrOp::Shl, hi_c, a_hi, inv, 0);
+                            let nhi = self.alloc_reg()?;
+                            if is_ashr {
+                                self.emit(IrOp::Shr, nhi, a_hi, sc, 0);
+                            } else {
+                                self.emit_lshr(nhi, a_hi, sc, 64)?;
+                            }
+                            self.emit(IrOp::BitOr, d_lo, lo_p, hi_c, 0);
+                            self.emit(IrOp::Copy, d_hi, nhi, 0, 0);
+                        } else if s == 64 {
+                            let nhi = if is_ashr {
+                                let c63 = self.emit_const(63)?;
+                                let sign = self.alloc_reg()?;
+                                self.emit(IrOp::Shr, sign, a_hi, c63, 0);
+                                sign
+                            } else {
+                                self.emit_const(0)?
+                            };
+                            self.emit(IrOp::Copy, d_lo, a_hi, 0, 0);
+                            self.emit(IrOp::Copy, d_hi, nhi, 0, 0);
+                        } else if s < 128 {
+                            let kc = self.emit_const((s - 64) as i64)?;
+                            let nlo = self.alloc_reg()?;
+                            let nhi = if is_ashr {
+                                self.emit(IrOp::Shr, nlo, a_hi, kc, 0);
+                                let c63 = self.emit_const(63)?;
+                                let sign = self.alloc_reg()?;
+                                self.emit(IrOp::Shr, sign, a_hi, c63, 0);
+                                sign
+                            } else {
+                                self.emit_lshr(nlo, a_hi, kc, 64)?;
+                                self.emit_const(0)?
+                            };
+                            self.emit(IrOp::Copy, d_lo, nlo, 0, 0);
+                            self.emit(IrOp::Copy, d_hi, nhi, 0, 0);
+                        } else {
+                            let fill = if is_ashr {
+                                let c63 = self.emit_const(63)?;
+                                let sign = self.alloc_reg()?;
+                                self.emit(IrOp::Shr, sign, a_hi, c63, 0);
+                                sign
+                            } else {
+                                self.emit_const(0)?
+                            };
+                            self.emit(IrOp::Copy, d_lo, fill, 0, 0);
+                            self.emit(IrOp::Copy, d_hi, fill, 0, 0);
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                return Ok(());
+            }
+
+            // Variable 128-bit shift by `b_lo & 127`.
+            let r_lanes = self.materialize_agg_val(rhs, &ty)?;
+            let m127 = self.emit_const(127)?;
+            let m63 = self.emit_const(63)?;
+            let c64 = self.emit_const(64)?;
+            let zero = self.emit_const(0)?;
+            let s = self.alloc_reg()?;
+            self.emit(IrOp::BitAnd, s, r_lanes[0], m127, 0);
+            let sh = self.alloc_reg()?;
+            self.emit(IrOp::BitAnd, sh, s, m63, 0);
+            let sh_is0 = self.alloc_reg()?;
+            self.emit(IrOp::CmpEq, sh_is0, sh, zero, 0);
+            let ge64 = self.alloc_reg()?;
+            self.emit(IrOp::CmpGe, ge64, s, c64, 0);
+            let inv_raw = self.alloc_reg()?;
+            self.emit(IrOp::Sub, inv_raw, c64, sh, 0);
+            let inv = self.alloc_reg()?;
+            self.emit(IrOp::BitAnd, inv, inv_raw, m63, 0);
+
+            match op {
+                BinOpKind::Shl => {
+                    let lo_lt = self.alloc_reg()?;
+                    self.emit(IrOp::Shl, lo_lt, a_lo, sh, 0);
+                    let hi_p = self.alloc_reg()?;
+                    self.emit(IrOp::Shl, hi_p, a_hi, sh, 0);
+                    let lo_c = self.alloc_reg()?;
+                    self.emit_lshr(lo_c, a_lo, inv, 64)?;
+                    let lo_c_safe = self.alloc_reg()?;
+                    self.emit_select_bits(lo_c_safe, sh_is0, zero, lo_c)?;
+                    let hi_lt = self.alloc_reg()?;
+                    self.emit(IrOp::BitOr, hi_lt, hi_p, lo_c_safe, 0);
+                    let hi_ge = lo_lt;
+                    self.emit_select_bits(d_lo, ge64, zero, lo_lt)?;
+                    self.emit_select_bits(d_hi, ge64, hi_ge, hi_lt)?;
+                }
+                BinOpKind::LShr | BinOpKind::AShr => {
+                    let is_ashr = op == BinOpKind::AShr;
+                    let lo_p = self.alloc_reg()?;
+                    self.emit_lshr(lo_p, a_lo, sh, 64)?;
+                    let hi_c = self.alloc_reg()?;
+                    self.emit(IrOp::Shl, hi_c, a_hi, inv, 0);
+                    let hi_c_safe = self.alloc_reg()?;
+                    self.emit_select_bits(hi_c_safe, sh_is0, zero, hi_c)?;
+                    let lo_lt = self.alloc_reg()?;
+                    self.emit(IrOp::BitOr, lo_lt, lo_p, hi_c_safe, 0);
+                    let hi_lt = self.alloc_reg()?;
+                    if is_ashr {
+                        self.emit(IrOp::Shr, hi_lt, a_hi, sh, 0);
+                    } else {
+                        self.emit_lshr(hi_lt, a_hi, sh, 64)?;
+                    }
+                    let hi_ge = if is_ashr {
+                        let c63 = self.emit_const(63)?;
+                        let sign = self.alloc_reg()?;
+                        self.emit(IrOp::Shr, sign, a_hi, c63, 0);
+                        sign
+                    } else {
+                        zero
+                    };
+                    self.emit_select_bits(d_lo, ge64, hi_lt, lo_lt)?;
+                    self.emit_select_bits(d_hi, ge64, hi_ge, hi_lt)?;
+                }
+                _ => unreachable!(),
+            }
+            return Ok(());
+        }
+
+        let r_lanes = self.materialize_agg_val(rhs, &ty)?;
+        let (b_lo, b_hi) = (r_lanes[0], r_lanes[1]);
+        match op {
+            BinOpKind::And => {
+                self.emit(IrOp::BitAnd, d_lo, a_lo, b_lo, 0);
+                self.emit(IrOp::BitAnd, d_hi, a_hi, b_hi, 0);
+            }
+            BinOpKind::Or => {
+                self.emit(IrOp::BitOr, d_lo, a_lo, b_lo, 0);
+                self.emit(IrOp::BitOr, d_hi, a_hi, b_hi, 0);
+            }
+            BinOpKind::Xor => {
+                self.emit(IrOp::BitXor, d_lo, a_lo, b_lo, 0);
+                self.emit(IrOp::BitXor, d_hi, a_hi, b_hi, 0);
+            }
+            BinOpKind::Add => {
+                let sum_lo = self.alloc_reg()?;
+                self.emit(IrOp::Add, sum_lo, a_lo, b_lo, 0);
+                let carry = self.alloc_reg()?;
+                self.emit_cmp_u64(carry, IrOp::CmpLt, sum_lo, a_lo)?;
+                let t_hi = self.alloc_reg()?;
+                self.emit(IrOp::Add, t_hi, a_hi, b_hi, 0);
+                let sum_hi = self.alloc_reg()?;
+                self.emit(IrOp::Add, sum_hi, t_hi, carry, 0);
+                self.emit(IrOp::Copy, d_lo, sum_lo, 0, 0);
+                self.emit(IrOp::Copy, d_hi, sum_hi, 0, 0);
+            }
+            BinOpKind::Sub => {
+                let borrow = self.alloc_reg()?;
+                self.emit_cmp_u64(borrow, IrOp::CmpLt, a_lo, b_lo)?;
+                let diff_lo = self.alloc_reg()?;
+                self.emit(IrOp::Sub, diff_lo, a_lo, b_lo, 0);
+                let t_hi = self.alloc_reg()?;
+                self.emit(IrOp::Sub, t_hi, a_hi, b_hi, 0);
+                let diff_hi = self.alloc_reg()?;
+                self.emit(IrOp::Sub, diff_hi, t_hi, borrow, 0);
+                self.emit(IrOp::Copy, d_lo, diff_lo, 0, 0);
+                self.emit(IrOp::Copy, d_hi, diff_hi, 0, 0);
+            }
+            BinOpKind::Mul => {
+                let prod_lo = self.alloc_reg()?;
+                self.emit(IrOp::Mul, prod_lo, a_lo, b_lo, 0);
+                let hi0 = self.alloc_reg()?;
+                self.emit_umul_hi_u64(hi0, a_lo, b_lo)?;
+                let c1 = self.alloc_reg()?;
+                self.emit(IrOp::Mul, c1, a_lo, b_hi, 0);
+                let c2 = self.alloc_reg()?;
+                self.emit(IrOp::Mul, c2, a_hi, b_lo, 0);
+                let s1 = self.alloc_reg()?;
+                self.emit(IrOp::Add, s1, hi0, c1, 0);
+                let prod_hi = self.alloc_reg()?;
+                self.emit(IrOp::Add, prod_hi, s1, c2, 0);
+                self.emit(IrOp::Copy, d_lo, prod_lo, 0, 0);
+                self.emit(IrOp::Copy, d_hi, prod_hi, 0, 0);
+            }
+            _ => return Err(format!("unsupported i128 binop `{op:?}`")),
+        }
+        Ok(())
+    }
+
+    fn lower_atomicrmw(
+        &mut self,
+        dst: &str,
+        op: AtomicRmwOp,
+        ty: &LlvmType,
+        ptr: &Val,
+        val: &Val,
+    ) -> Result<(), String> {
+        let (width_bytes, bit_width, is_f32): (u8, u32, bool) = match ty {
+            LlvmType::Int(8) => (1, 8, false),
+            LlvmType::Int(32) => (4, 32, false),
+            LlvmType::Int(64) | LlvmType::Ptr | LlvmType::Double => (8, 64, false),
+            LlvmType::Float => (4, 32, true),
+            other => return Err(format!("unsupported atomicrmw type `{other:?}`")),
+        };
+
+        let hw_subop: Option<u8> = match op {
+            AtomicRmwOp::Add if matches!(ty, LlvmType::Int(8 | 32 | 64)) => Some(0),
+            AtomicRmwOp::Sub if matches!(ty, LlvmType::Int(8 | 32 | 64)) => Some(1),
+            AtomicRmwOp::Xchg => Some(2),
+            AtomicRmwOp::And if matches!(ty, LlvmType::Int(8 | 32 | 64)) => Some(3),
+            AtomicRmwOp::Or if matches!(ty, LlvmType::Int(8 | 32 | 64)) => Some(4),
+            AtomicRmwOp::Xor if matches!(ty, LlvmType::Int(8 | 32 | 64)) => Some(5),
+            _ => None,
+        };
+
+        let d = self.ssa_vreg[dst];
+        let ptr_reg = self.materialize_val(ptr, &LlvmType::Ptr)?;
+        let val_raw = self.materialize_val(val, ty)?;
+
+        if let Some(subop) = hw_subop {
+            let val_mem = if is_f32 {
+                let vm = self.alloc_reg()?;
+                self.emit_f64_bits_to_f32_bits(vm, val_raw)?;
+                vm
+            } else {
+                self.zext_width(val_raw, bit_width)?
+            };
+            let imm = (width_bytes as i64) | ((subop as i64) << 8);
+            if is_f32 {
+                let old_bits = self.alloc_reg()?;
+                self.emit(IrOp::AtomicRmw, old_bits, ptr_reg, val_mem, imm);
+                let clean = self.zext_width(old_bits, 32)?;
+                self.emit_f32_bits_to_f64_bits(d, clean)?;
+            } else if bit_width < 64 {
+                let old_raw = self.alloc_reg()?;
+                self.emit(IrOp::AtomicRmw, old_raw, ptr_reg, val_mem, imm);
+                let clean = self.zext_width(old_raw, bit_width)?;
+                self.emit(IrOp::Copy, d, clean, 0, 0);
+            } else {
+                self.emit(IrOp::AtomicRmw, d, ptr_reg, val_mem, imm);
+            }
+            return Ok(());
+        }
+
+        // CAS retry loop for `nand`, `max`, `min`, `umax`, `umin`, `fadd`, `fsub`, `fmax`, `fmin`.
+        self.mem_loop_counter += 1;
+        let cid = self.mem_loop_counter;
+        let lbl_retry = format!("__armw_cas_{cid}");
+        let lid = self.get_or_alloc_label(&lbl_retry)?;
+        self.emit(IrOp::Label, 0, 0, 0, lid);
+
+        let cur_mem = self.alloc_reg()?;
+        self.emit_load_bytes_by_size(cur_mem, ptr_reg, width_bytes as u64)?;
+        let cur_clean = self.zext_width(cur_mem, bit_width)?;
+
+        let desired_mem = match op {
+            AtomicRmwOp::Nand if matches!(ty, LlvmType::Int(8 | 32 | 64)) => {
+                let vm = self.zext_width(val_raw, bit_width)?;
+                let a = self.alloc_reg()?;
+                self.emit(IrOp::BitAnd, a, cur_clean, vm, 0);
+                let neg1 = self.emit_const(-1)?;
+                let inv = self.alloc_reg()?;
+                self.emit(IrOp::BitXor, inv, a, neg1, 0);
+                self.zext_width(inv, bit_width)?
+            }
+            AtomicRmwOp::Max | AtomicRmwOp::Min | AtomicRmwOp::UMax | AtomicRmwOp::UMin
+                if matches!(ty, LlvmType::Int(8 | 32 | 64)) =>
+            {
+                let intr = match op {
+                    AtomicRmwOp::Max => "llvm.smax.",
+                    AtomicRmwOp::Min => "llvm.smin.",
+                    AtomicRmwOp::UMax => "llvm.umax.",
+                    _ => "llvm.umin.",
+                };
+                let res = self.alloc_reg()?;
+                self.emit_scalar_intrinsic(res, ty, ty, intr, &[cur_clean, val_raw])?;
+                self.zext_width(res, bit_width)?
+            }
+            AtomicRmwOp::FAdd | AtomicRmwOp::FSub | AtomicRmwOp::FMax | AtomicRmwOp::FMin
+                if ty.is_float_ty() =>
+            {
+                let cur_f64 = if is_f32 {
+                    let cf = self.alloc_reg()?;
+                    self.emit_f32_bits_to_f64_bits(cf, cur_clean)?;
+                    cf
+                } else {
+                    cur_clean
+                };
+                let next_f64 = self.alloc_reg()?;
+                match op {
+                    AtomicRmwOp::FAdd => self.emit(IrOp::FAdd64, next_f64, cur_f64, val_raw, 0),
+                    AtomicRmwOp::FSub => self.emit(IrOp::FSub64, next_f64, cur_f64, val_raw, 0),
+                    AtomicRmwOp::FMax => self.emit_scalar_intrinsic(
+                        next_f64,
+                        ty,
+                        ty,
+                        "llvm.maxnum.",
+                        &[cur_f64, val_raw],
+                    )?,
+                    AtomicRmwOp::FMin => self.emit_scalar_intrinsic(
+                        next_f64,
+                        ty,
+                        ty,
+                        "llvm.minnum.",
+                        &[cur_f64, val_raw],
+                    )?,
+                    _ => unreachable!(),
+                }
+                if is_f32 {
+                    let nb = self.alloc_reg()?;
+                    self.emit_f64_bits_to_f32_bits(nb, next_f64)?;
+                    nb
+                } else {
+                    next_f64
+                }
+            }
+            _ => return Err(format!("unsupported atomicrmw `{op:?}` on `{ty:?}`")),
+        };
+
+        let imm = (width_bytes as i64) | ((desired_mem as i64) << 16);
+        let old_raw = self.alloc_reg()?;
+        self.emit(IrOp::AtomicCmpXchg, old_raw, ptr_reg, cur_clean, imm);
+        let old_clean = self.zext_width(old_raw, bit_width)?;
+        let ok = self.alloc_reg()?;
+        self.emit(IrOp::CmpEq, ok, old_clean, cur_clean, 0);
+        self.emit_br_if_zero(ok, &lbl_retry)?;
+
+        if is_f32 {
+            self.emit_f32_bits_to_f64_bits(d, old_clean)?;
+        } else {
+            self.emit(IrOp::Copy, d, old_clean, 0, 0);
+        }
+        Ok(())
+    }
+
+    fn lower_cmpxchg(
+        &mut self,
+        dst: &str,
+        ty: &LlvmType,
+        ptr: &Val,
+        cmp: &Val,
+        new_val: &Val,
+    ) -> Result<(), String> {
+        let (width_bytes, bit_width, is_f32): (u8, u32, bool) = match ty {
+            LlvmType::Int(8) => (1, 8, false),
+            LlvmType::Int(32) => (4, 32, false),
+            LlvmType::Int(64) | LlvmType::Ptr | LlvmType::Double => (8, 64, false),
+            LlvmType::Float => (4, 32, true),
+            other => return Err(format!("unsupported cmpxchg type `{other:?}`")),
+        };
+        let d_lanes = self
+            .ssa_agg_vregs
+            .get(dst)
+            .cloned()
+            .ok_or_else(|| format!("missing aggregate vregs for cmpxchg `%{dst}`"))?;
+        let ptr_reg = self.materialize_val(ptr, &LlvmType::Ptr)?;
+        let cmp_raw = self.materialize_val(cmp, ty)?;
+        let new_raw = self.materialize_val(new_val, ty)?;
+        let (cmp_mem, new_mem) = if is_f32 {
+            let cm = self.alloc_reg()?;
+            self.emit_f64_bits_to_f32_bits(cm, cmp_raw)?;
+            let nm = self.alloc_reg()?;
+            self.emit_f64_bits_to_f32_bits(nm, new_raw)?;
+            (cm, nm)
+        } else {
+            (
+                self.zext_width(cmp_raw, bit_width)?,
+                self.zext_width(new_raw, bit_width)?,
+            )
+        };
+        // Single hardware `lock cmpxchg` (`want_flag = 0` returns zero-extended old value).
+        // Success flag `lane 1` is computed directly via `old_clean == cmp_mem` without a second access!
+        let imm = (width_bytes as i64) | ((new_mem as i64) << 16);
+        let old_raw = self.alloc_reg()?;
+        self.emit(IrOp::AtomicCmpXchg, old_raw, ptr_reg, cmp_mem, imm);
+        let old_clean = self.zext_width(old_raw, bit_width)?;
+        self.emit(IrOp::CmpEq, d_lanes[1], old_clean, cmp_mem, 0);
+        if is_f32 {
+            self.emit_f32_bits_to_f64_bits(d_lanes[0], old_clean)?;
+        } else {
+            self.emit(IrOp::Copy, d_lanes[0], old_clean, 0, 0);
         }
         Ok(())
     }
@@ -6989,6 +8185,10 @@ impl<'a> FnEmitter<'a> {
                 lhs,
                 rhs,
             } => {
+                if *ty == LlvmType::Int(128) {
+                    let d_lanes = self.ssa_agg_vregs[dst].clone();
+                    return self.emit_i128_binop(&d_lanes, *op, lhs, rhs);
+                }
                 if ty.is_scalar_value() {
                     let d = self.ssa_vreg[dst];
                     let l = self.materialize_val(lhs, ty)?;
@@ -7218,6 +8418,52 @@ impl<'a> FnEmitter<'a> {
                     let d = self.ssa_vreg[dst];
                     let v = self.materialize_val(val, src_ty)?;
                     return self.emit_scalar_cast(d, *kind, src_ty, v, dst_ty);
+                }
+                // Scalar integer <-> i128 casts (`zext`, `sext`, `trunc`) and `<2 x i64>` bitcasts.
+                match (kind, src_ty, dst_ty) {
+                    (CastKind::ZExt, LlvmType::Int(sw), LlvmType::Int(128)) if *sw <= 64 => {
+                        let d_lanes = self.ssa_agg_vregs[dst].clone();
+                        let v = self.materialize_val(val, src_ty)?;
+                        let lo = self.zext_width(v, *sw)?;
+                        self.emit(IrOp::Copy, d_lanes[0], lo, 0, 0);
+                        self.emit(IrOp::ConstI64, d_lanes[1], 0, 0, 0);
+                        return Ok(());
+                    }
+                    (CastKind::SExt, LlvmType::Int(sw), LlvmType::Int(128)) if *sw <= 64 => {
+                        let d_lanes = self.ssa_agg_vregs[dst].clone();
+                        let v = self.materialize_val(val, src_ty)?;
+                        let lo = self.sext_width(v, *sw)?;
+                        let c63 = self.emit_const(63)?;
+                        self.emit(IrOp::Copy, d_lanes[0], lo, 0, 0);
+                        self.emit(IrOp::Shr, d_lanes[1], lo, c63, 0);
+                        return Ok(());
+                    }
+                    (CastKind::Trunc, LlvmType::Int(128), LlvmType::Int(dw)) if *dw <= 64 => {
+                        let d = self.ssa_vreg[dst];
+                        let v_lanes = self.materialize_agg_val(val, src_ty)?;
+                        let res = self.zext_width(v_lanes[0], *dw)?;
+                        self.emit(IrOp::Copy, d, res, 0, 0);
+                        return Ok(());
+                    }
+                    (CastKind::Bitcast, LlvmType::Int(128), LlvmType::Vector(2, elem))
+                        if matches!(elem.as_ref(), LlvmType::Int(64) | LlvmType::Double | LlvmType::Ptr) =>
+                    {
+                        let d_lanes = self.ssa_agg_vregs[dst].clone();
+                        let v_lanes = self.materialize_agg_val(val, src_ty)?;
+                        self.emit(IrOp::Copy, d_lanes[0], v_lanes[0], 0, 0);
+                        self.emit(IrOp::Copy, d_lanes[1], v_lanes[1], 0, 0);
+                        return Ok(());
+                    }
+                    (CastKind::Bitcast, LlvmType::Vector(2, elem), LlvmType::Int(128))
+                        if matches!(elem.as_ref(), LlvmType::Int(64) | LlvmType::Double | LlvmType::Ptr) =>
+                    {
+                        let d_lanes = self.ssa_agg_vregs[dst].clone();
+                        let v_lanes = self.materialize_agg_val(val, src_ty)?;
+                        self.emit(IrOp::Copy, d_lanes[0], v_lanes[0], 0, 0);
+                        self.emit(IrOp::Copy, d_lanes[1], v_lanes[1], 0, 0);
+                        return Ok(());
+                    }
+                    _ => {}
                 }
                 // Elementwise vector-to-vector casts of identical lane count.
                 if let (LlvmType::Vector(sn, se), LlvmType::Vector(dn, de)) = (src_ty, dst_ty) {
@@ -7743,7 +8989,12 @@ impl<'a> FnEmitter<'a> {
                 }
                 Err(format!("unsupported load type `{ty:?}`"))
             }
-            ParsedInst::Store { ty, val, ptr } => {
+            ParsedInst::Store {
+                ty,
+                val,
+                ptr,
+                is_seq_cst,
+            } => {
                 if ty.is_scalar_value() {
                     let v = self.materialize_val(val, ty)?;
                     if let Val::Local(p) = ptr {
@@ -7759,11 +9010,18 @@ impl<'a> FnEmitter<'a> {
                                 v
                             };
                             self.emit(IrOp::Copy, slot, stored, 0, 0);
+                            if *is_seq_cst {
+                                self.emit(IrOp::Fence, 0, 0, 0, 0);
+                            }
                             return Ok(());
                         }
                     }
                     let addr = self.materialize_val(ptr, &LlvmType::Ptr)?;
-                    return self.emit_scalar_store(v, addr, ty);
+                    self.emit_scalar_store(v, addr, ty)?;
+                    if *is_seq_cst {
+                        self.emit(IrOp::Fence, 0, 0, 0, 0);
+                    }
+                    return Ok(());
                 }
                 if let Ok(lane_offs) = agg_lane_byte_offsets(ty, self.structs) {
                     let v_lanes = self.materialize_agg_val(val, ty)?;
@@ -7823,6 +9081,26 @@ impl<'a> FnEmitter<'a> {
                 }
                 Err(format!("unsupported store type `{ty:?}`"))
             }
+            ParsedInst::AtomicRmw {
+                dst,
+                op,
+                ty,
+                ptr,
+                val,
+            } => self.lower_atomicrmw(dst, *op, ty, ptr, val),
+            ParsedInst::CmpXchg {
+                dst,
+                ty,
+                ptr,
+                cmp,
+                new_val,
+            } => self.lower_cmpxchg(dst, ty, ptr, cmp, new_val),
+            ParsedInst::Fence { is_hw_seq_cst } => {
+                if *is_hw_seq_cst {
+                    self.emit(IrOp::Fence, 0, 0, 0, 0);
+                }
+                Ok(())
+            }
             ParsedInst::Call {
                 dst,
                 ret_ty,
@@ -7880,6 +9158,15 @@ impl<'a> FnEmitter<'a> {
             if name.starts_with("llvm.") {
                 return self.lower_intrinsic(dst, ret_ty, name, args);
             }
+            if !self.func_linkages.contains_key(name.as_str()) {
+                if let Some(mapped_intr) = map_libm_to_llvm_intrinsic(name, ret_ty, args) {
+                    if let Some(d_name) = dst {
+                        return self.lower_intrinsic(Some(d_name), ret_ty, mapped_intr, args);
+                    } else {
+                        return Ok(());
+                    }
+                }
+            }
         }
         if args.len() > MAX_PARAMS {
             return Err(format!(
@@ -7917,12 +9204,17 @@ impl<'a> FnEmitter<'a> {
         match callee {
             Callee::Direct(name) => {
                 let site_idx = self.insts.len();
-                if self.defined_names.contains(name.as_str()) {
-                    self.emit(IrOp::Call, call_dst, 0, 0, 0);
-                    self.call_sites.push((site_idx, name.clone()));
-                } else {
-                    self.emit(IrOp::CallExtern, call_dst, 0, 0, 0);
-                    self.extern_sym_refs.push((site_idx, name.clone()));
+                // Calls to WeakOdr (COMDAT / STB_WEAK) functions MUST emit CallExtern so the
+                // native linker can redirect the call site if this TU's COMDAT copy is discarded.
+                match self.func_linkages.get(name.as_str()).copied() {
+                    Some(SymbolLinkage::External | SymbolLinkage::Internal) => {
+                        self.emit(IrOp::Call, call_dst, 0, 0, 0);
+                        self.call_sites.push((site_idx, name.clone()));
+                    }
+                    Some(SymbolLinkage::WeakOdr) | None => {
+                        self.emit(IrOp::CallExtern, call_dst, 0, 0, 0);
+                        self.extern_sym_refs.push((site_idx, name.clone()));
+                    }
                 }
             }
             Callee::Indirect(_) => {
@@ -8171,6 +9463,11 @@ impl<'a> FnEmitter<'a> {
             return Ok(());
         }
 
+        if callee.starts_with("llvm.sqrt.") && args.len() == 1 && ret_ty.is_float_ty() {
+            self.emit(IrOp::FSqrt64, d, args[0], 0, 0);
+            return Ok(());
+        }
+
         if (callee.starts_with("llvm.fmuladd.") || callee.starts_with("llvm.fma."))
             && args.len() == 3
             && ret_ty.is_float_ty()
@@ -8211,7 +9508,61 @@ impl<'a> FnEmitter<'a> {
             } else {
                 self.emit(IrOp::FCmpLt64, lt, args[1], args[0], 0);
             }
-            return self.emit_select_bits(d, lt, args[0], args[1]);
+            let cmp_sel = self.alloc_reg()?;
+            self.emit_select_bits(cmp_sel, lt, args[0], args[1])?;
+            let nb = self.emit_f64_is_nan(args[1])?;
+            if callee.starts_with("llvm.minnum.") || callee.starts_with("llvm.maxnum.") {
+                return self.emit_select_bits(d, nb, args[0], cmp_sel);
+            } else {
+                let na = self.emit_f64_is_nan(args[0])?;
+                let t1 = self.alloc_reg()?;
+                self.emit_select_bits(t1, nb, args[1], cmp_sel)?;
+                return self.emit_select_bits(d, na, args[0], t1);
+            }
+        }
+
+        if callee.starts_with("llvm.fmod.") && args.len() == 2 && ret_ty.is_float_ty() {
+            return self.emit_scalar_binop(d, BinOpKind::FRem, ret_ty, args[0], args[1], None);
+        }
+
+        if callee.starts_with("llvm.ldexp.") && args.len() == 2 && ret_ty.is_float_ty() {
+            let k_sext = self.sext_width(args[1], 32)?;
+            return self.emit_f64_ldexp(d, args[0], k_sext);
+        }
+
+        if callee.starts_with("llvm.log2.") && args.len() == 1 && ret_ty.is_float_ty() {
+            return self.emit_f64_log_family(d, args[0], 1);
+        }
+        if callee.starts_with("llvm.log10.") && args.len() == 1 && ret_ty.is_float_ty() {
+            return self.emit_f64_log_family(d, args[0], 2);
+        }
+        if callee.starts_with("llvm.log.") && args.len() == 1 && ret_ty.is_float_ty() {
+            return self.emit_f64_log_family(d, args[0], 0);
+        }
+
+        if callee.starts_with("llvm.exp2.") && args.len() == 1 && ret_ty.is_float_ty() {
+            return self.emit_f64_exp_family(d, args[0], true);
+        }
+        if callee.starts_with("llvm.exp.") && args.len() == 1 && ret_ty.is_float_ty() {
+            return self.emit_f64_exp_family(d, args[0], false);
+        }
+
+        if (callee == "llvm.x86.sse2.pmulhu.w" || callee == "llvm.x86.sse2.pmulh.w")
+            && args.len() == 2
+        {
+            let (a, b) = if callee == "llvm.x86.sse2.pmulhu.w" {
+                (self.zext_width(args[0], 16)?, self.zext_width(args[1], 16)?)
+            } else {
+                (self.sext_width(args[0], 16)?, self.sext_width(args[1], 16)?)
+            };
+            let prod = self.alloc_reg()?;
+            self.emit(IrOp::Mul, prod, a, b, 0);
+            let c16 = self.emit_const(16)?;
+            let hi = self.alloc_reg()?;
+            self.emit(IrOp::Shr, hi, prod, c16, 0);
+            let res = self.zext_width(hi, 16)?;
+            self.emit(IrOp::Copy, d, res, 0, 0);
+            return Ok(());
         }
 
         if args.len() == 1 && ret_ty.is_float_ty() {
@@ -8383,6 +9734,87 @@ impl<'a> FnEmitter<'a> {
             }
         }
 
+        // 128-bit integer intrinsics (`bswap.i128`, `ctpop.i128`, `ctlz.i128`, `cttz.i128`).
+        if *ret_ty == LlvmType::Int(128) {
+            let d_lanes = self
+                .ssa_agg_vregs
+                .get(dst_name)
+                .cloned()
+                .ok_or_else(|| format!("missing i128 vregs for `%{dst_name}`"))?;
+            if callee == "llvm.bswap.i128" && args.len() == 1 {
+                let v = self.materialize_agg_val(&args[0].1, &args[0].0)?;
+                self.emit_bswap(d_lanes[0], v[1], 64)?;
+                self.emit_bswap(d_lanes[1], v[0], 64)?;
+                return Ok(());
+            }
+            if callee == "llvm.ctpop.i128" && args.len() == 1 {
+                let v = self.materialize_agg_val(&args[0].1, &args[0].0)?;
+                let p0 = self.alloc_reg()?;
+                self.emit_ctpop(p0, v[0], 64)?;
+                let p1 = self.alloc_reg()?;
+                self.emit_ctpop(p1, v[1], 64)?;
+                self.emit(IrOp::Add, d_lanes[0], p0, p1, 0);
+                self.emit(IrOp::ConstI64, d_lanes[1], 0, 0, 0);
+                return Ok(());
+            }
+            if callee == "llvm.ctlz.i128" && !args.is_empty() {
+                let v = self.materialize_agg_val(&args[0].1, &args[0].0)?;
+                let lz_hi = self.alloc_reg()?;
+                self.emit_scalar_intrinsic(
+                    lz_hi,
+                    &LlvmType::Int(64),
+                    &LlvmType::Int(64),
+                    "llvm.ctlz.i64",
+                    &[v[1]],
+                )?;
+                let lz_lo = self.alloc_reg()?;
+                self.emit_scalar_intrinsic(
+                    lz_lo,
+                    &LlvmType::Int(64),
+                    &LlvmType::Int(64),
+                    "llvm.ctlz.i64",
+                    &[v[0]],
+                )?;
+                let c64 = self.emit_const(64)?;
+                let lz_lo_plus = self.alloc_reg()?;
+                self.emit(IrOp::Add, lz_lo_plus, lz_lo, c64, 0);
+                let zero = self.emit_const(0)?;
+                let hi_is0 = self.alloc_reg()?;
+                self.emit(IrOp::CmpEq, hi_is0, v[1], zero, 0);
+                self.emit_select_bits(d_lanes[0], hi_is0, lz_lo_plus, lz_hi)?;
+                self.emit(IrOp::ConstI64, d_lanes[1], 0, 0, 0);
+                return Ok(());
+            }
+            if callee == "llvm.cttz.i128" && !args.is_empty() {
+                let v = self.materialize_agg_val(&args[0].1, &args[0].0)?;
+                let tz_lo = self.alloc_reg()?;
+                self.emit_scalar_intrinsic(
+                    tz_lo,
+                    &LlvmType::Int(64),
+                    &LlvmType::Int(64),
+                    "llvm.cttz.i64",
+                    &[v[0]],
+                )?;
+                let tz_hi = self.alloc_reg()?;
+                self.emit_scalar_intrinsic(
+                    tz_hi,
+                    &LlvmType::Int(64),
+                    &LlvmType::Int(64),
+                    "llvm.cttz.i64",
+                    &[v[1]],
+                )?;
+                let c64 = self.emit_const(64)?;
+                let tz_hi_plus = self.alloc_reg()?;
+                self.emit(IrOp::Add, tz_hi_plus, tz_hi, c64, 0);
+                let zero = self.emit_const(0)?;
+                let lo_is0 = self.alloc_reg()?;
+                self.emit(IrOp::CmpEq, lo_is0, v[0], zero, 0);
+                self.emit_select_bits(d_lanes[0], lo_is0, tz_hi_plus, tz_lo)?;
+                self.emit(IrOp::ConstI64, d_lanes[1], 0, 0, 0);
+                return Ok(());
+            }
+        }
+
         // Standard scalar intrinsic.
         if !ret_ty.is_scalar_value() {
             return Err(format!("unsupported LLVM intrinsic @{callee}"));
@@ -8404,7 +9836,7 @@ fn lower_single_function(
     orig: &ParsedFunc,
     structs: &HashMap<String, LlvmType>,
     all_funcs: &HashMap<String, ParsedFunc>,
-    defined_names: &HashSet<String>,
+    func_linkages: &HashMap<String, SymbolLinkage>,
 ) -> Result<LoweredFuncDraft, String> {
     if let Some(err) = &orig.header_error {
         return Err(err.clone());
@@ -8612,7 +10044,7 @@ fn lower_single_function(
 
     let mut em = FnEmitter {
         structs,
-        defined_names,
+        func_linkages,
         insts: Vec::with_capacity(func.blocks.iter().map(|b| b.insts.len() * 2).sum()),
         call_sites: Vec::new(),
         extern_sym_refs: Vec::new(),
@@ -8933,6 +10365,7 @@ fn lower_single_function(
 
     Ok(LoweredFuncDraft {
         name: func.name,
+        linkage: func.linkage,
         param_count: func.params.len() as u32,
         reg_count: em.next_reg as u32,
         insts: em.insts,
@@ -10753,6 +12186,510 @@ entry:
                     "<16 x i8> store mismatch at lane {i}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn wave6_atomics_rmw_cmpxchg_fence_unit_and_clang_o2() {
+        // 1. Unit IR covering all 6 hardware `atomicrmw` subops (i8/i32/i64/ptr), CAS-loop `max`,
+        //    single-access `cmpxchg` `{ <ty>, i1 }`, `load atomic`, `store atomic ... seq_cst`,
+        //    `fence seq_cst` vs `fence acquire` / `syncscope("singlethread")`, and `alloca` escape!
+        let unit_ll = r#"
+define dso_local i64 @atomic_all_ops(ptr %p64, ptr %p32, ptr %p8, ptr %pptr) {
+entry:
+  %local_atom = alloca i32, align 4
+  store i32 40, ptr %local_atom, align 4
+  %la_old = atomicrmw add ptr %local_atom, i32 2 seq_cst, align 4
+
+  store atomic i64 100, ptr %p64 release, align 8
+  store atomic i64 200, ptr %p64 seq_cst, align 8
+  %ld0 = load atomic volatile i64, ptr %p64 acquire, align 8
+
+  %r_add = atomicrmw add ptr %p64, i64 10 seq_cst, align 8
+  %r_sub = atomicrmw sub ptr %p64, i64 3 acq_rel, align 8
+  %r_xchg = atomicrmw xchg ptr %p64, i64 500 monotonic, align 8
+  %r_and = atomicrmw and ptr %p32, i32 255 acquire, align 4
+  %r_or = atomicrmw or ptr %p32, i32 16 release, align 4
+  %r_xor = atomicrmw xor ptr %p8, i8 15 seq_cst, align 1
+  %r_ptr = atomicrmw xchg ptr %pptr, ptr %p64 seq_cst, align 8
+  %r_max = atomicrmw max ptr %p64, i64 999 seq_cst, align 8
+
+  %cas = cmpxchg weak volatile ptr %p64, i64 999, i64 1234 seq_cst acquire, align 8
+  %cas_old = extractvalue { i64, i1 } %cas, 0
+  %cas_ok = extractvalue { i64, i1 } %cas, 1
+  %cas_bonus = select i1 %cas_ok, i64 10000, i64 0
+
+  fence acquire
+  fence syncscope("singlethread") seq_cst
+  fence seq_cst
+
+  %la_64 = zext i32 %la_old to i64
+  %a32 = zext i32 %r_and to i64
+  %o32 = zext i32 %r_or to i64
+  %x8 = zext i8 %r_xor to i64
+  %pi = ptrtoint ptr %r_ptr to i64
+  %s0 = add i64 %ld0, %r_add
+  %s1 = add i64 %s0, %r_sub
+  %s2 = add i64 %s1, %r_xchg
+  %s3 = add i64 %s2, %a32
+  %s4 = add i64 %s3, %o32
+  %s5 = add i64 %s4, %x8
+  %s6 = add i64 %s5, %pi
+  %s7 = add i64 %s6, %r_max
+  %s8 = add i64 %s7, %cas_old
+  %s9 = add i64 %s8, %cas_bonus
+  %out = add i64 %s9, %la_64
+  ret i64 %out
+}
+"#;
+        let (umod, urep) = parse_llvm_ir_with_report(unit_ll).expect("parse unit atomics IR");
+        assert_eq!(urep.imported_fns, 1, "skips={:?}", urep.skip_reasons);
+        // `%local_atom` targeted by `atomicrmw` MUST be materialized as a real stack slot via `StackAddr`!
+        assert!(
+            umod.insts.iter().any(|i| i.op == IrOp::StackAddr as u16),
+            "alloca targeted by atomicrmw must emit IrOp::StackAddr"
+        );
+        // Verify all 6 subops (0..=5) and widths {1, 4, 8} appear in `IrOp::AtomicRmw`.
+        let rmw_imms: Vec<i64> = umod
+            .insts
+            .iter()
+            .filter(|i| i.op == IrOp::AtomicRmw as u16)
+            .map(|i| i.imm)
+            .collect();
+        assert_eq!(
+            rmw_imms,
+            vec![
+                4 | (0 << 8), // i32 add on %local_atom
+                8 | (0 << 8), // i64 add
+                8 | (1 << 8), // i64 sub
+                8 | (2 << 8), // i64 xchg
+                4 | (3 << 8), // i32 and
+                4 | (4 << 8), // i32 or
+                1 | (5 << 8), // i8 xor
+                8 | (2 << 8), // ptr xchg
+            ]
+        );
+        // Exactly 2 `AtomicCmpXchg` ops: 1 for `atomicrmw max` CAS loop + 1 for `cmpxchg` (NEVER 2 for cmpxchg!).
+        let cas_count = umod
+            .insts
+            .iter()
+            .filter(|i| i.op == IrOp::AtomicCmpXchg as u16)
+            .count();
+        assert_eq!(cas_count, 2, "cmpxchg must emit only a single AtomicCmpXchg");
+        // Exactly 2 `IrOp::Fence` ops: 1 for `store atomic ... seq_cst` + 1 for system-scope `fence seq_cst`!
+        let fence_count = umod
+            .insts
+            .iter()
+            .filter(|i| i.op == IrOp::Fence as u16)
+            .count();
+        assert_eq!(fence_count, 2, "expected 2 hardware mfence ops, got {fence_count}");
+
+        // 2. Real clang++ -std=c++20 -O2 `std::atomic<int64_t>` & `std::atomic<int32_t>`.
+        let cpp = r#"
+#include <atomic>
+#include <cstdint>
+
+extern "C" int64_t run_cpp20_atomics(
+    std::atomic<int64_t>* a64,
+    std::atomic<int32_t>* a32,
+    int64_t cas_expect)
+{
+    a64->store(10, std::memory_order_seq_cst);
+    int64_t v0 = a64->fetch_add(5, std::memory_order_seq_cst);   // 10 -> 15
+    int64_t v1 = a64->fetch_sub(3, std::memory_order_acq_rel);   // 15 -> 12
+    int64_t v2 = a64->exchange(100, std::memory_order_seq_cst);  // 12 -> 100
+    int32_t o32 = a32->fetch_or(0x0F, std::memory_order_relaxed);
+    bool ok = a64->compare_exchange_strong(
+        cas_expect, 777, std::memory_order_seq_cst, std::memory_order_acquire);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    int64_t cur = a64->load(std::memory_order_acquire);
+    return v0 + v1 + v2 + static_cast<int64_t>(o32) + cur + (ok ? 1000 : 0) + cas_expect;
+}
+"#;
+        let Some(ll) = emit_ll_with_clang(cpp, "-O2") else {
+            return;
+        };
+        let (mut module, report) =
+            parse_llvm_ir_with_report(&ll).expect("parse clang C++20 std::atomic IR");
+        assert_eq!(
+            report.skipped_fns, 0,
+            "expected 100% of std::atomic functions imported, skips={:?}\nLL:\n{ll}",
+            report.skip_reasons
+        );
+        assert!(module.func_names.iter().any(|n| n == "run_cpp20_atomics"));
+        assert!(module.insts.iter().any(|i| i.op == IrOp::AtomicRmw as u16));
+        assert!(module.insts.iter().any(|i| i.op == IrOp::AtomicCmpXchg as u16));
+
+        optimize_ir_module(&mut module);
+        let res = codegen_module_cpu(&module, TargetAbi::host_default())
+            .expect("codegen C++20 std::atomic");
+        #[cfg(windows)]
+        {
+            // Successful CAS (`cas_expect == 100` -> `a64` becomes `777`, `ok = true`)
+            let mut v64: i64 = 0;
+            let mut v32: i32 = 0x30;
+            let got_ok = gpucxx_codegen::jit_exec_i64(
+                &res,
+                "run_cpp20_atomics",
+                &[&mut v64 as *mut i64 as i64, &mut v32 as *mut i32 as i64, 100],
+            )
+            .unwrap();
+            // v0=10, v1=15, v2=12, o32=0x30(48), cur=777, ok=1000, cas_expect=100 -> 1962
+            assert_eq!(got_ok, 10 + 15 + 12 + 48 + 777 + 1000 + 100);
+            assert_eq!(v64, 777);
+            assert_eq!(v32, 0x3F);
+
+            // Failing CAS (`cas_expect == 999` -> `a64` stays `100`, `cas_expect` updated to `100`, `ok = false`)
+            let mut v64_fail: i64 = 0;
+            let mut v32_fail: i32 = 0x10;
+            let got_fail = gpucxx_codegen::jit_exec_i64(
+                &res,
+                "run_cpp20_atomics",
+                &[
+                    &mut v64_fail as *mut i64 as i64,
+                    &mut v32_fail as *mut i32 as i64,
+                    999,
+                ],
+            )
+            .unwrap();
+            // v0=10, v1=15, v2=12, o32=16, cur=100, ok=0, cas_expect=100 -> 253
+            assert_eq!(got_fail, 10 + 15 + 12 + 16 + 100 + 100);
+            assert_eq!(v64_fail, 100);
+            assert_eq!(v32_fail, 0x1F);
+        }
+    }
+
+    #[test]
+    fn wave6_sqrt_fma_and_math_intrinsics_clang_o2() {
+        // 1. Real clang++ -std=c++20 -O2 `std::sqrt(double)`, `std::sqrt(float)`, and `std::fma`.
+        let cpp = r#"
+#include <cmath>
+#include <cstdint>
+
+extern "C" int64_t eval_sqrt_and_fma(const double* dx, const float* fy) {
+    double sd = std::sqrt(*dx);
+    float sf = std::sqrt(*fy);
+    double r = std::fma(sd, static_cast<double>(sf), 2.5);
+    return static_cast<int64_t>(r * 1000.0);
+}
+"#;
+        if let Some(ll) = emit_ll_with_clang(cpp, "-O2") {
+            let (mut module, report) =
+                parse_llvm_ir_with_report(&ll).expect("parse clang std::sqrt + std::fma IR");
+            assert_eq!(
+                report.skipped_fns, 0,
+                "std::sqrt / std::fma skips={:?}\nLL:\n{ll}",
+                report.skip_reasons
+            );
+            assert!(
+                module.insts.iter().any(|i| i.op == IrOp::FSqrt64 as u16),
+                "expected hardware IrOp::FSqrt64 emitted for std::sqrt"
+            );
+            assert!(
+                !module
+                    .extern_symbols
+                    .iter()
+                    .any(|s| s == "sqrt" || s == "sqrtf" || s == "fma" || s == "fmaf"),
+                "libm math calls must lower in-register without GPR CallExtern: {:?}",
+                module.extern_symbols
+            );
+
+            optimize_ir_module(&mut module);
+            let res = codegen_module_cpu(&module, TargetAbi::host_default())
+                .expect("codegen std::sqrt + std::fma");
+            #[cfg(windows)]
+            {
+                let dx: f64 = 2.25; // sqrt = 1.5
+                let fy: f32 = 16.0; // sqrt = 4.0 -> fma(1.5, 4.0, 2.5) = 8.5 -> 8500
+                let got = gpucxx_codegen::jit_exec_i64(
+                    &res,
+                    "eval_sqrt_and_fma",
+                    &[&dx as *const f64 as i64, &fy as *const f32 as i64],
+                )
+                .unwrap();
+                assert_eq!(got, 8500);
+            }
+        }
+
+        // 2. Unit IR + JIT verification for pure-register `@llvm.log.f64`, `@llvm.log2.f64`,
+        //    `@llvm.exp.f64`, `@llvm.ldexp.f64.i32`, and `@llvm.fma.f64`.
+        let math_ll = r#"
+declare double @llvm.log.f64(double)
+declare double @llvm.log2.f64(double)
+declare double @llvm.exp.f64(double)
+declare double @llvm.ldexp.f64.i32(double, i32)
+declare double @llvm.fma.f64(double, double, double)
+
+define dso_local i64 @math_reg_eval(ptr %in_ptr) {
+entry:
+  %x = load double, ptr %in_ptr, align 8
+  %lnx = call double @llvm.log.f64(double %x)
+  %ex = call double @llvm.exp.f64(double %lnx)
+  %l2 = call double @llvm.log2.f64(double 8.000000e+00)
+  %sc = call double @llvm.ldexp.f64.i32(double 1.500000e+00, i32 4)
+  %comb = call double @llvm.fma.f64(double %ex, double %l2, double %sc)
+  %scaled = fmul double %comb, 1.000000e+03
+  %res = fptosi double %scaled to i64
+  ret i64 %res
+}
+"#;
+        let (mut mmod, mrep) = parse_llvm_ir_with_report(math_ll).expect("parse math_reg_eval");
+        assert_eq!(mrep.imported_fns, 1, "skips={:?}", mrep.skip_reasons);
+        optimize_ir_module(&mut mmod);
+        let mres = codegen_module_cpu(&mmod, TargetAbi::host_default()).expect("codegen math_reg_eval");
+        #[cfg(windows)]
+        {
+            // x = 7.25 -> exp(ln(7.25)) = 7.25, log2(8) = 3.0, ldexp(1.5, 4) = 24.0
+            // fma(7.25, 3.0, 24.0) = 45.75 -> * 1000 = 45750
+            let x: f64 = 7.25;
+            let got =
+                gpucxx_codegen::jit_exec_i64(&mres, "math_reg_eval", &[&x as *const f64 as i64])
+                    .unwrap();
+            assert!((got - 45750).abs() <= 1, "expected ~45750, got {got}");
+        }
+    }
+
+    #[test]
+    fn wave6_i128_arithmetic_shifts_casts_icmp_and_internal_inline() {
+        // 1. Unit IR with `i128` add (with carry), sub (with borrow), mul (Dragonbox umul128),
+        //    bitwise xor/or/and, constant & variable shifts, signed `ashr`, `icmp`, AND an
+        //    `internal` helper taking/returning `i128` (inlined across non-scalar ABI!).
+        let unit_ll = r#"
+define internal i128 @mix_i128_internal(i128 %a, i128 %b) {
+entry:
+  %sum = add i128 %a, %b
+  %diff = sub i128 %sum, 5
+  %sh = shl i128 %diff, 4
+  %xr = xor i128 %sh, %b
+  ret i128 %xr
+}
+
+define dso_local i64 @test_i128_ops(i64 %a0, i64 %a1, i64 %b0, i64 %b1) {
+entry:
+  %za0 = zext i64 %a0 to i128
+  %za1 = zext i64 %a1 to i128
+  %za1_hi = shl i128 %za1, 64
+  %a = or i128 %za0, %za1_hi
+
+  %zb0 = zext i64 %b0 to i128
+  %zb1 = zext i64 %b1 to i128
+  %zb1_hi = shl i128 %zb1, 64
+  %b = or i128 %zb0, %zb1_hi
+
+  %m = call i128 @mix_i128_internal(i128 %a, i128 %b)
+  %prod = mul i128 %za0, %zb0
+  %prod_hi = lshr i128 %prod, 64
+  %comb = add i128 %m, %prod_hi
+  %gt = icmp ugt i128 %a, %b
+  %hi_part = lshr i128 %comb, 64
+  %lo64 = trunc i128 %comb to i64
+  %hi64 = trunc i128 %hi_part to i64
+  %flag = select i1 %gt, i64 1, i64 0
+  %t = xor i64 %lo64, %hi64
+  %out = add i64 %t, %flag
+  ret i64 %out
+}
+"#;
+        let (mut umod, urep) = parse_llvm_ir_with_report(unit_ll).expect("parse i128 unit IR");
+        assert!(
+            umod.func_names.iter().any(|n| n == "test_i128_ops"),
+            "test_i128_ops must import after internal i128 helper inlining; skips={:?}",
+            urep.skip_reasons
+        );
+        optimize_ir_module(&mut umod);
+        let ures = codegen_module_cpu(&umod, TargetAbi::host_default()).expect("codegen i128 unit");
+
+        #[cfg(windows)]
+        {
+            let a0 = 0xFFFF_FFFF_FFFF_FFF0u64;
+            let a1 = 0x0000_0000_0000_0012u64;
+            let b0 = 0x0000_0000_0000_0030u64;
+            let b1 = 0x0000_0000_0000_0005u64;
+            let a = ((a1 as u128) << 64) | (a0 as u128);
+            let b = ((b1 as u128) << 64) | (b0 as u128);
+            let m = ((a.wrapping_add(b).wrapping_sub(5)) << 4) ^ b;
+            let prod_hi = ((a0 as u128) * (b0 as u128)) >> 64;
+            let comb = m.wrapping_add(prod_hi);
+            let expected =
+                ((comb as u64) ^ ((comb >> 64) as u64)).wrapping_add(if a > b { 1 } else { 0 })
+                    as i64;
+            let got = gpucxx_codegen::jit_exec_i64(
+                &ures,
+                "test_i128_ops",
+                &[a0 as i64, a1 as i64, b0 as i64, b1 as i64],
+            )
+            .unwrap();
+            assert_eq!(got, expected, "i128 carry/borrow/mul/shift/icmp mismatch");
+        }
+
+        // 2. Real clang++ -std=c++20 -O2 `unsigned __int128` / `__int128` end-to-end JIT test.
+        let cpp = r#"
+#include <cstdint>
+
+extern "C" uint64_t run_clang_i128(uint64_t a_lo, uint64_t a_hi, uint64_t b_lo, uint64_t b_hi) {
+    unsigned __int128 a = (static_cast<unsigned __int128>(a_hi) << 64) | a_lo;
+    unsigned __int128 b = (static_cast<unsigned __int128>(b_hi) << 64) | b_lo;
+    unsigned __int128 sum = a + b;
+    unsigned __int128 diff = a - b;
+    unsigned __int128 x = (sum ^ (diff << 13)) + ((static_cast<unsigned __int128>(a_lo) * b_lo) >> 64);
+    __int128 sa = static_cast<__int128>(a);
+    __int128 sb = static_cast<__int128>(b);
+    uint64_t cmp_bits = (a > b ? 1ULL : 0ULL) | (sa < sb ? 2ULL : 0ULL);
+    return static_cast<uint64_t>(x) ^ static_cast<uint64_t>(x >> 64) ^ cmp_bits;
+}
+"#;
+        if let Some(ll) = emit_ll_with_clang(cpp, "-O2") {
+            let (mut cmod, crep) =
+                parse_llvm_ir_with_report(&ll).expect("parse clang __int128 IR");
+            assert_eq!(
+                crep.imported_fns, 1,
+                "clang __int128 skips={:?}\nLL:\n{ll}",
+                crep.skip_reasons
+            );
+            optimize_ir_module(&mut cmod);
+            let cres =
+                codegen_module_cpu(&cmod, TargetAbi::host_default()).expect("codegen clang __int128");
+            #[cfg(windows)]
+            {
+                for &(alo, ahi, blo, bhi) in &[
+                    (0xFFFF_FFFF_FFFF_FFFFu64, 1u64, 5u64, 0u64),
+                    (3u64, 0x8000_0000_0000_0000u64, 9u64, 2u64),
+                ] {
+                    let a = ((ahi as u128) << 64) | (alo as u128);
+                    let b = ((bhi as u128) << 64) | (blo as u128);
+                    let sum = a.wrapping_add(b);
+                    let diff = a.wrapping_sub(b);
+                    let x = (sum ^ (diff << 13)).wrapping_add(((alo as u128) * (blo as u128)) >> 64);
+                    let cmp_bits =
+                        (if a > b { 1u64 } else { 0 }) | (if (a as i128) < (b as i128) { 2 } else { 0 });
+                    let exp = ((x as u64) ^ ((x >> 64) as u64) ^ cmp_bits) as i64;
+                    let got = gpucxx_codegen::jit_exec_i64(
+                        &cres,
+                        "run_clang_i128",
+                        &[alo as i64, ahi as i64, blo as i64, bhi as i64],
+                    )
+                    .unwrap();
+                    assert_eq!(got, exp, "clang -O2 __int128 JIT mismatch for ({alo},{ahi},{blo},{bhi})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wave7_symbol_linkages_available_externally_and_writable_globals() {
+        let ll = r#"
+%"struct.std::_Atomic_padded" = type { i64 }
+
+@g_accum = internal global { %"struct.std::_Atomic_padded" } { %"struct.std::_Atomic_padded" { i64 100 } }, align 8
+@g_zero = internal global { %"struct.std::_Atomic_padded" } zeroinitializer, align 8
+@"_OptionsStorage" = linkonce_odr dso_local global i64 0, comdat, align 8
+@"comdat_tag" = linkonce_odr dso_local unnamed_addr constant [4 x i8] c"TAG\00", comdat, align 1
+@g_exported = dso_local global i32 77, align 4
+@g_ext_decl = external global i64, align 8
+@g_reloc_skip = internal global ptr @g_accum, align 8
+
+define available_externally dso_local i64 @avail_ext_hint(i64 %x) {
+entry:
+  %r = add i64 %x, 999
+  ret i64 %r
+}
+
+define internal i64 @internal_helper(i64 %x) {
+entry:
+  %v = atomicrmw add ptr @g_accum, i64 %x seq_cst, align 8
+  ret i64 %v
+}
+
+define linkonce_odr dso_local ptr @get_options_storage() comdat {
+entry:
+  ret ptr @"_OptionsStorage"
+}
+
+define dso_local i64 @entry_main(i64 %delta) {
+entry:
+  %old = call i64 @internal_helper(i64 %delta)
+  %opt_p = call ptr @get_options_storage()
+  %opt_old = atomicrmw add ptr %opt_p, i64 5 seq_cst, align 8
+  %z = load i64, ptr @g_zero, align 8
+  %t0 = load i8, ptr @"comdat_tag", align 1
+  %t64 = zext i8 %t0 to i64
+  %cur = load i64, ptr @g_accum, align 8
+  %s1 = add i64 %old, %cur
+  %s2 = add i64 %s1, %opt_old
+  %s3 = add i64 %s2, %z
+  %out = add i64 %s3, %t64
+  ret i64 %out
+}
+
+define dso_local i64 @calls_avail_ext(i64 %x) {
+entry:
+  %r = call i64 @avail_ext_hint(i64 %x)
+  ret i64 %r
+}
+"#;
+        let (mut module, report) =
+            parse_llvm_ir_with_report(ll).expect("parse wave7 linkage & globals IR");
+        // `avail_ext_hint` MUST be excluded from `total_fns`, `imported_fns`, AND `skipped_fns`!
+        assert_eq!(report.total_fns, 4);
+        assert_eq!(report.imported_fns, 4);
+        assert_eq!(report.skipped_fns, 0);
+        assert!(!module.func_names.iter().any(|n| n == "avail_ext_hint"));
+
+        // Verify exact function linkages in lockstep with `func_names`.
+        assert_eq!(module.func_names.len(), module.func_linkages.len());
+        let fn_lk = |name: &str| -> SymbolLinkage {
+            let idx = module.func_names.iter().position(|n| n == name).unwrap();
+            module.func_linkages[idx]
+        };
+        assert_eq!(fn_lk("internal_helper"), SymbolLinkage::Internal);
+        assert_eq!(fn_lk("get_options_storage"), SymbolLinkage::WeakOdr);
+        assert_eq!(fn_lk("entry_main"), SymbolLinkage::External);
+        assert_eq!(fn_lk("calls_avail_ext"), SymbolLinkage::External);
+
+        // Verify `entry_main` calls `internal_helper` via `IrOp::Call` and `get_options_storage`
+        // (WeakOdr COMDAT) via `IrOp::CallExtern`, and `calls_avail_ext` calls `avail_ext_hint` via `CallExtern`!
+        assert!(module.extern_symbols.iter().any(|s| s == "get_options_storage"));
+        assert!(module.extern_symbols.iter().any(|s| s == "avail_ext_hint"));
+
+        // Verify `data_symbols` captured `g_accum`, `g_zero`, `_OptionsStorage`, `comdat_tag`, and
+        // unreferenced exported `g_exported`, while skipping `g_ext_decl` and pointer-relocated `g_reloc_skip`!
+        let find_ds = |name: &str| module.data_symbols.iter().find(|d| d.name == name);
+        let ds_acc = find_ds("g_accum").expect("g_accum DataSymbol");
+        assert!(ds_acc.writable);
+        assert_eq!(ds_acc.linkage, SymbolLinkage::Internal);
+        assert_eq!(ds_acc.bytes, 100i64.to_le_bytes());
+
+        let ds_zero = find_ds("g_zero").expect("g_zero DataSymbol");
+        assert!(ds_zero.writable);
+        assert_eq!(ds_zero.linkage, SymbolLinkage::Internal);
+        assert_eq!(ds_zero.bytes, 0i64.to_le_bytes());
+
+        let ds_opt = find_ds("_OptionsStorage").expect("_OptionsStorage DataSymbol");
+        assert!(ds_opt.writable);
+        assert_eq!(ds_opt.linkage, SymbolLinkage::WeakOdr);
+        assert_eq!(ds_opt.bytes, 0i64.to_le_bytes());
+
+        let ds_tag = find_ds("comdat_tag").expect("comdat_tag DataSymbol");
+        assert!(!ds_tag.writable);
+        assert_eq!(ds_tag.linkage, SymbolLinkage::WeakOdr);
+        assert_eq!(ds_tag.bytes, b"TAG\0");
+
+        let ds_exp = find_ds("g_exported").expect("g_exported DataSymbol");
+        assert!(ds_exp.writable);
+        assert_eq!(ds_exp.linkage, SymbolLinkage::External);
+        assert_eq!(ds_exp.bytes, 77i32.to_le_bytes());
+
+        assert!(find_ds("g_ext_decl").is_none());
+        assert!(find_ds("g_reloc_skip").is_none());
+
+        // Verify JIT execution patches both WeakOdr CallExtern (`get_options_storage`) and writable `.data`!
+        optimize_ir_module(&mut module);
+        let res = codegen_module_cpu(&module, TargetAbi::host_default()).expect("codegen wave7");
+        #[cfg(windows)]
+        {
+            // delta = 25: old = 100, cur = 125, opt_old = 0, z = 0, 'T' = 84 -> 309
+            let got = gpucxx_codegen::jit_exec_i64(&res, "entry_main", &[25]).unwrap();
+            assert_eq!(got, 100 + 125 + 84);
         }
     }
 }

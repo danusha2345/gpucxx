@@ -17,7 +17,9 @@ use gpucxx_codegen::{
 };
 use gpucxx_cuda::GpuCompilerContext;
 use gpucxx_frontend::Parser;
-use gpucxx_ir::{CodeReloc, CodegenFuncMeta, CodegenResult, DataSymbol, IrModule, TargetAbi};
+use gpucxx_ir::{
+    CodeReloc, CodegenFuncMeta, CodegenResult, DataSymbol, IrModule, SymbolLinkage, TargetAbi,
+};
 use gpucxx_lexer::{dfa_monoid_scan_states, dfa_token_stats, tokens_from_states};
 use gpucxx_preproc::{preprocess_file, preprocess_str};
 
@@ -304,6 +306,23 @@ pub(crate) fn verify_codegen_parity(
             cpu.metas.len()
         ));
     }
+    for idx in 0..gpu.metas.len() {
+        let glk = gpu
+            .func_linkages
+            .get(idx)
+            .copied()
+            .unwrap_or(SymbolLinkage::External);
+        let clk = cpu
+            .func_linkages
+            .get(idx)
+            .copied()
+            .unwrap_or(SymbolLinkage::External);
+        if glk != clk {
+            return Err(format!(
+                "codegen verify mismatch: func_linkages[{idx}] differ (GPU={glk:?} != CPU={clk:?})"
+            ));
+        }
+    }
     if gpu.extern_symbols != cpu.extern_symbols {
         return Err(format!(
             "codegen verify mismatch: extern_symbols differ (GPU={:?} != CPU={:?})",
@@ -459,6 +478,7 @@ pub(crate) fn compile_preprocessed(
                 return Ok(PipelineOutput {
                     module: IrModule {
                         func_names: codegen.func_names.clone(),
+                        func_linkages: codegen.func_linkages.clone(),
                         funcs: Vec::new(),
                         insts: Vec::new(),
                         extern_symbols: codegen.extern_symbols.clone(),
@@ -963,6 +983,7 @@ fn merge_codegen_results(
     let total_code_cap: usize = shards.iter().map(|s| s.code.len() + 16).sum();
     let total_relocs: usize = shards.iter().map(|s| s.relocs.len()).sum();
     let mut func_names = Vec::with_capacity(total_funcs);
+    let mut func_linkages = Vec::with_capacity(total_funcs);
     let mut metas: Vec<CodegenFuncMeta> = Vec::with_capacity(total_funcs);
     let mut code = Vec::with_capacity(total_code_cap);
     let mut extern_symbols: Vec<String> = Vec::new();
@@ -985,6 +1006,14 @@ fn merge_codegen_results(
         }
         let base_offset = u32::try_from(code.len())
             .map_err(|_| "merged machine code size exceeds u32::MAX".to_string())?;
+        for idx in 0..shard.metas.len() {
+            let lk = shard
+                .func_linkages
+                .get(idx)
+                .copied()
+                .unwrap_or(SymbolLinkage::External);
+            func_linkages.push(lk);
+        }
         func_names.extend(shard.func_names);
         for mut m in shard.metas {
             m.code_offset = base_offset
@@ -1010,9 +1039,11 @@ fn merge_codegen_results(
 
         for ds in shard.data_symbols {
             if let Some(&existing_idx) = data_index.get(&ds.name) {
-                if data_symbols[existing_idx].bytes != ds.bytes {
+                if data_symbols[existing_idx].bytes != ds.bytes
+                    || data_symbols[existing_idx].writable != ds.writable
+                {
                     return Err(format!(
-                        "cannot merge conflicting data_symbol `{}` with different bytes",
+                        "cannot merge conflicting data_symbol `{}` with different bytes or mutability",
                         ds.name
                     ));
                 }
@@ -1046,6 +1077,7 @@ fn merge_codegen_results(
     Ok(CodegenResult {
         abi,
         func_names,
+        func_linkages,
         metas,
         code,
         extern_symbols,
@@ -1247,6 +1279,7 @@ fn run_bench_multi_gpu(
         pipe: PipelineOutput {
             module: IrModule {
                 func_names: merged.func_names.clone(),
+                func_linkages: merged.func_linkages.clone(),
                 funcs: Vec::new(),
                 insts: Vec::new(),
                 extern_symbols: merged.extern_symbols.clone(),
@@ -2471,11 +2504,14 @@ mod multi_gpu_tests {
             name: ".str.0".to_string(),
             align: 1,
             bytes: b"hello\0".to_vec(),
+            writable: false,
+            linkage: SymbolLinkage::Internal,
         }];
 
         let cpu = CodegenResult {
             abi: TargetAbi::Win64,
             func_names: vec!["f0".to_string(), "f1".to_string()],
+            func_linkages: vec![SymbolLinkage::External, SymbolLinkage::WeakOdr],
             metas: vec![
                 CodegenFuncMeta { code_offset: 0, code_len: f0.len() as u32, status: 0, reserved: 0 },
                 CodegenFuncMeta { code_offset: 16, code_len: f1.len() as u32, status: 0, reserved: 0 },
@@ -2493,6 +2529,7 @@ mod multi_gpu_tests {
         let mut gpu = CodegenResult {
             abi: TargetAbi::Win64,
             func_names: vec!["f0".to_string(), "f1".to_string()],
+            func_linkages: vec![SymbolLinkage::External, SymbolLinkage::WeakOdr],
             metas: vec![
                 CodegenFuncMeta { code_offset: 0, code_len: f0.len() as u32, status: 0, reserved: 0 },
                 CodegenFuncMeta { code_offset: 64, code_len: f1.len() as u32, status: 0, reserved: 0 },
@@ -2509,6 +2546,11 @@ mod multi_gpu_tests {
         };
 
         verify_codegen_parity(&gpu, &cpu).expect("strided GPU relocs must match packed CPU relocs");
+
+        // Mismatched func_linkages must fail
+        gpu.func_linkages[1] = SymbolLinkage::Internal;
+        assert!(verify_codegen_parity(&gpu, &cpu).is_err());
+        gpu.func_linkages[1] = SymbolLinkage::WeakOdr;
 
         // Mismatched relocation kind must fail
         gpu.relocs[0].kind = RelocKind::RipRel32 as u32;
@@ -2532,6 +2574,7 @@ mod multi_gpu_tests {
         let s0 = CodegenResult {
             abi: TargetAbi::Win64,
             func_names: vec!["a".to_string()],
+            func_linkages: vec![SymbolLinkage::Internal],
             metas: vec![CodegenFuncMeta { code_offset: 0, code_len: 6, status: 0, reserved: 0 }],
             code: vec![0xE8, 0, 0, 0, 0, 0xC3],
             extern_symbols: vec!["shared_fn".to_string()],
@@ -2539,6 +2582,8 @@ mod multi_gpu_tests {
                 name: ".str.a".to_string(),
                 align: 1,
                 bytes: b"A\0".to_vec(),
+                writable: false,
+                linkage: SymbolLinkage::Internal,
             }],
             relocs: vec![CodeReloc {
                 code_offset: 1,
@@ -2550,6 +2595,7 @@ mod multi_gpu_tests {
         let s1 = CodegenResult {
             abi: TargetAbi::Win64,
             func_names: vec!["b".to_string()],
+            func_linkages: vec![SymbolLinkage::WeakOdr],
             metas: vec![CodegenFuncMeta { code_offset: 0, code_len: 13, status: 0, reserved: 0 }],
             code: vec![0x48, 0x8D, 0x05, 0, 0, 0, 0, 0xE8, 0, 0, 0, 0, 0xC3],
             extern_symbols: vec![".str.b".to_string(), "shared_fn".to_string()],
@@ -2558,11 +2604,15 @@ mod multi_gpu_tests {
                     name: ".str.a".to_string(),
                     align: 4,
                     bytes: b"A\0".to_vec(),
+                    writable: false,
+                    linkage: SymbolLinkage::Internal,
                 },
                 DataSymbol {
                     name: ".str.b".to_string(),
                     align: 8,
                     bytes: b"B\0".to_vec(),
+                    writable: true,
+                    linkage: SymbolLinkage::WeakOdr,
                 },
             ],
             relocs: vec![
@@ -2572,10 +2622,16 @@ mod multi_gpu_tests {
         };
 
         let merged = merge_codegen_results(vec![s0, s1], TargetAbi::Win64).expect("merge");
+        assert_eq!(
+            merged.func_linkages,
+            vec![SymbolLinkage::Internal, SymbolLinkage::WeakOdr]
+        );
         assert_eq!(merged.extern_symbols, vec!["shared_fn", ".str.b"]);
         assert_eq!(merged.data_symbols.len(), 2);
         assert_eq!(merged.data_symbols[0].align, 4);
         assert_eq!(merged.data_symbols[1].name, ".str.b");
+        assert!(merged.data_symbols[1].writable);
+        assert_eq!(merged.data_symbols[1].linkage, SymbolLinkage::WeakOdr);
         assert_eq!(merged.metas[1].code_offset, 16);
         assert_eq!(
             merged.relocs,

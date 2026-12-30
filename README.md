@@ -19,9 +19,9 @@ C++ builds are notoriously slow — large translation units spend seconds in lex
 
 ---
 
-## Verified `v0.5.0` Benchmarks (Live 1× & 2× RTX 3090 · 89.3% Real-World C/C++ Coverage)
+## Verified `v0.6.0` Benchmarks (Live 1× & 2× RTX 3090 · 98.5% Real-World C/C++ Coverage Across 249.6K Functions)
 
-> **Hardware & verification transparency:** GPU benchmarks were measured live on **`AMD EPYC 9J15 (32C/64T)` + `2× NVIDIA GeForce RTX 3090 (24 GB each / 48 GB VRAM)`**; host `clang++ 23.1.5` & `g++ 14.2.0` baselines were measured on **`AMD Ryzen 9 7950X (16C/32T)`**. **`--backend verify`** confirmed 100% bit-exact GPU == CPU parity across Win64/SysV x86-64 codegen, COFF/ELF relocations + `.rdata`, Win64 JIT execution, and real Clang 23 `-O2` LLVM IR (`zstd_lazy.c` **89/89 = 100%**, `zstd_compress.c` **151/154 = 98.1%**). A real C++20 module (`std::array`, `virtual` dispatch, `LUT[8]`, string literals, callback function pointer, external `std::printf`) was compiled **directly on RTX 3090**, linked with `clang++`, and executed natively (`EXIT=0`). See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for full logs and reproduction commands.
+> **Hardware & verification transparency:** GPU benchmarks were measured live on **`AMD EPYC 9J15 (32C/64T)` + `2× NVIDIA GeForce RTX 3090 (24 GB each / 48 GB VRAM)`**; host `clang++ 23.1.5` & `g++ 14.2.0` baselines were measured on **`AMD Ryzen 9 7950X (16C/32T)`**. **`--backend verify`** confirmed 100% bit-exact GPU == CPU parity across Win64/SysV x86-64 codegen, COFF COMDAT / ELF `STB_WEAK` relocations + `.rdata`/`.data`, Win64 JIT execution, all `5,247` files (`1.69M LOC`) of **DuckDB**, and real Clang 23 `-O2` LLVM IR (`duckdb/vector_hash.cpp` **47/53**, `zstd_lazy.c` **89/89 = 100%**, `zstd_compress.c` **151/154 = 98.1%**). A standalone C++20 module (`<atomic>`, `<cmath>`, `<cstdio>`, `<array>`, `std::atomic::fetch_add`/`fetch_or`/`compare_exchange_weak`, `std::sqrt`, `__int128`, `std::printf` with `lld-link` COMDAT deduplication) was compiled **directly on RTX 3090**, linked with `clang++`, and executed natively with 100% identical output to `clang++ -O2` (`EXIT=0`). See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for full logs and reproduction commands.
 
 ### 1. Head-to-Head Compilation Speed (100% VRAM E2E on 1× & 2× RTX 3090 vs CPU / `clang++` / `g++`)
 
@@ -40,41 +40,43 @@ Measured via `gpucxx bench --funcs <N> --gpus <1|2>` (preprocessing + GPU lexing
 | `g++ 14.2.0 -O0` (5K funcs / 40,002 LOC) | Ryzen 9 7950X (16C/32T) | `2,042.18 ms` | `0.020 MLOC/s` | `626.4×` slower than `1× RTX 3090` |
 | `g++ 14.2.0 -O3` (5K funcs / 40,002 LOC) | Ryzen 9 7950X (16C/32T) | `4,048.64 ms` | `0.010 MLOC/s` | `1,241.9×` slower than `1× RTX 3090` |
 
-### 2. Real-World C/C++ Corpus GPU DFA Lexing: AMD EPYC 9J15 vs 1× & 2× RTX 3090 (18,458 Files / 10.05M LOC / 380 MB)
+### 2. Real-World C/C++ Corpus GPU DFA Lexing: AMD EPYC 9J15 vs 1× & 2× RTX 3090 (23,705 Files / 11.74M LOC / 460 MB)
 
-Measured via `gpucxx corpus <dir> --gpus <1|2>` on **`AMD EPYC 9J15 (32C/64T)`** vs **`1× RTX 3090`** vs **`2× RTX 3090`** (100% identical token & keyword counts across CPU, 1× GPU, and 2× GPU):
+Measured via `gpucxx corpus <dir> --gpus <1|2>` on **`AMD EPYC 9J15 (32C/64T)`** vs **`1× RTX 3090`** vs **`2× RTX 3090`** (100% identical token & keyword counts across CPU, 1× GPU, and 2× GPU — `75,450,514` tokens):
 
 | Upstream C/C++ Repository | Files | Lines (LOC) | Size | EPYC 9J15 CPU | 1× RTX 3090 | **2× RTX 3090** | Speedup vs CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **`llvm/llvm-project`** (`llvm`+`clang`+`lld`+`mlir`) | 11,807 | 6,455,467 | 241.57 MB | `604.08 ms` (`10.69 MLOC/s`) | `75.22 ms` (`85.82 MLOC/s`) | **`41.98 ms` (`153.77 MLOC/s`, `5.75 GB/s`)** | **`14.4×` (`+1,338%`)** |
 | **`opencv/opencv`** | 4,100 | 1,974,064 | 72.05 MB | `161.54 ms` (`12.22 MLOC/s`) | `23.15 ms` (`85.27 MLOC/s`) | **`14.68 ms` (`134.51 MLOC/s`, `4.91 GB/s`)** | **`11.0×` (`+1,001%`)** |
+| **`duckdb/duckdb`** (`--backend verify` PASS) | 5,247 | 1,691,236 | 80.60 MB | `174.18 ms` (`9.71 MLOC/s`) | `25.37 ms` (`66.65 MLOC/s`) | **`14.46 ms` (`116.93 MLOC/s`, `5.57 GB/s`)** | **`12.0×` (`+1,105%`)** |
 | **`ggml-org/llama.cpp`** | 1,555 | 1,122,968 | 47.15 MB | `109.81 ms` (`10.23 MLOC/s`) | `14.78 ms` (`75.98 MLOC/s`) | **`8.61 ms` (`130.38 MLOC/s`, `5.47 GB/s`)** | **`12.8×` (`+1,175%`)** |
 | **`nlohmann/json`** | 644 | 274,092 | 10.64 MB | — | `3.95 ms` (`69.43 MLOC/s`) | — | — |
 | **`facebook/zstd`** | 277 | 148,345 | 5.58 MB | — | `2.33 ms` (`63.53 MLOC/s`) | — | — |
-| **`fmtlib/fmt`** (`--backend verify`) | 75 | 71,303 | 2.55 MB | — | **PASS (GPU==CPU bit-exact)** | — | 100% parity |
-| **All 6 Repos Combined** | **18,458** | **10,046,239** | **379.54 MB** | `930.18 ms` (`10.80 MLOC/s`) | `116.38 ms` (`86.33 MLOC/s`) | **`69.41 ms` (`144.74 MLOC/s`, `5.47 GB/s`)** | **`13.4×` (`+1,240%`)** |
+| **`fmtlib/fmt`** (`--backend verify` PASS) | 75 | 71,303 | 2.55 MB | — | **PASS (GPU==CPU bit-exact)** | — | 100% parity |
+| **All 7 Repos Combined** | **23,705** | **11,737,475** | **460.14 MB** | `1,046.41 ms` (`11.22 MLOC/s`) | `140.03 ms` (`83.82 MLOC/s`) | **`80.12 ms` (`146.50 MLOC/s`, `5.74 GB/s`)** | **`13.1×` (`+1,206%`)** |
 
-### 3. Real Production CMake + Ninja Builds (`CMAKE_CXX_COMPILER_LAUNCHER=gpucxx`, `v0.5.0`)
+### 3. Real Production CMake + Ninja Builds (`CMAKE_CXX_COMPILER_LAUNCHER=gpucxx`, `v0.6.0`)
 
-End-to-end builds with `GPUCXX_LLVM_OFFLOAD=1` and zero modifications to upstream `CMakeLists.txt` (all host builds exited cleanly with `exit=0`; `v0.5.0` adds `IrOp::CallExtern`, `IrOp::GlobalAddr`, `IrOp::CallIndirect` virtual/callback calls, C++ `invoke`, 128/256-bit vector SLP, and full COFF/ELF64 relocations + `.rdata`/`.rodata` → **`89.3%` of all real C/C++ functions (`10,206` funcs, `43.03 MB` x86-64 `.text` = `45.7×` vs `v0.2.0`!!)**):
+End-to-end builds with `GPUCXX_LLVM_OFFLOAD=1` and zero modifications to upstream `CMakeLists.txt` (all host builds exited cleanly with `exit=0`, including running analytical SQL queries on the built **`duckdb.exe`**; `v0.6.0` adds hardware x86-64 atomics `IrOp::AtomicRmw`/`AtomicCmpXchg`/`Fence`, SSE2 `IrOp::FSqrt64`, 128-bit `i128` arithmetic, COFF `COMDAT` / ELF64 `STB_WEAK`+`STB_LOCAL` linkage, and writable `.data` globals → **`98.47%` of all real C/C++ functions (`245,753 / 249,577` funcs, `631.82 MiB` x86-64 `.text`!!)**):
 
-| Upstream C++ Project | CMake Target | Offloaded Units | Offloaded Functions (`v0.5.0`) | Emitted x86-64 `.text` (`v0.5.0`) | vs `v0.2.0` | Host Build |
-| --- | --- | ---: | ---: | ---: | ---: | :---: |
-| **`facebook/zstd`** | `libzstd_static` | **28 / 30** (`93.3%`) | **560 / 591** (**`94.8%`**) | **`5,978,373 B`** (`5.70 MB`) | **`39.0×`** | `exit=0` |
-| **`ggml-org/llama.cpp`** | `--target llama` | **69 / 75** (`92.0%`) | **9,412 / 10,560** (**`89.1%`**) | **`38,014,352 B`** (`36.25 MB`) | **`45.8×`** | `exit=0` |
-| **`fmtlib/fmt`** | `fmt.lib` | **2 / 2** (`100%`) | **234 / 275** (**`85.1%`**) | **`1,131,586 B`** (`1.08 MB`) | **`258.3×`** | `exit=0` |
-| **`opencv/opencv`** | `opencv_core` | 202 Ninja steps | Smoke verified (`arithm_*` offloaded) | — | *Verified* | `exit=0` |
-| **3-Project Measured Total** | — | **99 / 107** (`92.5%`) | **10,206 / 11,426** (**`89.3%`**) | **`45,124,311 B`** (**`43.03 MB`**) | **`45.7×`** | **`exit=0`** |
+| Upstream C++ Project | CMake Target | Offloaded Units | Offloaded Functions (`v0.6.0`) | Emitted x86-64 `.text` (`v0.6.0`) | Host Build & Runtime |
+| --- | --- | ---: | ---: | ---: | :---: |
+| **`fmtlib/fmt`** | `fmt.lib` | **2 / 2** (`100.0%`) | **274 / 275** (**`99.64%`**) | **`1,618,408 B`** (`1.54 MiB`) | `exit=0` |
+| **`duckdb/duckdb`** | `duckdb` + `shell` (`duckdb.exe`) | **351 / 357** (`98.3%`) | **132,765 / 133,997** (**`99.08%`**) | **`482,209,310 B`** (`459.87 MiB`) | `exit=0` (SQL verified) |
+| **`opencv/opencv`** | `opencv_core` | **197 / 200** (`98.5%`) | **102,237 / 104,158** (**`98.16%`**) | **`131,980,110 B`** (`125.87 MiB`) | `exit=0` |
+| **`facebook/zstd`** | `libzstd_static` | **28 / 30** (`93.3%`) | **560 / 591** (**`94.75%`**) | **`5,978,353 B`** (`5.70 MiB`) | `exit=0` |
+| **`ggml-org/llama.cpp`** | `--target llama` | **69 / 75** (`92.0%`) | **9,917 / 10,556** (**`93.95%`**) | **`40,727,983 B`** (`38.84 MiB`) | `exit=0` |
+| **5-Project Measured Total** | — | **647 / 664** (`97.4%`) | **245,753 / 249,577** (**`98.47%`**) | **`662,514,164 B`** (**`631.82 MiB`**) | **`exit=0`** |
 
-- Live RTX 3090 `--backend verify` verified **100% bit-exact GPU == CPU codegen + relocations + `.rdata`** directly on real Clang 23 `-O2` `.ll` files: `zstd_lazy.c` (**89/89 = 100.0%**), `zstd_compress.c` (**151/154 = 98.1%**, `277` relocs, `15` `.rdata`), and `real_cpp20.ll` (linked with `clang++` and executed natively!).
+- Live RTX 3090 `--backend verify` verified **100% bit-exact GPU == CPU codegen + COMDAT relocations + `.rdata`/`.data`** directly on real Clang 23 `-O2` `.ll` files: DuckDB `vector_hash.cpp` (**47/53**, `2.89 MB` `.text` in `21.23 ms`), `zstd_lazy.c` (**89/89 = 100.0%**), `zstd_compress.c` (**151/154 = 98.1%**), and standalone C++20 `std::atomic` + `std::sqrt` + `__int128` + `std::printf` (linked with `clang++` and executed natively!).
 - Persistent Multi-GPU daemon (`gpucxx daemon start --gpus all`) verified live on **`2× NVIDIA GeForce RTX 3090`** with `GPUCXX_DAEMON=auto` client routing in `CMAKE_CXX_COMPILER_LAUNCHER`.
 
 ### 4. Universal CUDA Kernel Fatbin (`ptxas` Verified)
 
-- **Artifact:** `cuda/gpucxx_kernels.fatbin` (**`6.13 MB`** / `6,429,952 B`)
+- **Artifact:** `cuda/gpucxx_kernels.fatbin` (**`6.69 MiB`** / `7,009,984 B`)
 - **Targets:** `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_100`, `sm_120` + `compute_75` PTX fallback
-- **Kernels:** All **16 CUDA `__global__` kernels** compile cleanly with **`0 B` register spills** (`0 bytes spill stores, 0 bytes spill loads`) across the entire pipeline (including `CallExtern`, `GlobalAddr`, `CallIndirect`, deterministic zero-atomic GPU relocations, 16-param stack args, `StackAddr`, 256 labels / 512 fixups).
-- **Cross-Platform Verified:** Windows x64 (`80/80` tests PASS, `0` warnings, Win64 COFF + JIT + real `clang++` link-and-run + live `2× RTX 3090`) & Linux x64 (`rust:1.85-slim` Docker, `RUSTFLAGS="-D warnings"` `0` warnings, SysV ELF64).
+- **Kernels:** All **16 CUDA `__global__` kernels** compile cleanly with **`0 B` register spills** (`0 bytes spill stores, 0 bytes spill loads`) across the entire pipeline (including hardware `lock xadd`/`lock cmpxchg`/`mfence` atomics, SSE2 `sqrtsd`, `CallExtern`, `GlobalAddr`, `CallIndirect`, deterministic zero-atomic GPU relocations, 16-param stack args, `StackAddr`, 256 labels / 512 fixups).
+- **Cross-Platform Verified:** Windows x64 (`88/88` tests PASS, `0` warnings, Win64 COFF COMDAT + `.data` + JIT + real `clang++` link-and-run + live `2× RTX 3090`) & Linux x64 (`rust:1.85-slim` Docker, `79/79` tests PASS, `RUSTFLAGS="-D warnings"` `0` warnings, SysV ELF64 `STB_WEAK`/`STB_LOCAL`).
 
 ---
 
