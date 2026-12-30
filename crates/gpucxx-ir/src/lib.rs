@@ -196,6 +196,47 @@ pub enum IrOp {
     /// `dst = &local_alloca_frame[imm]`, where `lhs` is the slot byte size (u16, >= 1)
     /// and `imm` is the byte offset (>= 0) within the function's local alloca region.
     StackAddr = 40,
+    /// Direct call to an external linker symbol `extern_symbols[imm as usize]`; result in `dst`.
+    /// Emits `E8 00 00 00 00` + `RelocKind::CallRel32` relocation.
+    CallExtern = 41,
+    /// RIP-relative address of symbol `extern_symbols[imm as usize]` (either `.rdata`/`.rodata`
+    /// constant or external symbol); pointer stored in `dst`.
+    /// Emits `48 8D 05 00 00 00 00` + `RelocKind::RipRel32` relocation.
+    GlobalAddr = 42,
+    /// Indirect call through function pointer in `lhs` (virtual methods, callbacks, lambdas);
+    /// loads `lhs` into `r10` (scratch in both Win64 & SysV) and emits `call r10` (`41 FF D2`),
+    /// storing return value (`rax`) into `dst`.
+    CallIndirect = 43,
+}
+
+/// Relocation kind for emitted x86-64 machine code (shared between CPU and CUDA backends).
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelocKind {
+    /// 32-bit PC-relative call (`IMAGE_REL_AMD64_REL32` / `R_X86_64_PLT32`).
+    CallRel32 = 1,
+    /// 32-bit RIP-relative data/symbol address (`IMAGE_REL_AMD64_REL32` / `R_X86_64_PC32`).
+    RipRel32 = 2,
+}
+
+/// Flat 12-byte relocation entry (identical layout to `GpuCodeReloc` in `cuda/gpucxx_kernels.cu`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodeReloc {
+    /// Byte offset of the 4-byte displacement inside `CodegenResult::code`.
+    pub code_offset: u32,
+    /// Index into `CodegenResult::extern_symbols`.
+    pub symbol_idx: u32,
+    /// `RelocKind as u32` (`1` = CallRel32, `2` = RipRel32).
+    pub kind: u32,
+}
+
+/// Module-local read-only data blob emitted into `.rdata` (COFF) / `.rodata` (ELF64).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DataSymbol {
+    pub name: String,
+    pub align: u32,
+    pub bytes: Vec<u8>,
 }
 
 /// Flat 16-byte IR instruction (identical layout to `GpuIrInst` in `cuda/gpucxx_kernels.cu`).
@@ -232,6 +273,12 @@ pub struct IrModule {
     pub func_names: Vec<String>,
     pub funcs: Vec<IrFuncHeader>,
     pub insts: Vec<IrInst>,
+    /// Symbols referenced by `IrOp::CallExtern` and `IrOp::GlobalAddr`.
+    /// Entries whose name also appears in `data_symbols` resolve to `.rdata`/`.rodata`;
+    /// all others are emitted as external undefined symbols for the native linker.
+    pub extern_symbols: Vec<String>,
+    /// Module-local constant data blobs (string literals, lookup tables, constant arrays).
+    pub data_symbols: Vec<DataSymbol>,
 }
 
 /// Target calling convention & object format.
@@ -269,6 +316,9 @@ pub struct CodegenResult {
     pub func_names: Vec<String>,
     pub metas: Vec<CodegenFuncMeta>,
     pub code: Vec<u8>,
+    pub extern_symbols: Vec<String>,
+    pub data_symbols: Vec<DataSymbol>,
+    pub relocs: Vec<CodeReloc>,
 }
 
 #[cfg(test)]
@@ -280,6 +330,7 @@ mod tests {
     fn gpu_struct_layouts_are_exact() {
         assert_eq!(size_of::<Token>(), 12);
         assert_eq!(size_of::<IrInst>(), 16);
+        assert_eq!(size_of::<CodeReloc>(), 12);
         assert_eq!(size_of::<IrFuncHeader>(), 16);
         assert_eq!(size_of::<CodegenFuncMeta>(), 16);
     }

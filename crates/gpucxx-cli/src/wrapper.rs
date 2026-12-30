@@ -1574,7 +1574,16 @@ pub fn run_wrapper(compiler: &str, args: &[String]) -> i32 {
     }
 
     if llvm_offload_enabled() && should_offload_cxx(args) {
-        try_offload_llvm(compiler, args);
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            try_offload_llvm(compiler, args);
+        }))
+        .is_err()
+            && wrapper_verbose_enabled()
+        {
+            eprintln!(
+                "[gpucxx-wrapper] warning: sidecar LLVM offload panicked; ignored to preserve native build"
+            );
+        }
     }
 
     0
@@ -1948,6 +1957,7 @@ int main() {
         for compiler in &candidates {
             let link_out = Command::new(compiler)
                 .arg("-std=c++17")
+                .arg("-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH")
                 .arg(&main_cpp)
                 .arg(&obj_path)
                 .arg("-o")
@@ -1985,6 +1995,224 @@ int main() {
         assert!(
             stdout.contains("LINK_OK") && stdout.contains("6765"),
             "expected stdout to contain LINK_OK and 6765, got: {stdout}"
+        );
+
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
+
+    #[test]
+    fn e2e_links_and_runs_real_cpp20_stl_virtual_printf_and_globals() {
+        let Some(clangxx) = discover_clangxx() else {
+            eprintln!(
+                "skipping e2e_links_and_runs_real_cpp20_stl_virtual_printf_and_globals (clang++ not found)"
+            );
+            return;
+        };
+
+        let work_dir = env::temp_dir().join(format!(
+            "gpucxx_e2e_real_cpp20_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&work_dir);
+        std::fs::create_dir_all(&work_dir).expect("create e2e real_cpp20 temp dir");
+
+        // 1. Write a real multi-feature C++20 module exercising:
+        //    - C++20 STL (`<array>`),
+        //    - virtual dispatch (`Base::compute(int64_t)` overridden by `Derived`),
+        //    - external C++ helper (`host_format_tag`) with a `.rdata`/`.rodata` string literal,
+        //    - static `const int64_t LUT[8]` lookup table,
+        //    - function pointer callback (`int64_t (*cb)(int64_t)`).
+        let real_module_cpp = work_dir.join("real_module.cpp");
+        let real_module_src = r#"#include <array>
+#include <cstdint>
+
+struct Base {
+    virtual int64_t compute(int64_t x) const = 0;
+};
+
+struct Derived final : Base {
+    int64_t factor;
+    explicit Derived(int64_t f) : factor(f) {}
+    int64_t compute(int64_t x) const override {
+        return x * factor + 7;
+    }
+};
+
+static const int64_t LUT[8] = {3, 11, 29, 7, 41, 13, 53, 19};
+
+extern "C" int64_t host_format_tag(const char* tag, int64_t val);
+
+extern "C" int64_t run_real_cpp20(
+    const Base* obj,
+    int64_t lut_idx,
+    int64_t (*cb)(int64_t),
+    int64_t x
+) {
+    int64_t v = obj->compute(x);
+    int64_t lut_v = LUT[lut_idx & 7];
+    int64_t cb_v = cb(x);
+    std::array<int64_t, 3> parts = {v, lut_v, cb_v};
+    int64_t total = 0;
+    for (int64_t p : parts) {
+        total += p;
+    }
+    int64_t tagged = host_format_tag("gpucxx-real-cpp", total);
+    return tagged + 1;
+}
+"#;
+        std::fs::write(&real_module_cpp, real_module_src).expect("write real_module.cpp");
+
+        // 2. Emit textual LLVM IR via `clang++ -std=c++20 -O2 -S -emit-llvm`.
+        let real_module_ll = work_dir.join("real_module.ll");
+        let emit_out = Command::new(&clangxx)
+            .args([
+                "-std=c++20",
+                "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH",
+                "-O2",
+                "-S",
+                "-emit-llvm",
+            ])
+            .arg(&real_module_cpp)
+            .arg("-o")
+            .arg(&real_module_ll)
+            .output()
+            .expect("spawn clang++ -S -emit-llvm");
+        assert!(
+            emit_out.status.success(),
+            "clang++ -std=c++20 -O2 -S -emit-llvm failed:\n{}",
+            String::from_utf8_lossy(&emit_out.stderr)
+        );
+
+        let ll_text =
+            std::fs::read_to_string(&real_module_ll).expect("read emitted real_module.ll");
+
+        // 3. Lower LLVM IR -> gpucxx IrModule -> x86-64 machine code -> native COFF/ELF object.
+        let (mut module, report) =
+            gpucxx_llvm::parse_llvm_ir_with_report(&ll_text).expect("parse_llvm_ir_with_report");
+        assert!(
+            module.func_names.iter().any(|n| n == "run_real_cpp20"),
+            "run_real_cpp20 missing from lowered module (imported={}/{}, skipped={:?})",
+            report.imported_fns,
+            report.total_fns,
+            report.skip_reasons
+        );
+        assert!(
+            !module.extern_symbols.is_empty(),
+            "expected non-empty extern_symbols for host_format_tag / string / LUT"
+        );
+        assert!(
+            !module.data_symbols.is_empty(),
+            "expected non-empty data_symbols for string literal and LUT"
+        );
+
+        optimize_ir_module(&mut module);
+        let abi = TargetAbi::host_default();
+        let codegen = codegen_module_cpu(&module, abi).expect("codegen_module_cpu");
+        assert!(
+            !codegen.relocs.is_empty(),
+            "expected non-empty relocs for real C++20 module"
+        );
+
+        let (obj_bytes, obj_ext) = match abi {
+            TargetAbi::Win64 => (write_coff_x64(&codegen), "gpucxx.obj"),
+            TargetAbi::SysV => (write_elf64_x86_64(&codegen), "gpucxx.o"),
+        };
+        let obj_path = work_dir.join(format!("real_module.{obj_ext}"));
+        std::fs::write(&obj_path, &obj_bytes).expect("write real_module.gpucxx.{obj,o}");
+
+        // 4. Write native C++20 driver defining `Derived`, `host_format_tag` (using `std::printf`),
+        //    and the callback, then link against `real_module.gpucxx.{obj,o}`.
+        let driver_cpp = work_dir.join("driver.cpp");
+        let driver_src = r#"#include <cstdint>
+#include <cstdio>
+
+struct Base {
+    virtual int64_t compute(int64_t x) const = 0;
+};
+
+struct Derived final : Base {
+    int64_t factor;
+    explicit Derived(int64_t f) : factor(f) {}
+    int64_t compute(int64_t x) const override {
+        return x * factor + 7;
+    }
+};
+
+extern "C" int64_t host_format_tag(const char* tag, int64_t val) {
+    std::printf("TAG=%s VAL=%lld\n", tag, static_cast<long long>(val));
+    return val * 2;
+}
+
+static int64_t callback_square_plus_one(int64_t x) {
+    return x * x + 1;
+}
+
+extern "C" int64_t run_real_cpp20(
+    const Base* obj,
+    int64_t lut_idx,
+    int64_t (*cb)(int64_t),
+    int64_t x
+);
+
+int main() {
+    Derived d(5);
+    // x = 6:
+    //   d.compute(6) = 6 * 5 + 7 = 37
+    //   LUT[4] = 41
+    //   cb(6) = 6 * 6 + 1 = 37
+    //   total = 37 + 41 + 37 = 115
+    //   host_format_tag("gpucxx-real-cpp", 115) -> 230
+    //   run_real_cpp20 -> 231
+    int64_t res = run_real_cpp20(&d, 4, &callback_square_plus_one, 6);
+    if (res != 231) {
+        std::printf("FAIL res=%lld\n", static_cast<long long>(res));
+        return 1;
+    }
+    std::printf("REAL_CPP20_OK res=%lld\n", static_cast<long long>(res));
+    return 0;
+}
+"#;
+        std::fs::write(&driver_cpp, driver_src).expect("write driver.cpp");
+
+        let exe_path = work_dir.join(if cfg!(windows) {
+            "real_cpp20_app.exe"
+        } else {
+            "real_cpp20_app"
+        });
+        let link_out = Command::new(&clangxx)
+            .arg("-std=c++20")
+            .arg("-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH")
+            .arg(&driver_cpp)
+            .arg(&obj_path)
+            .arg("-o")
+            .arg(&exe_path)
+            .output()
+            .expect("spawn clang++ linker");
+        assert!(
+            link_out.status.success() && exe_path.is_file(),
+            "failed to link driver.cpp + {}:\n{}",
+            obj_path.display(),
+            String::from_utf8_lossy(&link_out.stderr)
+        );
+
+        // 5. Run the linked native binary and verify exact output.
+        let run_out = Command::new(&exe_path)
+            .output()
+            .expect("execute linked real_cpp20_app");
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        let stderr = String::from_utf8_lossy(&run_out.stderr);
+        assert!(
+            run_out.status.success(),
+            "real_cpp20_app failed (code={:?}):\nstdout: {stdout}\nstderr: {stderr}",
+            run_out.status.code()
+        );
+        assert!(
+            stdout.contains("TAG=gpucxx-real-cpp VAL=115"),
+            "expected TAG=gpucxx-real-cpp VAL=115 in stdout, got:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("REAL_CPP20_OK res=231"),
+            "expected REAL_CPP20_OK res=231 in stdout, got:\n{stdout}"
         );
 
         let _ = std::fs::remove_dir_all(&work_dir);

@@ -813,7 +813,7 @@ __global__ void k_find_cxx_spans_ordered(
 
 // ============================================================================
 // Phase 3: Massively Parallel Per-Function x86-64 Codegen (1 thread / fn)
-// Matches gpucxx-ir & gpucxx-codegen byte-for-byte across all IrOp 0..=40!
+// Matches gpucxx-ir & gpucxx-codegen byte-for-byte across all IrOp 0..=43!
 // ============================================================================
 struct GpuIrInst {
     uint16_t op;
@@ -835,6 +835,12 @@ struct GpuCodegenMeta {
     uint32_t code_len;
     uint32_t status;
     uint32_t reserved;
+};
+
+struct GpuCodeReloc {
+    uint32_t code_offset;
+    uint32_t symbol_idx;
+    uint32_t kind;
 };
 
 } // extern "C"
@@ -1239,7 +1245,9 @@ static __device__ __forceinline__ void ir_to_x86_64_impl(
     uint32_t abi,
     uint32_t stride_bytes,
     uint8_t *code_out,
-    GpuCodegenMeta *meta_out
+    GpuCodegenMeta *meta_out,
+    const uint32_t *fn_reloc_offsets,
+    GpuCodeReloc *relocs_out
 ) {
     uint32_t fid = blockIdx.x * blockDim.x + threadIdx.x;
     if (fid >= num_funcs) return;
@@ -1302,31 +1310,31 @@ static __device__ __forceinline__ void ir_to_x86_64_impl(
             }
         }
         GpuIrInst in = insts[fn.inst_offset + k];
-        switch (in.op) {
+        bool b_dst = false, b_lhs = false, b_rhs = false;
+        if (in.op >= 41u) {
+            if (in.op == 41u) {
+                has_call = true; b_dst = true;
+            } else if (in.op == 42u) {
+                b_dst = true;
+            } else if (in.op == 43u) {
+                has_call = true; b_dst = true; b_lhs = true;
+            }
+        } else switch (in.op) {
         case 0: case 20: case 21: break;
-        case 1: bump_use(ra, sc.ra.u.reg_score, in.dst, w); break;
+        case 1: b_dst = true; break;
         case 2: case 13: case 29: case 31: case 37: case 38:
-            bump_use(ra, sc.ra.u.reg_score, in.dst, w);
-            bump_use(ra, sc.ra.u.reg_score, in.lhs, w);
-            break;
+            b_dst = true; b_lhs = true; break;
         case 30: case 32:
-            bump_use(ra, sc.ra.u.reg_score, in.lhs, w);
-            bump_use(ra, sc.ra.u.reg_score, in.rhs, w);
-            break;
+            b_lhs = true; b_rhs = true; break;
         case 3: case 4: case 5: case 6: case 7: case 8: case 9: case 10: case 11: case 12:
         case 14: case 15: case 16: case 17: case 18: case 19:
         case 27: case 28: case 33: case 34: case 35: case 36: case 39:
-            bump_use(ra, sc.ra.u.reg_score, in.dst, w);
-            bump_use(ra, sc.ra.u.reg_score, in.lhs, w);
-            bump_use(ra, sc.ra.u.reg_score, in.rhs, w);
-            break;
+            b_dst = true; b_lhs = true; b_rhs = true; break;
         case 22: case 23:
-            bump_use(ra, sc.ra.u.reg_score, in.lhs, w);
-            break;
+            b_lhs = true; break;
         case 24:
             if (in.imm > max_param) max_param = in.imm;
-            bump_use(ra, sc.ra.u.reg_score, in.dst, w);
-            break;
+            b_dst = true; break;
         case 25:
             has_call = true;
             if (in.imm >= 0) {
@@ -1334,22 +1342,21 @@ static __device__ __forceinline__ void ir_to_x86_64_impl(
                 if (cnt > 16u) cnt = 16u;
                 if (cnt > max_call_args) max_call_args = cnt;
             }
-            bump_use(ra, sc.ra.u.reg_score, in.lhs, w);
-            break;
+            b_lhs = true; break;
         case 26:
-            has_call = true;
-            bump_use(ra, sc.ra.u.reg_score, in.dst, w);
-            break;
+            has_call = true; b_dst = true; break;
         case 40:
             if (in.imm >= 0) {
                 uint32_t sz = (in.lhs > 0u) ? (uint32_t)in.lhs : 1u;
                 uint32_t end = (uint32_t)in.imm + sz;
                 if (end > local_alloca_bytes) local_alloca_bytes = end;
             }
-            bump_use(ra, sc.ra.u.reg_score, in.dst, w);
-            break;
+            b_dst = true; break;
         default: break;
         }
+        if (b_dst) bump_use(ra, sc.ra.u.reg_score, in.dst, w);
+        if (b_lhs) bump_use(ra, sc.ra.u.reg_score, in.lhs, w);
+        if (b_rhs) bump_use(ra, sc.ra.u.reg_score, in.rhs, w);
     }
 
     uint8_t pool[12];
@@ -1445,6 +1452,7 @@ static __device__ __forceinline__ void ir_to_x86_64_impl(
     int32_t rax_vreg = -1;
     bool has_folded_imm = false;
     int64_t folded_imm = 0;
+    uint32_t r_idx = (relocs_out != nullptr && fn_reloc_offsets != nullptr) ? fn_reloc_offsets[fid] : 0u;
 
     uint32_t k = 0;
     while (k < fn.inst_count && !err) {
@@ -1458,6 +1466,7 @@ static __device__ __forceinline__ void ir_to_x86_64_impl(
         bool use_imm = has_folded_imm;
         int64_t imm_val = folded_imm;
         has_folded_imm = false;
+        bool need_store_rax = false;
 
         switch (in.op) {
         case 0: break; // Nop
@@ -1490,7 +1499,7 @@ static __device__ __forceinline__ void ir_to_x86_64_impl(
                     if (rax_vreg == (int32_t)in.dst) rax_vreg = -1;
                 } else {
                     emit_rbp_mem(buf, pos, stride_bytes, 0x8B, 0, disp, err);
-                    ra_emit_store_rax_or_elide(ra, buf, pos, stride_bytes, insts, fn.inst_offset, fn.inst_count, k, in.dst, rax_vreg, err);
+                    need_store_rax = true;
                 }
             }
             break;
@@ -1506,7 +1515,7 @@ static __device__ __forceinline__ void ir_to_x86_64_impl(
                 if (rax_vreg == (int32_t)in.dst) rax_vreg = -1;
             } else {
                 emit_mov_imm64_reg(buf, pos, stride_bytes, 0, in.imm, err);
-                ra_emit_store_rax_or_elide(ra, buf, pos, stride_bytes, insts, fn.inst_offset, fn.inst_count, k, in.dst, rax_vreg, err);
+                need_store_rax = true;
             }
             break;
         }
@@ -1515,7 +1524,7 @@ static __device__ __forceinline__ void ir_to_x86_64_impl(
                 int8_t pd = ra.phys(in.dst);
                 int8_t pl = ra.phys(in.lhs);
                 if (rax_vreg == (int32_t)in.lhs) {
-                    ra_emit_store_rax_or_elide(ra, buf, pos, stride_bytes, insts, fn.inst_offset, fn.inst_count, k, in.dst, rax_vreg, err);
+                    need_store_rax = true;
                 } else if (pd >= 0 && pl >= 0) {
                     emit_mov_rr(buf, pos, stride_bytes, (uint8_t)pd, (uint8_t)pl, err);
                     if (rax_vreg == (int32_t)in.dst) rax_vreg = -1;
@@ -1527,7 +1536,7 @@ static __device__ __forceinline__ void ir_to_x86_64_impl(
                     if (rax_vreg == (int32_t)in.dst) rax_vreg = -1;
                 } else {
                     ra_emit_load(ra, buf, pos, stride_bytes, 0, in.lhs, rax_vreg, err);
-                    ra_emit_store_rax_or_elide(ra, buf, pos, stride_bytes, insts, fn.inst_offset, fn.inst_count, k, in.dst, rax_vreg, err);
+                    need_store_rax = true;
                 }
             }
             break;
@@ -1545,7 +1554,7 @@ static __device__ __forceinline__ void ir_to_x86_64_impl(
                 } else {
                     ra_emit_load(ra, buf, pos, stride_bytes, 0, in.lhs, rax_vreg, err);
                     emit_alu_imm(buf, pos, stride_bytes, 0, imm_ext, (int32_t)imm_val, err);
-                    ra_emit_store_rax_or_elide(ra, buf, pos, stride_bytes, insts, fn.inst_offset, fn.inst_count, k, in.dst, rax_vreg, err);
+                    need_store_rax = true;
                 }
             } else {
                 uint16_t lhs = in.lhs;
@@ -1571,7 +1580,7 @@ static __device__ __forceinline__ void ir_to_x86_64_impl(
                     } else {
                         emit_rbp_mem(buf, pos, stride_bytes, op_rm, 0, ra.spill_disp(rhs), err);
                     }
-                    ra_emit_store_rax_or_elide(ra, buf, pos, stride_bytes, insts, fn.inst_offset, fn.inst_count, k, in.dst, rax_vreg, err);
+                    need_store_rax = true;
                 }
             }
             break;
@@ -1590,7 +1599,7 @@ static __device__ __forceinline__ void ir_to_x86_64_impl(
                     } else {
                         ra_emit_load(ra, buf, pos, stride_bytes, 0, in.lhs, rax_vreg, err);
                         emit_imul_imm(buf, pos, stride_bytes, 0, 0, (int32_t)imm_val, err);
-                        ra_emit_store_rax_or_elide(ra, buf, pos, stride_bytes, insts, fn.inst_offset, fn.inst_count, k, in.dst, rax_vreg, err);
+                        need_store_rax = true;
                     }
                 }
             } else {
@@ -1617,7 +1626,7 @@ static __device__ __forceinline__ void ir_to_x86_64_impl(
                     } else {
                         emit_imul_rm_rbp(buf, pos, stride_bytes, 0, ra.spill_disp(rhs), err);
                     }
-                    ra_emit_store_rax_or_elide(ra, buf, pos, stride_bytes, insts, fn.inst_offset, fn.inst_count, k, in.dst, rax_vreg, err);
+                    need_store_rax = true;
                 }
             }
             break;
@@ -1627,7 +1636,7 @@ static __device__ __forceinline__ void ir_to_x86_64_impl(
             ra_emit_load(ra, buf, pos, stride_bytes, 1, in.rhs, rax_vreg, err);
             emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0x99, err);
             emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0xF7, err); emit_u8(buf, pos, stride_bytes, 0xF9, err);
-            ra_emit_store_rax_or_elide(ra, buf, pos, stride_bytes, insts, fn.inst_offset, fn.inst_count, k, in.dst, rax_vreg, err);
+            need_store_rax = true;
             break;
         case 7: // Rem
             ra_emit_load(ra, buf, pos, stride_bytes, 0, in.lhs, rax_vreg, err);
@@ -1647,7 +1656,7 @@ static __device__ __forceinline__ void ir_to_x86_64_impl(
                 } else {
                     ra_emit_load(ra, buf, pos, stride_bytes, 0, in.lhs, rax_vreg, err);
                     emit_shift_imm(buf, pos, stride_bytes, 0, ext, (uint8_t)imm_val, err);
-                    ra_emit_store_rax_or_elide(ra, buf, pos, stride_bytes, insts, fn.inst_offset, fn.inst_count, k, in.dst, rax_vreg, err);
+                    need_store_rax = true;
                 }
             } else if (in.dst == in.lhs && pd >= 0) {
                 ra_emit_load(ra, buf, pos, stride_bytes, 1, in.rhs, rax_vreg, err);
@@ -1663,7 +1672,7 @@ static __device__ __forceinline__ void ir_to_x86_64_impl(
                 emit_u8(buf, pos, stride_bytes, 0x48, err);
                 emit_u8(buf, pos, stride_bytes, 0xD3, err);
                 emit_u8(buf, pos, stride_bytes, ext, err);
-                ra_emit_store_rax_or_elide(ra, buf, pos, stride_bytes, insts, fn.inst_offset, fn.inst_count, k, in.dst, rax_vreg, err);
+                need_store_rax = true;
             }
             break;
         }
@@ -1679,7 +1688,7 @@ static __device__ __forceinline__ void ir_to_x86_64_impl(
             } else {
                 ra_emit_load(ra, buf, pos, stride_bytes, 0, in.lhs, rax_vreg, err);
                 emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0xF7, err); emit_u8(buf, pos, stride_bytes, 0xD8, err);
-                ra_emit_store_rax_or_elide(ra, buf, pos, stride_bytes, insts, fn.inst_offset, fn.inst_count, k, in.dst, rax_vreg, err);
+                need_store_rax = true;
             }
             break;
         }
@@ -1729,7 +1738,7 @@ static __device__ __forceinline__ void ir_to_x86_64_impl(
             }
             emit_u8(buf, pos, stride_bytes, 0x0F, err); emit_u8(buf, pos, stride_bytes, setcc, err); emit_u8(buf, pos, stride_bytes, 0xC0, err);
             emit_u8(buf, pos, stride_bytes, 0x0F, err); emit_u8(buf, pos, stride_bytes, 0xB6, err); emit_u8(buf, pos, stride_bytes, 0xC0, err);
-            ra_emit_store_rax_or_elide(ra, buf, pos, stride_bytes, insts, fn.inst_offset, fn.inst_count, k, in.dst, rax_vreg, err);
+            need_store_rax = true;
             break;
         }
         case 20: // Label
@@ -1812,14 +1821,14 @@ static __device__ __forceinline__ void ir_to_x86_64_impl(
             uint32_t call_patch_pos = pos;
             int32_t rel = (int32_t)((uint32_t)in.imm * stride_bytes) - (int32_t)(base_off + call_patch_pos + 4u);
             emit_i32(buf, pos, stride_bytes, rel, err);
-            ra_emit_store_rax_or_elide(ra, buf, pos, stride_bytes, insts, fn.inst_offset, fn.inst_count, k, in.dst, rax_vreg, err);
+            need_store_rax = true;
             break;
         }
         case 27: // Load64 (dst, lhs=base_ptr_reg, rhs=index_reg)
             ra_emit_load(ra, buf, pos, stride_bytes, 0, in.lhs, rax_vreg, err);
             ra_emit_load(ra, buf, pos, stride_bytes, 1, in.rhs, rax_vreg, err);
             emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0x8B, err); emit_u8(buf, pos, stride_bytes, 0x04, err); emit_u8(buf, pos, stride_bytes, 0xC8, err);
-            ra_emit_store_rax_or_elide(ra, buf, pos, stride_bytes, insts, fn.inst_offset, fn.inst_count, k, in.dst, rax_vreg, err);
+            need_store_rax = true;
             break;
         case 28: // Store64 (dst=val_reg, lhs=base_ptr_reg, rhs=index_reg)
             ra_emit_load(ra, buf, pos, stride_bytes, 0, in.lhs, rax_vreg, err);
@@ -1832,7 +1841,7 @@ static __device__ __forceinline__ void ir_to_x86_64_impl(
         case 29: // Load8 (dst, lhs=ptr)
             ra_emit_load(ra, buf, pos, stride_bytes, 0, in.lhs, rax_vreg, err);
             emit_u8(buf, pos, stride_bytes, 0x0F, err); emit_u8(buf, pos, stride_bytes, 0xB6, err); emit_u8(buf, pos, stride_bytes, 0x00, err);
-            ra_emit_store_rax_or_elide(ra, buf, pos, stride_bytes, insts, fn.inst_offset, fn.inst_count, k, in.dst, rax_vreg, err);
+            need_store_rax = true;
             break;
         case 30: // Store8 (lhs=ptr, rhs=val)
             ra_emit_load(ra, buf, pos, stride_bytes, 0, in.lhs, rax_vreg, err);
@@ -1842,7 +1851,7 @@ static __device__ __forceinline__ void ir_to_x86_64_impl(
         case 31: // Load32 (dst, lhs=ptr)
             ra_emit_load(ra, buf, pos, stride_bytes, 0, in.lhs, rax_vreg, err);
             emit_u8(buf, pos, stride_bytes, 0x8B, err); emit_u8(buf, pos, stride_bytes, 0x00, err);
-            ra_emit_store_rax_or_elide(ra, buf, pos, stride_bytes, insts, fn.inst_offset, fn.inst_count, k, in.dst, rax_vreg, err);
+            need_store_rax = true;
             break;
         case 32: // Store32 (lhs=ptr, rhs=val)
             ra_emit_load(ra, buf, pos, stride_bytes, 0, in.lhs, rax_vreg, err);
@@ -1857,20 +1866,20 @@ static __device__ __forceinline__ void ir_to_x86_64_impl(
             emit_u8(buf, pos, stride_bytes, 0x66, err); emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0x0F, err); emit_u8(buf, pos, stride_bytes, 0x6E, err); emit_u8(buf, pos, stride_bytes, 0xC9, err);
             emit_u8(buf, pos, stride_bytes, 0xF2, err); emit_u8(buf, pos, stride_bytes, 0x0F, err); emit_u8(buf, pos, stride_bytes, sse_op, err); emit_u8(buf, pos, stride_bytes, 0xC1, err);
             emit_u8(buf, pos, stride_bytes, 0x66, err); emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0x0F, err); emit_u8(buf, pos, stride_bytes, 0x7E, err); emit_u8(buf, pos, stride_bytes, 0xC0, err);
-            ra_emit_store_rax_or_elide(ra, buf, pos, stride_bytes, insts, fn.inst_offset, fn.inst_count, k, in.dst, rax_vreg, err);
+            need_store_rax = true;
             break;
         }
         case 37: // I64ToF64
             ra_emit_load(ra, buf, pos, stride_bytes, 0, in.lhs, rax_vreg, err);
             emit_u8(buf, pos, stride_bytes, 0xF2, err); emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0x0F, err); emit_u8(buf, pos, stride_bytes, 0x2A, err); emit_u8(buf, pos, stride_bytes, 0xC0, err);
             emit_u8(buf, pos, stride_bytes, 0x66, err); emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0x0F, err); emit_u8(buf, pos, stride_bytes, 0x7E, err); emit_u8(buf, pos, stride_bytes, 0xC0, err);
-            ra_emit_store_rax_or_elide(ra, buf, pos, stride_bytes, insts, fn.inst_offset, fn.inst_count, k, in.dst, rax_vreg, err);
+            need_store_rax = true;
             break;
         case 38: // F64ToI64
             ra_emit_load(ra, buf, pos, stride_bytes, 0, in.lhs, rax_vreg, err);
             emit_u8(buf, pos, stride_bytes, 0x66, err); emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0x0F, err); emit_u8(buf, pos, stride_bytes, 0x6E, err); emit_u8(buf, pos, stride_bytes, 0xC0, err);
             emit_u8(buf, pos, stride_bytes, 0xF2, err); emit_u8(buf, pos, stride_bytes, 0x48, err); emit_u8(buf, pos, stride_bytes, 0x0F, err); emit_u8(buf, pos, stride_bytes, 0x2C, err); emit_u8(buf, pos, stride_bytes, 0xC0, err);
-            ra_emit_store_rax_or_elide(ra, buf, pos, stride_bytes, insts, fn.inst_offset, fn.inst_count, k, in.dst, rax_vreg, err);
+            need_store_rax = true;
             break;
         case 39: // FCmpLt64
             ra_emit_load(ra, buf, pos, stride_bytes, 0, in.lhs, rax_vreg, err);
@@ -1880,7 +1889,7 @@ static __device__ __forceinline__ void ir_to_x86_64_impl(
             emit_u8(buf, pos, stride_bytes, 0x31, err); emit_u8(buf, pos, stride_bytes, 0xC0, err);
             emit_u8(buf, pos, stride_bytes, 0x66, err); emit_u8(buf, pos, stride_bytes, 0x0F, err); emit_u8(buf, pos, stride_bytes, 0x2E, err); emit_u8(buf, pos, stride_bytes, 0xC8, err);
             emit_u8(buf, pos, stride_bytes, 0x0F, err); emit_u8(buf, pos, stride_bytes, 0x97, err); emit_u8(buf, pos, stride_bytes, 0xC0, err);
-            ra_emit_store_rax_or_elide(ra, buf, pos, stride_bytes, insts, fn.inst_offset, fn.inst_count, k, in.dst, rax_vreg, err);
+            need_store_rax = true;
             break;
         case 40: { // StackAddr (dst = &local_alloca[imm], lhs = byte size >= 1)
             if (in.imm < 0) { err = 8; break; }
@@ -1891,13 +1900,44 @@ static __device__ __forceinline__ void ir_to_x86_64_impl(
                 if (rax_vreg == (int32_t)in.dst) rax_vreg = -1;
             } else {
                 emit_rbp_mem(buf, pos, stride_bytes, 0x8D, 0, disp, err);
-                ra_emit_store_rax_or_elide(ra, buf, pos, stride_bytes, insts, fn.inst_offset, fn.inst_count, k, in.dst, rax_vreg, err);
+                need_store_rax = true;
             }
+            break;
+        }
+        case 41: case 42: { // CallExtern (41) / GlobalAddr (42)
+            if (in.imm < 0) { err = 9; break; }
+            if (in.op == 41) {
+                emit_u8(buf, pos, stride_bytes, 0xE8, err);
+            } else {
+                emit_u8(buf, pos, stride_bytes, 0x48, err);
+                emit_u8(buf, pos, stride_bytes, 0x8D, err);
+                emit_u8(buf, pos, stride_bytes, 0x05, err);
+            }
+            uint32_t disp_pos = pos;
+            emit_i32(buf, pos, stride_bytes, 0, err);
+            if (relocs_out != nullptr && !err) {
+                uint32_t ri = r_idx++;
+                relocs_out[ri].code_offset = base_off + disp_pos;
+                relocs_out[ri].symbol_idx = (uint32_t)in.imm;
+                relocs_out[ri].kind = (in.op == 41) ? 1u : 2u;
+            }
+            need_store_rax = true;
+            break;
+        }
+        case 43: { // CallIndirect (dst=ret_reg, lhs=fn_ptr_reg)
+            ra_emit_load(ra, buf, pos, stride_bytes, 10, in.lhs, rax_vreg, err);
+            emit_u8(buf, pos, stride_bytes, 0x41, err);
+            emit_u8(buf, pos, stride_bytes, 0xFF, err);
+            emit_u8(buf, pos, stride_bytes, 0xD2, err);
+            need_store_rax = true;
             break;
         }
         default:
             err = 6;
             break;
+        }
+        if (need_store_rax) {
+            ra_emit_store_rax_or_elide(ra, buf, pos, stride_bytes, insts, fn.inst_offset, fn.inst_count, k, in.dst, rax_vreg, err);
         }
         k += 1;
     }
@@ -1931,9 +1971,11 @@ __global__ __launch_bounds__(64, 8) void k_ir_to_x86_64_small(
     uint32_t abi,
     uint32_t stride_bytes,
     uint8_t *code_out,
-    GpuCodegenMeta *meta_out
+    GpuCodegenMeta *meta_out,
+    const uint32_t *fn_reloc_offsets,
+    GpuCodeReloc *relocs_out
 ) {
-    ir_to_x86_64_impl<64, 64, 128, uint16_t>(funcs, insts, num_funcs, abi, stride_bytes, code_out, meta_out);
+    ir_to_x86_64_impl<64, 64, 128, uint16_t>(funcs, insts, num_funcs, abi, stride_bytes, code_out, meta_out, fn_reloc_offsets, relocs_out);
 }
 
 // Full-range kernel supporting up to 256 tracked vregs, 256 labels, 512 fixups,
@@ -1945,9 +1987,11 @@ __global__ __launch_bounds__(64, 8) void k_ir_to_x86_64(
     uint32_t abi,
     uint32_t stride_bytes,
     uint8_t *code_out,
-    GpuCodegenMeta *meta_out
+    GpuCodegenMeta *meta_out,
+    const uint32_t *fn_reloc_offsets,
+    GpuCodeReloc *relocs_out
 ) {
-    ir_to_x86_64_impl<256, 256, 512, uint32_t>(funcs, insts, num_funcs, abi, stride_bytes, code_out, meta_out);
+    ir_to_x86_64_impl<256, 256, 512, uint32_t>(funcs, insts, num_funcs, abi, stride_bytes, code_out, meta_out, fn_reloc_offsets, relocs_out);
 }
 
 } // extern "C"
@@ -3124,7 +3168,7 @@ __global__ __launch_bounds__(64, 8) void k_optimize_ir_gpu(
 
         // Copy-propagate read operands
         if (op == 2u || op == 13u || op == 22u || op == 23u || op == 25u
-            || op == 29u || op == 31u || op == 37u || op == 38u) {
+            || op == 29u || op == 31u || op == 37u || op == 38u || op == 43u) {
             if (in.lhs < 64u && ((has_copy_mask >> in.lhs) & 1ull)) {
                 in.lhs = (uint16_t)copy_of[in.lhs];
             }
@@ -3150,7 +3194,7 @@ __global__ __launch_bounds__(64, 8) void k_optimize_ir_gpu(
         }
 
         // Block barriers that read operands before resetting state
-        if (op == 22u || op == 23u || op == 26u || op == 28u || op == 30u || op == 32u) {
+        if (op == 22u || op == 23u || op == 26u || op == 28u || op == 30u || op == 32u || op == 41u || op == 43u) {
             has_const_mask = 0ull;
             has_copy_mask = 0ull;
             fi[k] = in;
@@ -3160,7 +3204,7 @@ __global__ __launch_bounds__(64, 8) void k_optimize_ir_gpu(
             fi[k] = in;
             continue;
         }
-        if (op == 24u || op == 27u || op == 29u || op == 31u || op == 40u) { // Param, Load*, StackAddr
+        if (op == 24u || op == 27u || op == 29u || op == 31u || op == 40u || op == 42u) { // Param, Load*, StackAddr, GlobalAddr
             opt_invalidate_reg(in.dst, has_const_mask, has_copy_mask, copy_of);
             fi[k] = in;
             continue;
@@ -3389,11 +3433,11 @@ __global__ __launch_bounds__(64, 8) void k_optimize_ir_gpu(
         for (uint32_t k = 0u; k < count; ++k) {
             GpuIrInst in = fi[k];
             uint16_t op = in.op;
-            if (op == 0u || op == 1u || op == 20u || op == 21u || op == 24u || op == 26u || op == 40u) {
+            if (op == 0u || op == 1u || op == 20u || op == 21u || op == 24u || op == 26u || op == 40u || op == 41u || op == 42u) {
                 continue;
             }
             if (op == 2u || op == 13u || op == 22u || op == 23u || op == 25u
-                || op == 29u || op == 31u || op == 37u || op == 38u) {
+                || op == 29u || op == 31u || op == 37u || op == 38u || op == 43u) {
                 if (in.lhs < 64u) used_mask |= (1ull << in.lhs);
             } else if ((op >= 3u && op <= 12u) || (op >= 14u && op <= 19u)
                 || op == 27u || op == 30u || op == 32u

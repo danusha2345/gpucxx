@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use gpucxx_ir::{IrFuncHeader, IrInst, IrModule, IrOp};
+use gpucxx_ir::{DataSymbol, IrFuncHeader, IrInst, IrModule, IrOp};
 
 /// Codegen limits shared with `gpucxx-codegen` and CUDA kernels.
 const MAX_LABELS: usize = 256;
@@ -18,7 +18,8 @@ const MAX_ALLOCA_BYTES: u64 = 16384;
 const MAX_INLINES_PER_FN: usize = 32;
 const MAX_INLINE_CALLEE_INSTS: usize = 384;
 const MAX_AGG_LANES: usize = 8;
-const MAX_VEC_LANES: usize = 4;
+const MAX_VEC_LANES: usize = 32;
+const MAX_DATA_SYMBOL_BYTES: usize = 65536;
 
 /// Summary report produced by [`parse_llvm_ir_with_report`].
 #[derive(Debug, Clone, Default)]
@@ -345,9 +346,20 @@ enum Val {
     Float(f64),
     Undef,
     Global(String),
+    ConstGep {
+        base_ty: Box<LlvmType>,
+        base: Box<Val>,
+        indices: Vec<(LlvmType, Val)>,
+    },
     Vector(Vec<(LlvmType, Val)>),
     Splat(Box<LlvmType>, Box<Val>),
     Struct(Vec<(LlvmType, Val)>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Callee {
+    Direct(String),
+    Indirect(Val),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -494,8 +506,23 @@ enum ParsedInst {
     Call {
         dst: Option<String>,
         ret_ty: LlvmType,
-        callee: String,
+        callee: Callee,
         args: Vec<(LlvmType, Val)>,
+        is_varargs: bool,
+    },
+    /// C++ exception-handling call (`invoke ... to label %normal unwind label %unwind`).
+    /// Lowers the normal execution path identically to `call` followed by an unconditional
+    /// branch to `normal_target` (standard `-fno-exceptions`-equivalent ABI on the offloaded
+    /// path; throwing across an offloaded frame requires host DWARF/SEH unwind tables).
+    /// Unreachable `landingpad`/`cleanuppad`/`resume` blocks are pruned by `simplify_cfg`.
+    Invoke {
+        dst: Option<String>,
+        ret_ty: LlvmType,
+        callee: Callee,
+        args: Vec<(LlvmType, Val)>,
+        is_varargs: bool,
+        normal_target: String,
+        unwind_target: String,
     },
     Freeze {
         dst: String,
@@ -596,6 +623,11 @@ impl ParsedInst {
                 dst: Some(d),
                 ret_ty,
                 ..
+            }
+            | ParsedInst::Invoke {
+                dst: Some(d),
+                ret_ty,
+                ..
             } => Some((d.as_str(), ret_ty.clone())),
             ParsedInst::Freeze { dst, ty, .. } => Some((dst.as_str(), ty.clone())),
             ParsedInst::ExtractValue {
@@ -642,6 +674,7 @@ impl ParsedInst {
             ParsedInst::BrUncond { .. }
                 | ParsedInst::BrCond { .. }
                 | ParsedInst::Switch { .. }
+                | ParsedInst::Invoke { .. }
                 | ParsedInst::Ret { .. }
                 | ParsedInst::Unreachable
         )
@@ -661,6 +694,8 @@ struct ParsedFunc {
     params: Vec<(LlvmType, String)>,
     sret_param_idx: Option<usize>,
     is_varargs: bool,
+    /// True if defined with `internal` or `private` linkage (not externally linkable across `.obj`s).
+    is_internal: bool,
     blocks: Vec<ParsedBlock>,
     header_error: Option<String>,
 }
@@ -668,6 +703,8 @@ struct ParsedFunc {
 #[derive(Debug, Default)]
 struct ParsedModule {
     structs: HashMap<String, LlvmType>,
+    /// Parsed module-local constant data (`private`/`internal`/`unnamed_addr` constants <= 64 KiB).
+    const_globals: HashMap<String, DataSymbol>,
     funcs: Vec<ParsedFunc>,
 }
 
@@ -1404,18 +1441,42 @@ fn parse_val(c: &mut Cursor<'_>, expected_ty: Option<&LlvmType>) -> Result<Val, 
                                 Val::Int(v) => Ok(Val::Int(v)),
                                 Val::Float(f) if w == "bitcast" => Ok(Val::Int(f.to_bits() as i128)),
                                 Val::Undef => Ok(Val::Undef),
+                                Val::Global(_) | Val::ConstGep { .. }
+                                    if matches!(w, "bitcast" | "ptrtoint" | "inttoptr") =>
+                                {
+                                    Ok(inner_val)
+                                }
                                 _ => Err(format!("unsupported constant expression `{w} {raw}`")),
                             };
                         }
                     }
                     "getelementptr" => {
-                        // Consume through balanced parens so error message is clean.
                         while c.eat_keyword("inbounds")
                             || c.eat_keyword("nuw")
                             || c.eat_keyword("nusw")
+                            || c.eat_keyword("inrange")
                         {}
-                        let raw = c.read_balanced(b'(', b')').unwrap_or("(...)");
-                        return Err(format!("unsupported constant gep `{raw}`"));
+                        let raw = c.read_balanced(b'(', b')')?;
+                        let inner = raw[1..raw.len() - 1].trim();
+                        let mut ec = Cursor::new(inner);
+                        let base_ty = parse_type(&mut ec)?;
+                        if !ec.eat_byte(b',') {
+                            return Err(format!("malformed constant gep `{raw}`"));
+                        }
+                        let ptr_ty = parse_type(&mut ec)?;
+                        let base = parse_val(&mut ec, Some(&ptr_ty))?;
+                        let mut indices = Vec::new();
+                        while ec.eat_byte(b',') {
+                            let _ = ec.eat_keyword("inrange");
+                            let ity = parse_type(&mut ec)?;
+                            let ival = parse_val(&mut ec, Some(&ity))?;
+                            indices.push((ity, ival));
+                        }
+                        return Ok(Val::ConstGep {
+                            base_ty: Box::new(base_ty),
+                            base: Box::new(base),
+                            indices,
+                        });
                     }
                     _ => {}
                 }
@@ -1455,11 +1516,409 @@ fn parse_val(c: &mut Cursor<'_>, expected_ty: Option<&LlvmType>) -> Result<Val, 
     }
 }
 
+/// Decode an LLVM `c"..."` byte string literal (including `\XX` hex escapes and `\\`).
+fn parse_llvm_c_string(c: &mut Cursor<'_>) -> Result<Vec<u8>, String> {
+    c.skip_ws();
+    let b = c.s.as_bytes();
+    if b.get(c.pos) != Some(&b'c') || b.get(c.pos + 1) != Some(&b'"') {
+        return Err("expected c\"...\" string literal".into());
+    }
+    c.pos += 2;
+    let mut out = Vec::new();
+    while c.pos < b.len() {
+        let ch = b[c.pos];
+        if ch == b'"' {
+            c.pos += 1;
+            return Ok(out);
+        }
+        if ch == b'\\' {
+            if c.pos + 1 < b.len() && b[c.pos + 1] == b'\\' {
+                out.push(b'\\');
+                c.pos += 2;
+                continue;
+            }
+            if c.pos + 2 < b.len()
+                && b[c.pos + 1].is_ascii_hexdigit()
+                && b[c.pos + 2].is_ascii_hexdigit()
+            {
+                let hex = &c.s[c.pos + 1..c.pos + 3];
+                let byte = u8::from_str_radix(hex, 16)
+                    .map_err(|e| format!("invalid hex escape `\\{hex}`: {e}"))?;
+                out.push(byte);
+                c.pos += 3;
+                continue;
+            }
+            return Err("invalid escape sequence in c\"...\"".into());
+        }
+        out.push(ch);
+        c.pos += 1;
+    }
+    Err("unterminated c\"...\" string literal".into())
+}
+
+/// Recursively serialize a pure-data LLVM constant initializer into exact little-endian bytes.
+fn decode_const_init(
+    c: &mut Cursor<'_>,
+    ty: &LlvmType,
+    structs: &HashMap<String, LlvmType>,
+    out: &mut Vec<u8>,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > 16 || out.len() > MAX_DATA_SYMBOL_BYTES {
+        return Err("constant initializer too deep or exceeds size limit".into());
+    }
+    let resolved = resolve_type(ty, structs, 0)?.clone();
+    c.skip_ws();
+
+    // Handle `zeroinitializer` / `undef` / `poison` for any type.
+    let saved_kw = *c;
+    if let Some(kw) = c.read_word() {
+        if matches!(kw, "zeroinitializer" | "undef" | "poison") {
+            let (sz, _) = type_size_align(&resolved, structs, 0)?;
+            let sz_us = sz as usize;
+            if out.len().saturating_add(sz_us) > MAX_DATA_SYMBOL_BYTES {
+                return Err("constant exceeds MAX_DATA_SYMBOL_BYTES".into());
+            }
+            out.resize(out.len() + sz_us, 0);
+            return Ok(());
+        }
+    }
+    *c = saved_kw;
+
+    match resolved {
+        LlvmType::Int(w) if matches!(w, 1 | 8 | 16 | 32 | 64) => {
+            let val = parse_val(c, Some(&LlvmType::Int(w)))?;
+            let n = match val {
+                Val::Int(v) => v,
+                Val::Undef => 0,
+                _ => return Err("non-integer constant in integer global".into()),
+            };
+            match w {
+                1 | 8 => out.push(n as u8),
+                16 => out.extend_from_slice(&(n as u16).to_le_bytes()),
+                32 => out.extend_from_slice(&(n as u32).to_le_bytes()),
+                64 => out.extend_from_slice(&(n as u64).to_le_bytes()),
+                _ => unreachable!(),
+            }
+            Ok(())
+        }
+        LlvmType::Float => {
+            let val = parse_val(c, Some(&LlvmType::Float))?;
+            let f = match val {
+                Val::Float(v) => v as f32,
+                Val::Int(v) => v as f32,
+                Val::Undef => 0.0f32,
+                _ => return Err("non-float constant in float global".into()),
+            };
+            out.extend_from_slice(&f.to_le_bytes());
+            Ok(())
+        }
+        LlvmType::Double => {
+            let val = parse_val(c, Some(&LlvmType::Double))?;
+            let f = match val {
+                Val::Float(v) => v,
+                Val::Int(v) => v as f64,
+                Val::Undef => 0.0f64,
+                _ => return Err("non-double constant in double global".into()),
+            };
+            out.extend_from_slice(&f.to_le_bytes());
+            Ok(())
+        }
+        LlvmType::Ptr => {
+            let val = parse_val(c, Some(&LlvmType::Ptr))?;
+            match val {
+                Val::Int(0) | Val::Undef => {
+                    out.extend_from_slice(&0u64.to_le_bytes());
+                    Ok(())
+                }
+                _ => Err("symbol relocation inside constant data unsupported".into()),
+            }
+        }
+        LlvmType::Array(n, elem) => {
+            if *elem == LlvmType::Int(8) && c.rest().starts_with("c\"") {
+                let bytes = parse_llvm_c_string(c)?;
+                if bytes.len() as u64 != n {
+                    return Err(format!("c-string len {} != array len {n}", bytes.len()));
+                }
+                if out.len().saturating_add(bytes.len()) > MAX_DATA_SYMBOL_BYTES {
+                    return Err("constant string exceeds MAX_DATA_SYMBOL_BYTES".into());
+                }
+                out.extend_from_slice(&bytes);
+                return Ok(());
+            }
+            let (esz, eal) = type_size_align(&elem, structs, 0)?;
+            let stride = align_up(esz, eal) as usize;
+            if (n as usize).saturating_mul(stride) > MAX_DATA_SYMBOL_BYTES {
+                return Err("constant array exceeds MAX_DATA_SYMBOL_BYTES".into());
+            }
+            let raw = c.read_balanced(b'[', b']')?;
+            let inner = raw[1..raw.len() - 1].trim();
+            let parts = if inner.is_empty() {
+                Vec::new()
+            } else {
+                split_top_level_commas(inner)
+            };
+            if parts.len() as u64 != n {
+                return Err(format!("array init len {} != {n}", parts.len()));
+            }
+            for part in parts {
+                let start_len = out.len();
+                let mut ec = Cursor::new(part);
+                let ety = parse_type(&mut ec)?;
+                decode_const_init(&mut ec, &ety, structs, out, depth + 1)?;
+                let written = out.len() - start_len;
+                if written < stride {
+                    out.resize(start_len + stride, 0);
+                }
+            }
+            Ok(())
+        }
+        LlvmType::Vector(n, elem) => {
+            let (esz, _) = type_size_align(&elem, structs, 0)?;
+            if (n as usize).saturating_mul(esz as usize) > MAX_DATA_SYMBOL_BYTES {
+                return Err("constant vector exceeds MAX_DATA_SYMBOL_BYTES".into());
+            }
+            let saved_sp = *c;
+            if c.eat_keyword("splat") && c.peek() == Some(b'(') {
+                let raw = c.read_balanced(b'(', b')')?;
+                let inner = raw[1..raw.len() - 1].trim();
+                let mut ec = Cursor::new(inner);
+                let ety = parse_type(&mut ec)?;
+                let mut elem_bytes = Vec::new();
+                decode_const_init(&mut ec, &ety, structs, &mut elem_bytes, depth + 1)?;
+                for _ in 0..n {
+                    out.extend_from_slice(&elem_bytes);
+                }
+                return Ok(());
+            }
+            *c = saved_sp;
+            let raw = c.read_balanced(b'<', b'>')?;
+            let inner = raw[1..raw.len() - 1].trim();
+            let parts = split_top_level_commas(inner);
+            if parts.len() as u64 != n {
+                return Err(format!("vector init len {} != {n}", parts.len()));
+            }
+            for part in parts {
+                let mut ec = Cursor::new(part);
+                let ety = parse_type(&mut ec)?;
+                decode_const_init(&mut ec, &ety, structs, out, depth + 1)?;
+            }
+            Ok(())
+        }
+        LlvmType::Struct { packed, fields } => {
+            let raw = if packed {
+                if !c.eat_byte(b'<') {
+                    return Err("expected '<{' for packed struct constant".into());
+                }
+                let r = c.read_balanced(b'{', b'}')?;
+                if !c.eat_byte(b'>') {
+                    return Err("expected '>' after packed struct constant".into());
+                }
+                r
+            } else {
+                c.read_balanced(b'{', b'}')?
+            };
+            let inner = raw[1..raw.len() - 1].trim();
+            let parts = if inner.is_empty() {
+                Vec::new()
+            } else {
+                split_top_level_commas(inner)
+            };
+            if parts.len() != fields.len() {
+                return Err(format!(
+                    "struct init len {} != field count {}",
+                    parts.len(),
+                    fields.len()
+                ));
+            }
+            let base_len = out.len();
+            let mut max_align = 1u64;
+            for (part, fty) in parts.iter().zip(fields.iter()) {
+                let (_, fa) = type_size_align(fty, structs, 0)?;
+                let eff_a = if packed { 1 } else { fa };
+                if eff_a > max_align {
+                    max_align = eff_a;
+                }
+                let cur_off = (out.len() - base_len) as u64;
+                let aligned = align_up(cur_off, eff_a);
+                if aligned > cur_off {
+                    out.resize(base_len + aligned as usize, 0);
+                }
+                let mut ec = Cursor::new(part);
+                let parsed_fty = parse_type(&mut ec)?;
+                decode_const_init(&mut ec, &parsed_fty, structs, out, depth + 1)?;
+            }
+            if !packed {
+                let cur_off = (out.len() - base_len) as u64;
+                let total = align_up(cur_off, max_align);
+                if total > cur_off {
+                    out.resize(base_len + total as usize, 0);
+                }
+            }
+            Ok(())
+        }
+        other => Err(format!("unsupported constant global type `{other:?}`")),
+    }
+}
+
+/// Parse a top-level `@name = ... constant ...` declaration into a [`DataSymbol`] when it is a
+/// module-local constant (`private`/`internal`/`unnamed_addr` / `local_unnamed_addr`) with pure
+/// static data <= `MAX_DATA_SYMBOL_BYTES`. Exported/mutable/relocated globals return `None` and
+/// are referenced purely as external symbol relocations.
+fn parse_global_constant(
+    line: &str,
+    structs: &HashMap<String, LlvmType>,
+) -> Option<DataSymbol> {
+    let clean = strip_trailing_metadata(line);
+    let mut c = Cursor::new(clean);
+    let name = c.read_sigil_name(b'@').ok()?;
+    if !c.eat_byte(b'=') {
+        return None;
+    }
+
+    let mut is_local_eligible = false;
+    let mut is_constant = false;
+    let mut is_thread_local = false;
+
+    loop {
+        c.skip_ws();
+        let Some(w) = c.read_word() else {
+            return None;
+        };
+        match w {
+            "constant" => {
+                is_constant = true;
+                break;
+            }
+            "global" | "alias" | "ifunc" => {
+                break;
+            }
+            "private" | "internal" | "unnamed_addr" | "local_unnamed_addr" => {
+                is_local_eligible = true;
+            }
+            "thread_local" => {
+                is_thread_local = true;
+                if c.peek() == Some(b'(') {
+                    let _ = c.read_balanced(b'(', b')');
+                }
+            }
+            "addrspace" | "comdat" => {
+                if c.peek() == Some(b'(') {
+                    let _ = c.read_balanced(b'(', b')');
+                }
+            }
+            "dso_local"
+            | "dso_preemptable"
+            | "linkonce_odr"
+            | "linkonce"
+            | "weak_odr"
+            | "weak"
+            | "external"
+            | "common"
+            | "appending"
+            | "extern_weak"
+            | "available_externally"
+            | "default"
+            | "hidden"
+            | "protected"
+            | "dllimport"
+            | "dllexport"
+            | "externally_initialized" => {}
+            _ => {
+                return None;
+            }
+        }
+    }
+
+    if !is_constant || !is_local_eligible || is_thread_local {
+        return None;
+    }
+
+    let ty = parse_type(&mut c).ok()?;
+    let mut bytes = Vec::new();
+    decode_const_init(&mut c, &ty, structs, &mut bytes, 0).ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_DATA_SYMBOL_BYTES {
+        return None;
+    }
+
+    // Parse optional trailing `, align N` (skipping `, comdat`, `, section "..."`, etc.).
+    let mut align = type_size_align(&ty, structs, 0)
+        .map(|(_, a)| a)
+        .unwrap_or(1)
+        .max(1);
+    while c.eat_byte(b',') {
+        c.skip_ws();
+        if c.eat_keyword("align") {
+            if let Ok(a) = c.read_u64() {
+                align = align.max(a);
+            }
+        } else if c.eat_keyword("comdat") {
+            if c.peek() == Some(b'(') {
+                let _ = c.read_balanced(b'(', b')');
+            }
+        } else if c.eat_keyword("section") {
+            let _ = c.read_quoted();
+        } else {
+            break;
+        }
+    }
+
+    Some(DataSymbol {
+        name,
+        align: align.min(4096) as u32,
+        bytes,
+    })
+}
+
+fn is_invoke_stmt(s: &str) -> bool {
+    let t = s.trim_start();
+    if t.starts_with("invoke ") {
+        return true;
+    }
+    if t.starts_with('%') {
+        let mut c = Cursor::new(t);
+        if c.read_sigil_name(b'%').is_ok() && c.eat_byte(b'=') {
+            return c.eat_keyword("invoke");
+        }
+    }
+    false
+}
+
+/// Compute net delimiter nesting delta for `{}` outside quotes.
+fn brace_delta(s: &str) -> i32 {
+    let bytes = s.as_bytes();
+    let mut in_quotes = false;
+    let mut delta = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quotes {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_quotes = false;
+            }
+        } else {
+            match b {
+                b'"' => in_quotes = true,
+                b'{' => delta += 1,
+                b'}' => delta -= 1,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    delta
+}
+
 /// Parse an entire textual `.ll` module into [`ParsedModule`].
 fn parse_module(ll: &str) -> ParsedModule {
     let mut module = ParsedModule::default();
     let lines: Vec<&str> = ll.lines().collect();
     let mut idx = 0usize;
+    let mut raw_globals: Vec<String> = Vec::new();
 
     while idx < lines.len() {
         let raw = strip_comment(lines[idx]).trim();
@@ -1480,6 +1939,26 @@ fn parse_module(ll: &str) -> ParsedModule {
                 }
             }
             idx += 1;
+            continue;
+        }
+
+        // Top-level global / constant declaration: `@name = ...`
+        if raw.starts_with('@') && raw.contains('=') {
+            let mut acc = raw.to_string();
+            let mut open_sq = bracket_delta(&acc);
+            let mut open_br = brace_delta(&acc);
+            idx += 1;
+            while (open_sq > 0 || open_br > 0) && idx < lines.len() {
+                let next_l = strip_comment(lines[idx]).trim();
+                idx += 1;
+                if !next_l.is_empty() {
+                    acc.push(' ');
+                    acc.push_str(next_l);
+                    open_sq += bracket_delta(next_l);
+                    open_br += brace_delta(next_l);
+                }
+            }
+            raw_globals.push(acc);
             continue;
         }
 
@@ -1508,7 +1987,7 @@ fn parse_module(ll: &str) -> ParsedModule {
                 if trimmed.is_empty() {
                     continue;
                 }
-                // Join multi-line instructions (notably `switch ... [ ... ]`).
+                // Join multi-line instructions (`switch ... [ ... ]` and `invoke ... to label ... unwind label ...`).
                 let mut acc = trimmed.to_string();
                 let mut open_sq = bracket_delta(&acc);
                 while open_sq > 0 && idx < lines.len() {
@@ -1523,6 +2002,17 @@ fn parse_module(ll: &str) -> ParsedModule {
                         open_sq += bracket_delta(next_l);
                     }
                 }
+                while is_invoke_stmt(&acc) && !acc.contains(" unwind label ") && idx < lines.len() {
+                    let next_l = strip_comment(lines[idx]).trim();
+                    if next_l == "}" || try_parse_block_label(next_l).is_some() {
+                        break;
+                    }
+                    idx += 1;
+                    if !next_l.is_empty() {
+                        acc.push(' ');
+                        acc.push_str(next_l);
+                    }
+                }
                 body_lines.push(acc);
             }
 
@@ -1532,6 +2022,13 @@ fn parse_module(ll: &str) -> ParsedModule {
         }
 
         idx += 1;
+    }
+
+    // Decode constant globals after all `%struct = type ...` definitions are known.
+    for gline in &raw_globals {
+        if let Some(ds) = parse_global_constant(gline, &module.structs) {
+            module.const_globals.insert(ds.name.clone(), ds);
+        }
     }
 
     module
@@ -1577,6 +2074,7 @@ fn parse_function(header: &str, body_lines: &[String]) -> ParsedFunc {
             params: Vec::new(),
             sret_param_idx: None,
             is_varargs: false,
+            is_internal: false,
             blocks: Vec::new(),
             header_error: Some(format!("malformed define header: `{header_no_brace}`")),
         };
@@ -1593,18 +2091,33 @@ fn parse_function(header: &str, body_lines: &[String]) -> ParsedFunc {
                 params: Vec::new(),
                 sret_param_idx: None,
                 is_varargs: false,
+                is_internal: false,
                 blocks: Vec::new(),
                 header_error: Some(format!("failed to parse function name: {e}")),
             };
         }
     };
 
-    // Parse return type from prefix before `@`.
+    // Parse linkage and return type from prefix before `@`.
     let prefix = header_no_brace[..at_pos]
         .trim()
         .strip_prefix("define")
         .unwrap_or(&header_no_brace[..at_pos])
         .trim();
+    let is_internal = {
+        let mut lc = Cursor::new(prefix);
+        let mut found = false;
+        while let Some(w) = lc.read_word() {
+            if matches!(w, "internal" | "private") {
+                found = true;
+                break;
+            }
+            if lc.peek() == Some(b'(') {
+                let _ = lc.read_balanced(b'(', b')');
+            }
+        }
+        found
+    };
     let mut pc = Cursor::new(prefix);
     skip_attrs(&mut pc);
     let ret_ty = match parse_type(&mut pc) {
@@ -1616,6 +2129,7 @@ fn parse_function(header: &str, body_lines: &[String]) -> ParsedFunc {
                 params: Vec::new(),
                 sret_param_idx: None,
                 is_varargs: false,
+                is_internal,
                 blocks: Vec::new(),
                 header_error: Some(format!("failed to parse return type in `{prefix}`: {e}")),
             };
@@ -1632,6 +2146,7 @@ fn parse_function(header: &str, body_lines: &[String]) -> ParsedFunc {
                 params: Vec::new(),
                 sret_param_idx: None,
                 is_varargs: false,
+                is_internal,
                 blocks: Vec::new(),
                 header_error: Some(format!("failed to parse parameter list: {e}")),
             };
@@ -1660,6 +2175,7 @@ fn parse_function(header: &str, body_lines: &[String]) -> ParsedFunc {
                         params,
                         sret_param_idx,
                         is_varargs,
+                        is_internal,
                         blocks: Vec::new(),
                         header_error: Some(format!("failed to parse param `{p}`: {e}")),
                     };
@@ -1675,6 +2191,7 @@ fn parse_function(header: &str, body_lines: &[String]) -> ParsedFunc {
                     params,
                     sret_param_idx,
                     is_varargs,
+                    is_internal,
                     blocks: Vec::new(),
                     header_error: Some(format!("unsupported aggregate ABI param `{p}`")),
                 };
@@ -1687,6 +2204,7 @@ fn parse_function(header: &str, body_lines: &[String]) -> ParsedFunc {
                         params,
                         sret_param_idx,
                         is_varargs,
+                        is_internal,
                         blocks: Vec::new(),
                         header_error: Some(format!("unsupported aggregate ABI param `{p}`")),
                     };
@@ -1755,6 +2273,7 @@ fn parse_function(header: &str, body_lines: &[String]) -> ParsedFunc {
         params,
         sret_param_idx,
         is_varargs,
+        is_internal,
         blocks,
         header_error: None,
     }
@@ -1836,6 +2355,7 @@ fn parse_instruction(line: &str) -> ParsedInst {
         "load" => parse_load(dst, &mut c),
         "store" => parse_store(&mut c),
         "call" => parse_call(dst, &mut c),
+        "invoke" => parse_invoke(dst, &mut c),
         "freeze" => parse_freeze(dst, &mut c),
         "extractvalue" => parse_extractvalue(dst, &mut c),
         "insertvalue" => parse_insertvalue(dst, &mut c),
@@ -2162,20 +2682,31 @@ fn parse_store(c: &mut Cursor<'_>) -> Result<ParsedInst, String> {
     Ok(ParsedInst::Store { ty, val, ptr })
 }
 
-fn parse_call(dst: Option<String>, c: &mut Cursor<'_>) -> Result<ParsedInst, String> {
+fn parse_call_core(
+    c: &mut Cursor<'_>,
+) -> Result<(LlvmType, Callee, Vec<(LlvmType, Val)>, bool), String> {
     skip_fast_math_flags(c);
     skip_attrs(c);
     let ret_ty = parse_type(c)?;
-    // Skip optional function-type signature `(i64, ...)` for vararg calls.
+    // Skip optional function-type signature `(i64, ...)` for vararg or typed calls.
     c.skip_ws();
+    let mut is_varargs = false;
     if c.peek() == Some(b'(') {
-        let _ = c.read_balanced(b'(', b')')?;
+        let sig = c.read_balanced(b'(', b')')?;
+        if sig.contains("...") {
+            is_varargs = true;
+        }
     }
     c.skip_ws();
-    if c.peek() != Some(b'@') {
-        return Err("unsupported indirect or inline-asm call".into());
+    // Explicitly reject inline assembly calls (`call ... asm ...`).
+    if c.eat_keyword("asm") {
+        return Err("unsupported inline-asm call".into());
     }
-    let callee = c.read_sigil_name(b'@')?;
+    let callee = match c.peek() {
+        Some(b'@') => Callee::Direct(c.read_sigil_name(b'@')?),
+        Some(b'%') => Callee::Indirect(Val::Local(c.read_sigil_name(b'%')?)),
+        _ => return Err("unsupported indirect or inline-asm call".into()),
+    };
     let raw_args = c.read_balanced(b'(', b')')?;
     let inner = raw_args[1..raw_args.len() - 1].trim();
     let mut args = Vec::new();
@@ -2185,6 +2716,9 @@ fn parse_call(dst: Option<String>, c: &mut Cursor<'_>) -> Result<ParsedInst, Str
             if p.starts_with("metadata ") {
                 continue;
             }
+            if p.contains("byval(") || p.contains("inalloca(") {
+                return Err(format!("unsupported aggregate ABI call arg `{p}`"));
+            }
             let mut ac = Cursor::new(p);
             let aty = parse_type(&mut ac)?;
             skip_attrs(&mut ac);
@@ -2192,11 +2726,49 @@ fn parse_call(dst: Option<String>, c: &mut Cursor<'_>) -> Result<ParsedInst, Str
             args.push((aty, aval));
         }
     }
+    Ok((ret_ty, callee, args, is_varargs))
+}
+
+fn parse_call(dst: Option<String>, c: &mut Cursor<'_>) -> Result<ParsedInst, String> {
+    let (ret_ty, callee, args, is_varargs) = parse_call_core(c)?;
     Ok(ParsedInst::Call {
         dst,
         ret_ty,
         callee,
         args,
+        is_varargs,
+    })
+}
+
+fn parse_invoke(dst: Option<String>, c: &mut Cursor<'_>) -> Result<ParsedInst, String> {
+    let (ret_ty, callee, args, is_varargs) = parse_call_core(c)?;
+    // Skip trailing call attributes (`#N`, `nounwind`, ...) and optional operand bundles
+    // such as `[ "funclet"(token %11) ]` before `to label %normal unwind label %unwind`.
+    loop {
+        skip_attrs(c);
+        c.skip_ws();
+        if c.peek() == Some(b'[') {
+            let _ = c.read_balanced(b'[', b']')?;
+            continue;
+        }
+        break;
+    }
+    if !c.eat_keyword("to") || !c.eat_keyword("label") {
+        return Err("malformed invoke (expected 'to label')".into());
+    }
+    let normal_target = c.read_sigil_name(b'%')?;
+    if !c.eat_keyword("unwind") || !c.eat_keyword("label") {
+        return Err("malformed invoke (expected 'unwind label')".into());
+    }
+    let unwind_target = c.read_sigil_name(b'%')?;
+    Ok(ParsedInst::Invoke {
+        dst,
+        ret_ty,
+        callee,
+        args,
+        is_varargs,
+        normal_target,
+        unwind_target,
     })
 }
 
@@ -2428,6 +3000,12 @@ fn rewrite_val(val: &mut Val, map: &HashMap<String, Val>) {
                 *name = cur.to_string();
             }
         }
+        Val::ConstGep { base, indices, .. } => {
+            rewrite_val(base, map);
+            for (_, v) in indices {
+                rewrite_val(v, map);
+            }
+        }
         Val::Vector(elems) | Val::Struct(elems) => {
             for (_, v) in elems {
                 rewrite_val(v, map);
@@ -2476,7 +3054,10 @@ fn rewrite_inst_vals(inst: &mut ParsedInst, map: &HashMap<String, Val>) {
             rewrite_val(val, map);
             rewrite_val(ptr, map);
         }
-        ParsedInst::Call { args, .. } => {
+        ParsedInst::Call { callee, args, .. } | ParsedInst::Invoke { callee, args, .. } => {
+            if let Callee::Indirect(v) = callee {
+                rewrite_val(v, map);
+            }
             for (_, v) in args {
                 rewrite_val(v, map);
             }
@@ -2514,6 +3095,12 @@ fn rename_val_rec(v: &mut Val, prefix: &str, param_map: &HashMap<String, Val>) {
                 *v = repl.clone();
             } else {
                 *name = format!("{prefix}{name}");
+            }
+        }
+        Val::ConstGep { base, indices, .. } => {
+            rename_val_rec(base, prefix, param_map);
+            for (_, ev) in indices {
+                rename_val_rec(ev, prefix, param_map);
             }
         }
         Val::Vector(elems) | Val::Struct(elems) => {
@@ -2595,13 +3182,38 @@ fn rename_inst_all(
             rename_v(val);
             rename_v(ptr);
         }
-        ParsedInst::Call { dst, args, .. } => {
+        ParsedInst::Call {
+            dst, callee, args, ..
+        } => {
             if let Some(d) = dst {
                 rename_d(d);
+            }
+            if let Callee::Indirect(v) = callee {
+                rename_v(v);
             }
             for (_, v) in args {
                 rename_v(v);
             }
+        }
+        ParsedInst::Invoke {
+            dst,
+            callee,
+            args,
+            normal_target,
+            unwind_target,
+            ..
+        } => {
+            if let Some(d) = dst {
+                rename_d(d);
+            }
+            if let Callee::Indirect(v) = callee {
+                rename_v(v);
+            }
+            for (_, v) in args {
+                rename_v(v);
+            }
+            rename_lbl(normal_target);
+            rename_lbl(unwind_target);
         }
         ParsedInst::ExtractValue { dst, agg, .. } => {
             rename_d(dst);
@@ -2719,7 +3331,10 @@ fn propagate_single_store_ptr_allocas(func: &mut ParsedFunc) {
                     } if ptr_allocas.contains(p) => {
                         loads.entry(p.clone()).or_default().push((bi, ii, dst.clone()));
                     }
-                    ParsedInst::Call { callee, .. } if is_ignorable_intrinsic(callee) => {}
+                    ParsedInst::Call {
+                        callee: Callee::Direct(callee),
+                        ..
+                    } if is_ignorable_intrinsic(callee) => {}
                     other => visit_inst_vals(other, &mut mark_use),
                 }
             }
@@ -2778,6 +3393,12 @@ fn propagate_single_store_ptr_allocas(func: &mut ParsedFunc) {
 fn visit_val_rec<F: FnMut(&Val)>(val: &Val, f: &mut F) {
     f(val);
     match val {
+        Val::ConstGep { base, indices, .. } => {
+            visit_val_rec(base, f);
+            for (_, ev) in indices {
+                visit_val_rec(ev, f);
+            }
+        }
         Val::Vector(elems) | Val::Struct(elems) => {
             for (_, ev) in elems {
                 visit_val_rec(ev, f);
@@ -2826,7 +3447,10 @@ fn visit_inst_vals<F: FnMut(&Val)>(inst: &ParsedInst, f: &mut F) {
             visit_val_rec(val, f);
             visit_val_rec(ptr, f);
         }
-        ParsedInst::Call { args, .. } => {
+        ParsedInst::Call { callee, args, .. } | ParsedInst::Invoke { callee, args, .. } => {
+            if let Callee::Indirect(v) = callee {
+                visit_val_rec(v, f);
+            }
             for (_, v) in args {
                 visit_val_rec(v, f);
             }
@@ -2928,7 +3552,12 @@ fn inline_alloca_escaping_calls(
         let mut target_site: Option<(usize, usize, String)> = None;
         'search: for (bi, b) in func.blocks.iter().enumerate() {
             for (ii, inst) in b.insts.iter().enumerate() {
-                if let ParsedInst::Call { callee, args, .. } = inst {
+                if let ParsedInst::Call {
+                    callee: Callee::Direct(callee),
+                    args,
+                    ..
+                } = inst
+                {
                     if is_ignorable_intrinsic(callee) || callee.starts_with("llvm.") {
                         continue;
                     }
@@ -2974,7 +3603,12 @@ fn inline_alloca_escaping_calls(
         // Guard against direct or indirect self-recursion inside the callee.
         let calls_self = callee_orig.blocks.iter().any(|cb| {
             cb.insts.iter().any(|i| {
-                matches!(i, ParsedInst::Call { callee, .. } if callee == &callee_name || callee == &func.name)
+                matches!(
+                    i,
+                    ParsedInst::Call { callee: Callee::Direct(c), .. }
+                        | ParsedInst::Invoke { callee: Callee::Direct(c), .. }
+                        if c == &callee_name || c == &func.name
+                )
             })
         });
         if calls_self {
@@ -3131,6 +3765,11 @@ fn collect_block_succs(block: &ParsedBlock, out: &mut Vec<String>) {
                     }
                 }
             }
+            ParsedInst::Invoke { normal_target, .. } => {
+                // Only follow the normal execution path; unwind/landingpad/cleanuppad blocks
+                // become unreachable and are pruned cleanly by `simplify_cfg`.
+                out.push(normal_target.clone());
+            }
             _ => {}
         }
     }
@@ -3142,6 +3781,12 @@ fn rewrite_term_target(term: &mut ParsedInst, from: &str, to: &str) -> bool {
         ParsedInst::BrUncond { target } => {
             if target == from {
                 *target = to.to_string();
+                changed = true;
+            }
+        }
+        ParsedInst::Invoke { normal_target, .. } => {
+            if normal_target == from {
+                *normal_target = to.to_string();
                 changed = true;
             }
         }
@@ -3830,10 +4475,15 @@ fn analyze_sroa(
                         escaped.insert(root);
                     }
                 }
-                ParsedInst::Call { callee, .. } if is_ignorable_intrinsic(callee) => {}
-                ParsedInst::Call { callee, args, .. }
-                    if is_memset_intrinsic(callee) && args.len() >= 3 =>
-                {
+                ParsedInst::Call {
+                    callee: Callee::Direct(callee),
+                    ..
+                } if is_ignorable_intrinsic(callee) => {}
+                ParsedInst::Call {
+                    callee: Callee::Direct(callee),
+                    args,
+                    ..
+                } if is_memset_intrinsic(callee) && args.len() >= 3 => {
                     visit_val_rec(&args[1].1, &mut |v| {
                         mark_if_alloca_ptr(v, &ptr_map, &mut escaped)
                     });
@@ -3854,9 +4504,12 @@ fn analyze_sroa(
                         }
                     }
                 }
-                ParsedInst::Call { callee, args, .. }
-                    if (is_memcpy_intrinsic(callee) || is_memmove_intrinsic(callee))
-                        && args.len() >= 3 =>
+                ParsedInst::Call {
+                    callee: Callee::Direct(callee),
+                    args,
+                    ..
+                } if (is_memcpy_intrinsic(callee) || is_memmove_intrinsic(callee))
+                    && args.len() >= 3 =>
                 {
                     visit_val_rec(&args[2].1, &mut |v| {
                         mark_if_alloca_ptr(v, &ptr_map, &mut escaped)
@@ -4089,8 +4742,10 @@ struct LoweredFuncDraft {
     param_count: u32,
     reg_count: u32,
     insts: Vec<IrInst>,
-    /// Indices into `insts` for `IrOp::Call` instructions and their target callee names.
+    /// Indices into `insts` for intra-module `IrOp::Call` instructions and their target callee names.
     call_sites: Vec<(usize, String)>,
+    /// Indices into `insts` for `IrOp::CallExtern` / `IrOp::GlobalAddr` and their symbol names.
+    extern_sym_refs: Vec<(usize, String)>,
 }
 
 fn lower_module(parsed: &ParsedModule) -> Result<(IrModule, LlvmImportReport), String> {
@@ -4120,24 +4775,46 @@ fn lower_module(parsed: &ParsedModule) -> Result<(IrModule, LlvmImportReport), S
         }
     }
 
-    // Iteratively drop functions whose intra-module call targets were skipped.
+    // Iteratively resolve intra-module calls whose target was skipped:
+    // - If the skipped callee has external/non-internal linkage, convert `IrOp::Call` into
+    //   `IrOp::CallExtern` so the host linker resolves it against the native `.obj`!
+    // - Only drop the caller if the skipped callee had `internal`/`private` linkage (invisible
+    //   across `.obj` boundaries).
     loop {
         let live: HashSet<String> = drafts.iter().map(|d| d.name.clone()).collect();
         let mut next_drafts = Vec::with_capacity(drafts.len());
         let mut dropped_any = false;
-        for d in drafts {
-            let missing = d
-                .call_sites
-                .iter()
-                .find(|(_, callee)| !live.contains(callee.as_str()));
-            if let Some((_, bad_callee)) = missing {
+        for mut d in drafts {
+            let mut blocked_internal: Option<String> = None;
+            for (_, callee) in &d.call_sites {
+                if !live.contains(callee.as_str())
+                    && func_map
+                        .get(callee.as_str())
+                        .is_some_and(|f| f.is_internal)
+                {
+                    blocked_internal = Some(callee.clone());
+                    break;
+                }
+            }
+            if let Some(bad_callee) = blocked_internal {
                 report.skipped_fns += 1;
                 report.skip_reasons.push((
                     d.name,
-                    format!("calls skipped function @{bad_callee}"),
+                    format!("calls skipped internal function @{bad_callee}"),
                 ));
                 dropped_any = true;
             } else {
+                let mut kept_calls = Vec::with_capacity(d.call_sites.len());
+                for (inst_idx, callee) in d.call_sites.drain(..) {
+                    if live.contains(callee.as_str()) {
+                        kept_calls.push((inst_idx, callee));
+                    } else {
+                        d.insts[inst_idx].op = IrOp::CallExtern as u16;
+                        d.insts[inst_idx].imm = 0;
+                        d.extern_sym_refs.push((inst_idx, callee));
+                    }
+                }
+                d.call_sites = kept_calls;
                 next_drafts.push(d);
             }
         }
@@ -4147,7 +4824,7 @@ fn lower_module(parsed: &ParsedModule) -> Result<(IrModule, LlvmImportReport), S
         }
     }
 
-    // Assign final function indices and patch all `IrOp::Call` targets.
+    // Assign final function indices, intern external/data symbols, and patch all call/global refs.
     let final_index: HashMap<String, usize> = drafts
         .iter()
         .enumerate()
@@ -4155,12 +4832,33 @@ fn lower_module(parsed: &ParsedModule) -> Result<(IrModule, LlvmImportReport), S
         .collect();
 
     let mut ir_mod = IrModule::default();
+    let mut extern_sym_index: HashMap<String, usize> = HashMap::new();
+    let mut data_sym_seen: HashSet<String> = HashSet::new();
+    let mut intern_extern = |sym: &str, ir_mod: &mut IrModule| -> usize {
+        if let Some(&idx) = extern_sym_index.get(sym) {
+            return idx;
+        }
+        let idx = ir_mod.extern_symbols.len();
+        ir_mod.extern_symbols.push(sym.to_string());
+        extern_sym_index.insert(sym.to_string(), idx);
+        if let Some(ds) = parsed.const_globals.get(sym) {
+            if data_sym_seen.insert(sym.to_string()) {
+                ir_mod.data_symbols.push(ds.clone());
+            }
+        }
+        idx
+    };
+
     for mut d in drafts {
         for (inst_idx, callee) in &d.call_sites {
             let target_idx = *final_index
                 .get(callee.as_str())
                 .ok_or_else(|| format!("internal error: missing callee @{callee}"))?;
             d.insts[*inst_idx].imm = target_idx as i64;
+        }
+        for (inst_idx, sym) in &d.extern_sym_refs {
+            let sym_idx = intern_extern(sym.as_str(), &mut ir_mod);
+            d.insts[*inst_idx].imm = sym_idx as i64;
         }
         let inst_offset = ir_mod.insts.len() as u32;
         let inst_count = d.insts.len() as u32;
@@ -4216,6 +4914,7 @@ struct FnEmitter<'a> {
     defined_names: &'a HashSet<String>,
     insts: Vec<IrInst>,
     call_sites: Vec<(usize, String)>,
+    extern_sym_refs: Vec<(usize, String)>,
     next_reg: u16,
     ssa_vreg: HashMap<String, u16>,
     ssa_agg_vregs: HashMap<String, Vec<u16>>,
@@ -4297,7 +4996,30 @@ impl<'a> FnEmitter<'a> {
             }
             Val::Float(f) => self.emit_const(f.to_bits() as i64),
             Val::Undef => self.emit_const(0),
-            Val::Global(g) => Err(format!("unsupported global symbol reference @{g}")),
+            Val::Global(sym) => {
+                let dst = self.alloc_reg()?;
+                let site_idx = self.insts.len();
+                self.emit(IrOp::GlobalAddr, dst, 0, 0, 0);
+                self.extern_sym_refs.push((site_idx, sym.clone()));
+                Ok(dst)
+            }
+            Val::ConstGep {
+                base_ty,
+                base,
+                indices,
+            } => {
+                let base_reg = self.materialize_val(base, &LlvmType::Ptr)?;
+                let delta = eval_const_gep_offset(base_ty, indices, self.structs)
+                    .ok_or_else(|| "non-constant index in constant gep".to_string())?;
+                if delta == 0 {
+                    Ok(base_reg)
+                } else {
+                    let off_c = self.emit_const(delta)?;
+                    let dst = self.alloc_reg()?;
+                    self.emit(IrOp::Add, dst, base_reg, off_c, 0);
+                    Ok(dst)
+                }
+            }
             Val::Vector(_) | Val::Splat(_, _) | Val::Struct(_) => {
                 Err(format!("expected scalar value for type `{ty:?}`"))
             }
@@ -4365,7 +5087,8 @@ impl<'a> FnEmitter<'a> {
                 }
                 Ok(out)
             }
-            Val::Global(g) => Err(format!("unsupported global symbol reference @{g}")),
+            Val::Global(g) => Err(format!("unexpected global symbol @{g} for aggregate `{ty:?}`")),
+            Val::ConstGep { .. } => Err(format!("unexpected constant gep for aggregate `{ty:?}`")),
             Val::Float(_) => Err(format!("unexpected float literal for aggregate `{ty:?}`")),
         }
     }
@@ -5853,8 +6576,9 @@ impl<'a> FnEmitter<'a> {
                     }
                     Val::Float(f) => const_copies.push((*dst, f.to_bits() as i64)),
                     Val::Undef => const_copies.push((*dst, 0)),
-                    Val::Global(g) => {
-                        return Err(format!("unsupported global symbol @{g} in phi"));
+                    Val::Global(_) | Val::ConstGep { .. } => {
+                        let tmp = self.materialize_val(val, ty)?;
+                        reg_copies.push((*dst, tmp));
                     }
                     _ => return Err(format!("unsupported scalar phi value `{val:?}`")),
                 },
@@ -6577,6 +7301,90 @@ impl<'a> FnEmitter<'a> {
                             }
                         }
                     }
+                    // Vector <-> Vector bitcast with different lane counts of identical total bit width
+                    // (e.g. `<16 x i8> <-> <2 x i64>`, `<16 x i8> <-> <4 x i32>`, `<8 x i16> <-> <4 x i32>`).
+                    if let (LlvmType::Vector(sn, se), LlvmType::Vector(dn, de)) = (src_ty, dst_ty) {
+                        let lane_bits = |t: &LlvmType| match t {
+                            LlvmType::Int(w) if *w <= 64 => Some(*w),
+                            LlvmType::Float => Some(32),
+                            LlvmType::Double | LlvmType::Ptr => Some(64),
+                            _ => None,
+                        };
+                        if let (Some(slw), Some(dlw)) = (lane_bits(se), lane_bits(de)) {
+                            if *sn <= MAX_VEC_LANES as u64
+                                && *dn <= MAX_VEC_LANES as u64
+                                && (*sn as u32) * slw == (*dn as u32) * dlw
+                                && (slw % dlw == 0 || dlw % slw == 0)
+                            {
+                                let v_lanes = self.materialize_agg_val(val, src_ty)?;
+                                let d_lanes = self.ssa_agg_vregs[dst].clone();
+                                if dlw > slw {
+                                    // Pack `ratio` narrow source lanes into each wide destination lane.
+                                    let ratio = (dlw / slw) as usize;
+                                    for (di, &dl) in d_lanes.iter().enumerate() {
+                                        let mut acc = self.emit_const(0)?;
+                                        for k in 0..ratio {
+                                            let lv = v_lanes[di * ratio + k];
+                                            let raw_bits = if **se == LlvmType::Float {
+                                                let f32b = self.alloc_reg()?;
+                                                self.emit_f64_bits_to_f32_bits(f32b, lv)?;
+                                                f32b
+                                            } else {
+                                                self.zext_width(lv, slw)?
+                                            };
+                                            let shifted = if k == 0 {
+                                                raw_bits
+                                            } else {
+                                                let sh = self.emit_const((k as u32 * slw) as i64)?;
+                                                let s = self.alloc_reg()?;
+                                                self.emit(IrOp::Shl, s, raw_bits, sh, 0);
+                                                s
+                                            };
+                                            let next = self.alloc_reg()?;
+                                            self.emit(IrOp::BitOr, next, acc, shifted, 0);
+                                            acc = next;
+                                        }
+                                        if **de == LlvmType::Float {
+                                            self.emit_f32_bits_to_f64_bits(dl, acc)?;
+                                        } else {
+                                            self.emit(IrOp::Copy, dl, acc, 0, 0);
+                                        }
+                                    }
+                                    return Ok(());
+                                } else {
+                                    // Unpack each wide source lane into `ratio` narrow destination lanes.
+                                    let ratio = (slw / dlw) as usize;
+                                    for (si, &sv) in v_lanes.iter().enumerate() {
+                                        let src_bits = if **se == LlvmType::Float {
+                                            let f32b = self.alloc_reg()?;
+                                            self.emit_f64_bits_to_f32_bits(f32b, sv)?;
+                                            f32b
+                                        } else {
+                                            sv
+                                        };
+                                        for k in 0..ratio {
+                                            let dl = d_lanes[si * ratio + k];
+                                            let shifted = if k == 0 {
+                                                src_bits
+                                            } else {
+                                                let sh = self.emit_const((k as u32 * dlw) as i64)?;
+                                                let s = self.alloc_reg()?;
+                                                self.emit_lshr(s, src_bits, sh, 64)?;
+                                                s
+                                            };
+                                            let bits = self.zext_width(shifted, dlw)?;
+                                            if **de == LlvmType::Float {
+                                                self.emit_f32_bits_to_f64_bits(dl, bits)?;
+                                            } else {
+                                                self.emit(IrOp::Copy, dl, bits, 0, 0);
+                                            }
+                                        }
+                                    }
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
                 }
                 Err(format!("unsupported cast `{src_ty:?}` -> `{dst_ty:?}`"))
             }
@@ -6812,7 +7620,9 @@ impl<'a> FnEmitter<'a> {
                             }
                         }
                     }
-                    return Err("unsupported vector GEP (> 4 lanes or multi-index)".into());
+                    return Err(format!(
+                        "unsupported vector GEP (> {MAX_VEC_LANES} lanes or multi-index)"
+                    ));
                 }
                 let d = self
                     .ssa_vreg
@@ -6892,6 +7702,29 @@ impl<'a> FnEmitter<'a> {
                         }
                     }
                     let base_addr = self.materialize_val(ptr, &LlvmType::Ptr)?;
+                    // Fast packed 128-bit load for `<16 x i8>`: two 64-bit `Load64` + byte extract.
+                    if matches!(ty, LlvmType::Vector(16, e) if **e == LlvmType::Int(8)) {
+                        let c0 = self.emit_const(0)?;
+                        let c1 = self.emit_const(1)?;
+                        let c8 = self.emit_const(8)?;
+                        let mff = self.emit_const(0xFF)?;
+                        let w0 = self.alloc_reg()?;
+                        self.emit(IrOp::Load64, w0, base_addr, c0, 0);
+                        let w1 = self.alloc_reg()?;
+                        self.emit(IrOp::Load64, w1, base_addr, c1, 0);
+                        for (word_idx, word_reg) in [w0, w1].into_iter().enumerate() {
+                            let mut cur = word_reg;
+                            for b in 0..8usize {
+                                self.emit(IrOp::BitAnd, d_lanes[word_idx * 8 + b], cur, mff, 0);
+                                if b < 7 {
+                                    let next = self.alloc_reg()?;
+                                    self.emit(IrOp::Shr, next, cur, c8, 0);
+                                    cur = next;
+                                }
+                            }
+                        }
+                        return Ok(());
+                    }
                     for (&dl, (loff, lty)) in d_lanes.iter().zip(lane_offs.iter()) {
                         let addr = if *loff == 0 {
                             base_addr
@@ -6950,6 +7783,28 @@ impl<'a> FnEmitter<'a> {
                         }
                     }
                     let base_addr = self.materialize_val(ptr, &LlvmType::Ptr)?;
+                    // Fast packed 128-bit store for `<16 x i8>`: pack 2x64-bit words + two `Store64`.
+                    if matches!(ty, LlvmType::Vector(16, e) if **e == LlvmType::Int(8)) {
+                        let c0 = self.emit_const(0)?;
+                        let c1 = self.emit_const(1)?;
+                        let c8 = self.emit_const(8)?;
+                        let mff = self.emit_const(0xFF)?;
+                        for (word_idx, idx_reg) in [c0, c1].into_iter().enumerate() {
+                            let mut acc = self.alloc_reg()?;
+                            self.emit(IrOp::BitAnd, acc, v_lanes[word_idx * 8 + 7], mff, 0);
+                            for b in (0..7usize).rev() {
+                                let sh = self.alloc_reg()?;
+                                self.emit(IrOp::Shl, sh, acc, c8, 0);
+                                let byte = self.alloc_reg()?;
+                                self.emit(IrOp::BitAnd, byte, v_lanes[word_idx * 8 + b], mff, 0);
+                                let next = self.alloc_reg()?;
+                                self.emit(IrOp::BitOr, next, sh, byte, 0);
+                                acc = next;
+                            }
+                            self.emit(IrOp::Store64, acc, base_addr, idx_reg, 0);
+                        }
+                        return Ok(());
+                    }
                     for (&vl, (loff, lty)) in v_lanes.iter().zip(lane_offs.iter()) {
                         let addr = if *loff == 0 {
                             base_addr
@@ -6970,47 +7825,9 @@ impl<'a> FnEmitter<'a> {
                 ret_ty,
                 callee,
                 args,
-            } => {
-                if is_ignorable_intrinsic(callee) {
-                    return Ok(());
-                }
-                if callee.starts_with("llvm.") {
-                    return self.lower_intrinsic(dst.as_deref(), ret_ty, callee, args);
-                }
-                if !self.defined_names.contains(callee.as_str()) {
-                    return Err(format!("external call @{callee}"));
-                }
-                if args.len() > MAX_PARAMS {
-                    return Err(format!(
-                        "call to @{callee} has {} args (max {MAX_PARAMS})",
-                        args.len()
-                    ));
-                }
-                if *ret_ty != LlvmType::Void && !ret_ty.is_scalar_value() {
-                    return Err(format!("unsupported call return type `{ret_ty:?}`"));
-                }
-                let mut arg_regs = Vec::with_capacity(args.len());
-                for (aty, aval) in args {
-                    if !aty.is_scalar_value() {
-                        return Err(format!("unsupported call arg type `{aty:?}`"));
-                    }
-                    arg_regs.push(self.materialize_val(aval, aty)?);
-                }
-                // Emit stack arguments (`idx >= 4` on Win64, `idx >= 6` on SysV) FIRST
-                // by staging all arguments in descending index order (`n-1` down to `0`),
-                // so stack-slot stores via `rax` never clobber already-staged register args.
-                for (i, r) in arg_regs.into_iter().enumerate().rev() {
-                    self.emit(IrOp::Arg, 0, r, 0, i as i64);
-                }
-                let call_dst = match dst {
-                    Some(d) => self.ssa_vreg[d],
-                    None => self.alloc_reg()?,
-                };
-                let site_idx = self.insts.len();
-                self.emit(IrOp::Call, call_dst, 0, 0, 0);
-                self.call_sites.push((site_idx, callee.clone()));
-                Ok(())
-            }
+                is_varargs,
+            } => self.lower_call_or_invoke(dst.as_deref(), ret_ty, callee, args, *is_varargs),
+            ParsedInst::Invoke { .. } => Ok(()),
             ParsedInst::Ret { val } => {
                 if let Some((ty, v)) = val {
                     if !ty.is_scalar_value() {
@@ -7042,6 +7859,74 @@ impl<'a> FnEmitter<'a> {
             | ParsedInst::BrCond { .. }
             | ParsedInst::Switch { .. } => Ok(()),
         }
+    }
+
+    /// Lower a direct (`Call` / `CallExtern`) or indirect (`CallIndirect`) call or `invoke`.
+    fn lower_call_or_invoke(
+        &mut self,
+        dst: Option<&str>,
+        ret_ty: &LlvmType,
+        callee: &Callee,
+        args: &[(LlvmType, Val)],
+        is_varargs: bool,
+    ) -> Result<(), String> {
+        if let Callee::Direct(name) = callee {
+            if is_ignorable_intrinsic(name) {
+                return Ok(());
+            }
+            if name.starts_with("llvm.") {
+                return self.lower_intrinsic(dst, ret_ty, name, args);
+            }
+        }
+        if args.len() > MAX_PARAMS {
+            return Err(format!(
+                "call has {} args (max {MAX_PARAMS})",
+                args.len()
+            ));
+        }
+        if is_varargs && args.iter().any(|(aty, _)| aty.is_float_ty()) {
+            return Err("vararg call with float arguments unsupported".into());
+        }
+        if *ret_ty != LlvmType::Void && !ret_ty.is_scalar_value() {
+            return Err(format!("unsupported call return type `{ret_ty:?}`"));
+        }
+        let fn_ptr_reg = match callee {
+            Callee::Direct(_) => None,
+            Callee::Indirect(fp_val) => Some(self.materialize_val(fp_val, &LlvmType::Ptr)?),
+        };
+        let mut arg_regs = Vec::with_capacity(args.len());
+        for (aty, aval) in args {
+            if !aty.is_scalar_value() {
+                return Err(format!("unsupported call arg type `{aty:?}`"));
+            }
+            arg_regs.push(self.materialize_val(aval, aty)?);
+        }
+        // Emit stack arguments (`idx >= 4` on Win64, `idx >= 6` on SysV) FIRST
+        // by staging all arguments in descending index order (`n-1` down to `0`),
+        // so stack-slot stores via `rax` never clobber already-staged register args.
+        for (i, r) in arg_regs.into_iter().enumerate().rev() {
+            self.emit(IrOp::Arg, 0, r, 0, i as i64);
+        }
+        let call_dst = match dst {
+            Some(d) => self.ssa_vreg[d],
+            None => self.alloc_reg()?,
+        };
+        match callee {
+            Callee::Direct(name) => {
+                let site_idx = self.insts.len();
+                if self.defined_names.contains(name.as_str()) {
+                    self.emit(IrOp::Call, call_dst, 0, 0, 0);
+                    self.call_sites.push((site_idx, name.clone()));
+                } else {
+                    self.emit(IrOp::CallExtern, call_dst, 0, 0, 0);
+                    self.extern_sym_refs.push((site_idx, name.clone()));
+                }
+            }
+            Callee::Indirect(_) => {
+                self.emit(IrOp::CallIndirect, call_dst, fn_ptr_reg.unwrap(), 0, 0);
+            }
+        }
+        Ok(())
     }
 
     fn add_scaled_index(
@@ -7677,7 +8562,11 @@ fn lower_single_function(
         let next_lbl = func.blocks.get(bi + 1).map(|nb| nb.label.as_str());
         if let Some(term) = b.insts.last() {
             match term {
-                ParsedInst::BrUncond { target } => {
+                ParsedInst::BrUncond { target }
+                | ParsedInst::Invoke {
+                    normal_target: target,
+                    ..
+                } => {
                     if Some(target.as_str()) != next_lbl {
                         targeted_blocks.insert(target.clone());
                     }
@@ -7723,6 +8612,7 @@ fn lower_single_function(
         defined_names,
         insts: Vec::with_capacity(func.blocks.iter().map(|b| b.insts.len() * 2).sum()),
         call_sites: Vec::new(),
+        extern_sym_refs: Vec::new(),
         next_reg,
         ssa_vreg,
         ssa_agg_vregs,
@@ -7981,6 +8871,33 @@ fn lower_single_function(
                         em.emit_jmp(default_target)?;
                     }
                 }
+                ParsedInst::Invoke {
+                    dst,
+                    ret_ty,
+                    callee,
+                    args,
+                    is_varargs,
+                    normal_target,
+                    ..
+                } => {
+                    // Lower C++ `invoke` along the normal execution path (`-fno-exceptions`-equivalent
+                    // ABI on offloaded code), then emit edge PHI copies and branch to `%normal`.
+                    em.lower_call_or_invoke(
+                        dst.as_deref(),
+                        ret_ty,
+                        callee,
+                        args,
+                        *is_varargs,
+                    )?;
+                    if let Some(copies) =
+                        edge_phis.get(&(block.label.clone(), normal_target.clone()))
+                    {
+                        em.emit_parallel_phi_copies(copies)?;
+                    }
+                    if Some(normal_target.as_str()) != next_lbl {
+                        em.emit_jmp(normal_target)?;
+                    }
+                }
                 ParsedInst::Ret { .. } | ParsedInst::Unreachable => {
                     em.lower_inst(term)?;
                 }
@@ -8017,6 +8934,7 @@ fn lower_single_function(
         reg_count: em.next_reg as u32,
         insts: em.insts,
         call_sites: em.call_sites,
+        extern_sym_refs: em.extern_sym_refs,
     })
 }
 
@@ -8049,7 +8967,18 @@ mod tests {
     fn emit_ll_with_clang(cpp_src: &str, opt_flag: &str) -> Option<String> {
         let clang = find_clangxx()?;
         let mut child = Command::new(&clang)
-            .args(["-std=c++20", "-S", "-emit-llvm", opt_flag, "-x", "c++", "-", "-o", "-"])
+            .args([
+                "-std=c++20",
+                "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH",
+                "-S",
+                "-emit-llvm",
+                opt_flag,
+                "-x",
+                "c++",
+                "-",
+                "-o",
+                "-",
+            ])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -9502,5 +10431,325 @@ extern "C" int64_t escaping_stack_demo(int64_t idx, int64_t val) {
             fixup_count > 128 && fixup_count <= MAX_FIXUPS,
             "expected 128 < fixup_count <= {MAX_FIXUPS}, got {fixup_count}"
         );
+    }
+
+    #[test]
+    fn wave5_external_call_string_literal_rdata_const_gep_and_skipped_callee() {
+        let ll = r#"
+@.str = private unnamed_addr constant [13 x i8] c"val=%lld\0A\00\5C\FF\00", align 1
+@lut = internal constant [4 x i32] [i32 10, i32 20, i32 30, i32 40], align 16
+@ext_vtable = external constant [2 x ptr]
+
+declare ptr @malloc(i64)
+declare i32 @printf(ptr, ...)
+declare i64 @"?foo@@YA_J_J@Z"(i64)
+
+define dso_local i64 @use_extern_and_rdata(i64 %x, i64 %idx) {
+entry:
+  %buf = call ptr @malloc(i64 64)
+  %p_lut = getelementptr inbounds [4 x i32], ptr @lut, i64 0, i64 %idx
+  %lv = load i32, ptr %p_lut, align 4
+  %lv64 = zext i32 %lv to i64
+  %r = call i64 @"?foo@@YA_J_J@Z"(i64 %lv64)
+  %rc = call i32 (ptr, ...) @printf(ptr @.str, i64 %r)
+  %sub_str = getelementptr inbounds i8, ptr getelementptr inbounds ([13 x i8], ptr @.str, i64 0, i64 4), i64 1
+  %ch = load i8, ptr %sub_str, align 1
+  %ch64 = zext i8 %ch to i64
+  %vt = load ptr, ptr @ext_vtable, align 8
+  %vti = ptrtoint ptr %vt to i64
+  %sum = add i64 %r, %ch64
+  %out = xor i64 %sum, %vti
+  ret i64 %out
+}
+
+define dso_local i64 @skipped_exported(i64 %x) {
+entry:
+  %r = call i64 asm "nop", "=r,0"(i64 %x)
+  ret i64 %r
+}
+
+define dso_local i64 @calls_skipped_exported(i64 %x) {
+entry:
+  %r = call i64 @skipped_exported(i64 %x)
+  ret i64 %r
+}
+
+define internal i64 @skipped_internal(i64 %x) {
+entry:
+  %r = call i64 asm "nop", "=r,0"(i64 %x)
+  ret i64 %r
+}
+
+define dso_local i64 @calls_skipped_internal(i64 %x) {
+entry:
+  %r = call i64 @skipped_internal(i64 %x)
+  ret i64 %r
+}
+"#;
+        let (mut module, report) = parse_llvm_ir_with_report(ll).expect("parse Wave 5 extern/rdata");
+        // Imported: `use_extern_and_rdata` + `calls_skipped_exported` (converted to CallExtern!).
+        // Skipped: `skipped_exported` (asm), `skipped_internal` (asm), `calls_skipped_internal` (internal callee!).
+        assert_eq!(report.total_fns, 5);
+        assert_eq!(report.imported_fns, 2, "skips={:?}", report.skip_reasons);
+        assert_eq!(report.skipped_fns, 3);
+        assert!(module.func_names.iter().any(|n| n == "use_extern_and_rdata"));
+        assert!(module.func_names.iter().any(|n| n == "calls_skipped_exported"));
+        assert!(
+            report
+                .skip_reasons
+                .iter()
+                .any(|(n, r)| n == "calls_skipped_internal" && r.contains("skipped internal")),
+            "expected internal callee skip: {:?}",
+            report.skip_reasons
+        );
+
+        // Verify extern_symbols contains malloc, ?foo@@YA_J_J@Z, printf, .str, lut, ext_vtable, skipped_exported.
+        for sym in [
+            "malloc",
+            "?foo@@YA_J_J@Z",
+            "printf",
+            ".str",
+            "lut",
+            "ext_vtable",
+            "skipped_exported",
+        ] {
+            assert!(
+                module.extern_symbols.iter().any(|s| s == sym),
+                "missing extern symbol `{sym}` in {:?}",
+                module.extern_symbols
+            );
+        }
+
+        // Verify data_symbols has ONLY `.str` and `lut` (NOT `ext_vtable`!).
+        assert_eq!(module.data_symbols.len(), 2, "data_symbols={:?}", module.data_symbols);
+        let str_ds = module
+            .data_symbols
+            .iter()
+            .find(|d| d.name == ".str")
+            .expect(".str DataSymbol");
+        assert_eq!(str_ds.align, 1);
+        assert_eq!(
+            str_ds.bytes,
+            vec![b'v', b'a', b'l', b'=', b'%', b'l', b'l', b'd', 0x0A, 0x00, 0x5C, 0xFF, 0x00]
+        );
+        let lut_ds = module
+            .data_symbols
+            .iter()
+            .find(|d| d.name == "lut")
+            .expect("lut DataSymbol");
+        assert_eq!(lut_ds.align, 16);
+        let mut expected_lut = Vec::new();
+        for v in [10u32, 20, 30, 40] {
+            expected_lut.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(lut_ds.bytes, expected_lut);
+
+        // Verify IR emits both CallExtern and GlobalAddr, and compiles cleanly through codegen!
+        assert!(module.insts.iter().any(|i| i.op == IrOp::CallExtern as u16));
+        assert!(module.insts.iter().any(|i| i.op == IrOp::GlobalAddr as u16));
+        optimize_ir_module(&mut module);
+        let res = codegen_module_cpu(&module, TargetAbi::host_default())
+            .expect("codegen Wave 5 extern/rdata");
+        assert!(!res.relocs.is_empty(), "expected CallRel32/RipRel32 relocations");
+    }
+
+    #[test]
+    fn wave5_indirect_and_virtual_dispatch_clang_o2() {
+        let cpp = r#"
+#include <cstdint>
+
+struct Shape {
+    virtual ~Shape() = default;
+    virtual int64_t area(int64_t scale) const = 0;
+};
+
+struct Rect final : Shape {
+    int64_t w;
+    int64_t h;
+    Rect(int64_t w_, int64_t h_) : w(w_), h(h_) {}
+    int64_t area(int64_t scale) const override {
+        return w * h * scale;
+    }
+};
+
+extern "C" int64_t dispatch_shape(const Shape* s, int64_t scale) {
+    return s->area(scale);
+}
+
+extern "C" int64_t apply_cb(int64_t (*cb)(int64_t, int64_t), int64_t a, int64_t b) {
+    return cb(a + 1, b * 2) + 5;
+}
+"#;
+        let Some(ll) = emit_ll_with_clang(cpp, "-O2") else {
+            return;
+        };
+        let (mut module, report) = parse_llvm_ir_with_report(&ll).expect("parse virtual dispatch IR");
+        assert!(
+            module.func_names.iter().any(|n| n == "dispatch_shape"),
+            "dispatch_shape not imported; skips={:?}\nLL:\n{ll}",
+            report.skip_reasons
+        );
+        assert!(
+            module.func_names.iter().any(|n| n == "apply_cb"),
+            "apply_cb not imported; skips={:?}",
+            report.skip_reasons
+        );
+        for fname in ["dispatch_shape", "apply_cb"] {
+            let fi = module.func_names.iter().position(|n| n == fname).unwrap();
+            let hdr = module.funcs[fi];
+            let slice =
+                &module.insts[hdr.inst_offset as usize..(hdr.inst_offset + hdr.inst_count) as usize];
+            assert!(
+                slice.iter().any(|i| i.op == IrOp::CallIndirect as u16),
+                "expected IrOp::CallIndirect in {fname}"
+            );
+        }
+
+        optimize_ir_module(&mut module);
+        let res = codegen_module_cpu(&module, TargetAbi::host_default())
+            .expect("codegen indirect/virtual dispatch");
+
+        #[cfg(windows)]
+        {
+            extern "C" fn test_cb(x: i64, y: i64) -> i64 {
+                x * 10 + y
+            }
+            // apply_cb(test_cb, 4, 7) = test_cb(5, 14) + 5 = (50 + 14) + 5 = 69
+            let got = gpucxx_codegen::jit_exec_i64(
+                &res,
+                "apply_cb",
+                &[test_cb as *const () as usize as i64, 4, 7],
+            )
+            .unwrap();
+            assert_eq!(got, 69, "CallIndirect callback JIT execution mismatch");
+        }
+    }
+
+    #[test]
+    fn wave5_cpp_invoke_raii_and_std_vector_clang_o2() {
+        // 1. Unit IR with explicit `invoke` + normal PHI using invoke result + unreachable landingpad.
+        let unit_ll = r#"
+declare i64 @may_throw_callee(i64)
+declare i32 @__gxx_personality_v0(...)
+
+define dso_local i64 @invoke_normal_path(i64 %x) personality ptr @__gxx_personality_v0 {
+entry:
+  %c = icmp sgt i64 %x, 0
+  br i1 %c, label %do_inv, label %merge
+do_inv:
+  %r = invoke i64 @may_throw_callee(i64 %x)
+          to label %merge unwind label %lpad
+merge:
+  %res = phi i64 [ 42, %entry ], [ %r, %do_inv ]
+  ret i64 %res
+lpad:
+  %lp = landingpad { ptr, i32 } cleanup
+  resume { ptr, i32 } %lp
+}
+"#;
+        let (mut umod, urep) = parse_llvm_ir_with_report(unit_ll).expect("parse unit invoke IR");
+        assert_eq!(urep.imported_fns, 1, "unit invoke skips={:?}", urep.skip_reasons);
+        assert!(umod.insts.iter().any(|i| i.op == IrOp::CallExtern as u16));
+        assert!(umod.extern_symbols.iter().any(|s| s == "may_throw_callee"));
+        optimize_ir_module(&mut umod);
+        codegen_module_cpu(&umod, TargetAbi::host_default()).expect("codegen unit invoke");
+
+        // 2. Real clang++ -O2 C++20 `std::vector` + RAII destructor emitting real `invoke` edges.
+        let cpp = r#"
+#include <cstdint>
+#include <vector>
+
+extern "C" void log_raii_exit(int64_t total);
+
+struct RaiiGuard {
+    int64_t* total;
+    ~RaiiGuard() { log_raii_exit(*total); }
+};
+
+extern "C" int64_t sum_with_vector_and_raii(int64_t n) {
+    int64_t total = 0;
+    RaiiGuard guard{&total};
+    std::vector<int64_t> v;
+    v.reserve(static_cast<size_t>(n));
+    for (int64_t i = 0; i < n; ++i) {
+        v.push_back(i * 3 + 1);
+    }
+    for (int64_t x : v) {
+        total += x;
+    }
+    return total;
+}
+"#;
+        let Some(ll) = emit_ll_with_clang(cpp, "-O2") else {
+            return;
+        };
+        assert!(
+            ll.contains("invoke "),
+            "expected real clang++ -O2 std::vector + RAII IR to contain `invoke `"
+        );
+        let (mut module, report) =
+            parse_llvm_ir_with_report(&ll).expect("parse clang std::vector + RAII IR");
+        assert!(
+            module
+                .func_names
+                .iter()
+                .any(|n| n == "sum_with_vector_and_raii"),
+            "sum_with_vector_and_raii was skipped! skips={:?}",
+            report.skip_reasons
+        );
+        optimize_ir_module(&mut module);
+        codegen_module_cpu(&module, TargetAbi::host_default())
+            .expect("codegen std::vector + RAII");
+    }
+
+    #[test]
+    fn wave5_vec16_i8_zstd_lazy_pattern_jit() {
+        let ll = r#"
+define dso_local i64 @zstd_row_tag_match16(ptr %haystack, ptr %out, i8 %tag) {
+entry:
+  %v0 = insertelement <16 x i8> poison, i8 %tag, i64 0
+  %splat = shufflevector <16 x i8> %v0, <16 x i8> poison, <16 x i32> zeroinitializer
+  %chunk = load <16 x i8>, ptr %haystack, align 1
+  %cmp = icmp eq <16 x i8> %chunk, %splat
+  %mask16 = bitcast <16 x i1> %cmp to i16
+  %xored = xor <16 x i8> %chunk, %splat
+  %plus1 = add <16 x i8> %xored, splat (i8 1)
+  store <16 x i8> %plus1, ptr %out, align 1
+  %res = zext i16 %mask16 to i64
+  ret i64 %res
+}
+"#;
+        let (mut module, report) = parse_llvm_ir_with_report(ll).expect("parse <16 x i8> IR");
+        assert_eq!(report.imported_fns, 1, "skips={:?}", report.skip_reasons);
+
+        optimize_ir_module(&mut module);
+        let res = codegen_module_cpu(&module, TargetAbi::host_default())
+            .expect("codegen <16 x i8>");
+
+        #[cfg(windows)]
+        {
+            let tag: u8 = 0x5A;
+            let haystack: [u8; 16] = [
+                0x5A, 0x01, 0x5A, 0x03, 0x04, 0x5A, 0x06, 0x07,
+                0x08, 0x09, 0x5A, 0x0B, 0x0C, 0x0D, 0x0E, 0x5A,
+            ];
+            let mut out = [0u8; 16];
+            let got_mask = gpucxx_codegen::jit_exec_i64(
+                &res,
+                "zstd_row_tag_match16",
+                &[haystack.as_ptr() as i64, out.as_mut_ptr() as i64, tag as i64],
+            )
+            .unwrap();
+            // Matches at lanes 0, 2, 5, 10, 15:
+            let expected_mask = (1i64 << 0) | (1 << 2) | (1 << 5) | (1 << 10) | (1 << 15);
+            assert_eq!(got_mask, expected_mask, "<16 x i8> bitcast <16 x i1> to i16 mask mismatch");
+            for i in 0..16 {
+                assert_eq!(
+                    out[i],
+                    (haystack[i] ^ tag).wrapping_add(1),
+                    "<16 x i8> store mismatch at lane {i}"
+                );
+            }
+        }
     }
 }

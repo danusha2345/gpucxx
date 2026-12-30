@@ -19,6 +19,9 @@
 //!     `[func_names: (len_u16 LE + utf8)...]`
 //!     `[funcs: 16B IrFuncHeader LE...]`
 //!     `[insts: 16B IrInst LE...]`
+//!     `[optional v0.5+ tail:`
+//!     `  num_externs: u32 LE, (len_u16 LE + utf8)...,`
+//!     `  num_data: u32 LE, (name_len_u16 LE + name_utf8 + align_u32 LE + bytes_len_u32 LE + bytes)...]`
 //!     -> on `status = 0`:
 //!     `[0u8][backend_len: u16 LE][backend_utf8][codegen_ms: f64 LE][text_bytes: u32 LE][obj_len: u32 LE][obj_bytes]`
 //!     -> on `status = 1`:
@@ -36,7 +39,7 @@ use gpucxx_codegen::{
     codegen_module_cpu, optimize_ir_module, write_coff_x64, write_elf64_x86_64,
 };
 use gpucxx_cuda::GpuCompilerContext;
-use gpucxx_ir::{CodegenResult, IrFuncHeader, IrInst, IrModule, TargetAbi};
+use gpucxx_ir::{CodegenResult, DataSymbol, IrFuncHeader, IrInst, IrModule, TargetAbi};
 
 use crate::{find_kernel_binary, format_gpu_device_label};
 use crate::wrapper::json_escape;
@@ -619,7 +622,8 @@ fn write_error_response(stream: &mut TcpStream, msg: &str) -> std::io::Result<()
     stream.flush()
 }
 
-/// Encode a `COMPILE_IR` request payload (abi, emit format, optimize flag, and flat `IrModule`).
+/// Encode a `COMPILE_IR` request payload (abi, emit format, optimize flag, and flat `IrModule`
+/// including `extern_symbols` and `data_symbols`).
 pub fn encode_compile_payload(
     module: &IrModule,
     abi: TargetAbi,
@@ -637,9 +641,26 @@ pub fn encode_compile_payload(
         .map_err(|_| "IrModule function count exceeds u32::MAX".to_string())?;
     let num_insts = u32::try_from(module.insts.len())
         .map_err(|_| "IrModule instruction count exceeds u32::MAX".to_string())?;
+    let num_externs = u32::try_from(module.extern_symbols.len())
+        .map_err(|_| "IrModule extern_symbols count exceeds u32::MAX".to_string())?;
+    let num_data = u32::try_from(module.data_symbols.len())
+        .map_err(|_| "IrModule data_symbols count exceeds u32::MAX".to_string())?;
 
     let names_bytes: usize = module.func_names.iter().map(|n| 2 + n.len()).sum();
-    let total_cap = 11 + names_bytes + module.funcs.len() * 16 + module.insts.len() * 16;
+    let externs_bytes: usize = module.extern_symbols.iter().map(|s| 2 + s.len()).sum();
+    let data_bytes: usize = module
+        .data_symbols
+        .iter()
+        .map(|d| 2 + d.name.len() + 4 + 4 + d.bytes.len())
+        .sum();
+    let total_cap = 11
+        + names_bytes
+        + module.funcs.len() * 16
+        + module.insts.len() * 16
+        + 4
+        + externs_bytes
+        + 4
+        + data_bytes;
     let mut buf = Vec::with_capacity(total_cap);
 
     let abi_byte: u8 = match abi {
@@ -675,10 +696,36 @@ pub fn encode_compile_payload(
         buf.extend_from_slice(&inst.imm.to_le_bytes());
     }
 
+    // Appended v0.5+ relocation/data section (backwards-friendly binary framing).
+    buf.extend_from_slice(&num_externs.to_le_bytes());
+    for sym in &module.extern_symbols {
+        let sb = sym.as_bytes();
+        let slen = u16::try_from(sb.len())
+            .map_err(|_| format!("extern symbol `{sym}` exceeds 65535 bytes"))?;
+        buf.extend_from_slice(&slen.to_le_bytes());
+        buf.extend_from_slice(sb);
+    }
+
+    buf.extend_from_slice(&num_data.to_le_bytes());
+    for ds in &module.data_symbols {
+        let nb = ds.name.as_bytes();
+        let nlen = u16::try_from(nb.len())
+            .map_err(|_| format!("data symbol name `{}` exceeds 65535 bytes", ds.name))?;
+        let blen = u32::try_from(ds.bytes.len())
+            .map_err(|_| format!("data symbol `{}` exceeds u32::MAX bytes", ds.name))?;
+        buf.extend_from_slice(&nlen.to_le_bytes());
+        buf.extend_from_slice(nb);
+        buf.extend_from_slice(&ds.align.to_le_bytes());
+        buf.extend_from_slice(&blen.to_le_bytes());
+        buf.extend_from_slice(&ds.bytes);
+    }
+
     Ok(buf)
 }
 
 /// Decode a `COMPILE_IR` request payload back into `(abi, emit_elf, optimize, IrModule)`.
+/// Accepts both v0.5+ frames (with appended `extern_symbols` and `data_symbols`) and
+/// legacy frames ending right after `insts`.
 pub fn decode_compile_payload(payload: &[u8]) -> Result<(TargetAbi, bool, bool, IrModule), String> {
     if payload.len() < 11 {
         return Err(format!(
@@ -707,7 +754,7 @@ pub fn decode_compile_payload(payload: &[u8]) -> Result<(TargetAbi, bool, bool, 
 
     let mut pos = 11usize;
 
-    let mut func_names = Vec::with_capacity(num_funcs);
+    let mut func_names = Vec::with_capacity(num_funcs.min(payload.len().saturating_sub(pos) / 2));
     for idx in 0..num_funcs {
         if pos + 2 > payload.len() {
             return Err(format!("truncated func_name length at func #{idx}"));
@@ -729,14 +776,14 @@ pub fn decode_compile_payload(payload: &[u8]) -> Result<(TargetAbi, bool, bool, 
     let insts_bytes = num_insts
         .checked_mul(16)
         .ok_or_else(|| "instruction byte length overflow".to_string())?;
-    let expected_end = pos
+    let core_end = pos
         .checked_add(funcs_bytes)
         .and_then(|v| v.checked_add(insts_bytes))
         .ok_or_else(|| "payload size overflow".to_string())?;
 
-    if expected_end != payload.len() {
+    if core_end > payload.len() {
         return Err(format!(
-            "COMPILE_IR payload size mismatch: expected {expected_end} bytes, got {}",
+            "COMPILE_IR payload truncated: expected >= {core_end} bytes, got {}",
             payload.len()
         ));
     }
@@ -783,6 +830,75 @@ pub fn decode_compile_payload(payload: &[u8]) -> Result<(TargetAbi, bool, bool, 
         });
     }
 
+    // Backwards-friendly optional v0.5+ tail: extern_symbols + data_symbols.
+    let mut extern_symbols = Vec::new();
+    let mut data_symbols = Vec::new();
+    if pos < payload.len() {
+        if pos + 4 > payload.len() {
+            return Err("truncated COMPILE_IR extern_symbols count".to_string());
+        }
+        let num_externs = u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        extern_symbols.reserve(num_externs.min(payload.len().saturating_sub(pos) / 2));
+        for idx in 0..num_externs {
+            if pos + 2 > payload.len() {
+                return Err(format!("truncated extern_symbol length at #{idx}"));
+            }
+            let slen = u16::from_le_bytes([payload[pos], payload[pos + 1]]) as usize;
+            pos += 2;
+            if pos + slen > payload.len() {
+                return Err(format!("truncated extern_symbol bytes at #{idx}"));
+            }
+            let s = std::str::from_utf8(&payload[pos..pos + slen])
+                .map_err(|e| format!("invalid UTF-8 in extern_symbol #{idx}: {e}"))?;
+            extern_symbols.push(s.to_string());
+            pos += slen;
+        }
+
+        if pos + 4 > payload.len() {
+            return Err("truncated COMPILE_IR data_symbols count".to_string());
+        }
+        let num_data = u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        data_symbols.reserve(num_data.min(payload.len().saturating_sub(pos) / 10));
+        for idx in 0..num_data {
+            if pos + 2 > payload.len() {
+                return Err(format!("truncated data_symbol name length at #{idx}"));
+            }
+            let nlen = u16::from_le_bytes([payload[pos], payload[pos + 1]]) as usize;
+            pos += 2;
+            if pos + nlen > payload.len() {
+                return Err(format!("truncated data_symbol name bytes at #{idx}"));
+            }
+            let name = std::str::from_utf8(&payload[pos..pos + nlen])
+                .map_err(|e| format!("invalid UTF-8 in data_symbol name #{idx}: {e}"))?
+                .to_string();
+            pos += nlen;
+
+            if pos + 8 > payload.len() {
+                return Err(format!("truncated data_symbol metadata at #{idx}"));
+            }
+            let align = u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap());
+            let blen = u32::from_le_bytes(payload[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            pos += 8;
+
+            if pos + blen > payload.len() {
+                return Err(format!("truncated data_symbol bytes at #{idx}"));
+            }
+            let bytes = payload[pos..pos + blen].to_vec();
+            pos += blen;
+
+            data_symbols.push(DataSymbol { name, align, bytes });
+        }
+
+        if pos != payload.len() {
+            return Err(format!(
+                "COMPILE_IR payload has {} unexpected trailing byte(s)",
+                payload.len() - pos
+            ));
+        }
+    }
+
     Ok((
         abi,
         emit_elf,
@@ -791,6 +907,8 @@ pub fn decode_compile_payload(payload: &[u8]) -> Result<(TargetAbi, bool, bool, 
             func_names,
             funcs,
             insts,
+            extern_symbols,
+            data_symbols,
         },
     ))
 }
@@ -985,6 +1103,8 @@ mod tests {
                 param_count: 1,
             }],
             insts,
+            extern_symbols: Vec::new(),
+            data_symbols: Vec::new(),
         }
     }
 
@@ -1132,6 +1252,80 @@ mod tests {
         // Truncated payload must return Err, not panic.
         assert!(decode_compile_payload(&encoded[..encoded.len() - 1]).is_err());
         assert!(decode_compile_payload(&encoded[..5]).is_err());
+    }
+
+    #[test]
+    fn ir_module_serialization_roundtrip_with_externs_and_data_symbols() {
+        let insts = vec![
+            IrInst::new(IrOp::Param, 0, 0, 0, 0),      // r0 = idx
+            IrInst::new(IrOp::GlobalAddr, 1, 0, 0, 1), // r1 = &.str.0
+            IrInst::new(IrOp::GlobalAddr, 2, 0, 0, 2), // r2 = &LUT
+            IrInst::new(IrOp::Load64, 3, 2, 0, 0),     // r3 = LUT[idx]
+            IrInst::new(IrOp::Arg, 0, 1, 0, 0),
+            IrInst::new(IrOp::Arg, 0, 3, 0, 1),
+            IrInst::new(IrOp::CallExtern, 4, 0, 0, 0), // r4 = host_format_tag(.str.0, r3)
+            IrInst::new(IrOp::Ret, 0, 4, 0, 0),
+        ];
+
+        let mut lut_bytes = Vec::with_capacity(64);
+        for v in [3i64, 11, 29, 7, 41, 13, 53, 19] {
+            lut_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let module = IrModule {
+            func_names: vec!["format_lut".to_string()],
+            funcs: vec![IrFuncHeader {
+                inst_offset: 0,
+                inst_count: insts.len() as u32,
+                reg_count: 5,
+                param_count: 1,
+            }],
+            insts,
+            extern_symbols: vec![
+                "host_format_tag".to_string(),
+                ".str.0".to_string(),
+                "LUT".to_string(),
+            ],
+            data_symbols: vec![
+                DataSymbol {
+                    name: ".str.0".to_string(),
+                    align: 1,
+                    bytes: b"gpucxx-real-cpp\0".to_vec(),
+                },
+                DataSymbol {
+                    name: "LUT".to_string(),
+                    align: 8,
+                    bytes: lut_bytes,
+                },
+            ],
+        };
+
+        let encoded = encode_compile_payload(&module, TargetAbi::Win64, false, true)
+            .expect("encode_compile_payload with externs & data_symbols");
+        let (abi, emit_elf, optimize, decoded) =
+            decode_compile_payload(&encoded).expect("decode_compile_payload");
+
+        assert_eq!(abi, TargetAbi::Win64);
+        assert!(!emit_elf);
+        assert!(optimize);
+        assert_eq!(decoded, module);
+
+        // Truncated tail payloads must fail cleanly without panicking.
+        assert!(decode_compile_payload(&encoded[..encoded.len() - 1]).is_err());
+        assert!(decode_compile_payload(&encoded[..encoded.len() - 32]).is_err());
+
+        // Legacy v0.4 frame (without appended extern/data tail) must still decode cleanly.
+        let legacy_mod = build_fib_module();
+        let full_legacy_encoded =
+            encode_compile_payload(&legacy_mod, TargetAbi::SysV, true, true).expect("encode");
+        // Strip the trailing 8 bytes (`num_externs=0u32`, `num_data=0u32`) to simulate a v0.4 client.
+        let v04_frame = &full_legacy_encoded[..full_legacy_encoded.len() - 8];
+        let (l_abi, l_elf, l_opt, l_mod) =
+            decode_compile_payload(v04_frame).expect("decode legacy v0.4 frame");
+        assert_eq!(l_abi, TargetAbi::SysV);
+        assert!(l_elf);
+        assert!(l_opt);
+        assert_eq!(l_mod, legacy_mod);
     }
 
     #[test]

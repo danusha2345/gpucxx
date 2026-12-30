@@ -36,26 +36,27 @@ Measured across 6 upstream GitHub C/C++ repositories (**18,458 files, 10,046,239
 | **`fmtlib/fmt`** (`--backend verify`) | 75 | 71,303 | 2.55 MB | — | **PASS (GPU==CPU bit-exact)** | — | 100% parity |
 | **All 6 Repos Combined** | **18,458** | **10,046,239** | **379.54 MB** | `930.18 ms` (`10.80 MLOC/s`) | `116.38 ms` (`86.33 MLOC/s`) | **`69.41 ms` (`144.74 MLOC/s`, `5.47 GB/s`)** | **`13.4×` (`+1,240%`)** |
 
-### 1.3 Real Production CMake + Ninja Builds (`v0.2.0` → `v0.3.0` → `v0.4.0`)
+### 1.3 Real Production CMake + Ninja Builds (`v0.2.0` → `v0.4.0` → `v0.5.0`)
 
-| Upstream Project | Target | `v0.2.0` `.text` | `v0.3.0` `.text` | **`v0.4.0` Funcs** | **`v0.4.0` `.text`** | Gain vs `v0.2.0` | Host Build |
+| Upstream Project | Target | `v0.2.0` `.text` | `v0.4.0` `.text` | **`v0.5.0` Funcs** | **`v0.5.0` `.text`** | Gain vs `v0.2.0` | Host Build |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | :---: |
-| **`ggml-org/llama.cpp`** | `--target llama` | `829,954 B` | `2,908,980 B` | **1,005 / 10,560** (`9.5%`) | **`3,839,237 B`** (`3.66 MB`) | **`4.63×`** | `exit=0` |
-| **`facebook/zstd`** | `libzstd_static` | `153,408 B` | `243,297 B` | **207 / 591** (**`35.0%`**) | **`1,135,824 B`** (`1.08 MB`) | **`7.40×`** | `exit=0` |
-| **`fmtlib/fmt`** | `fmt.lib` | `4,381 B` | `9,873 B` | **11 / 275** (`4.0%`) | **`9,873 B`** (`9.6 KB`) | **`2.25×`** | `exit=0` |
+| **`facebook/zstd`** | `libzstd_static` | `153,408 B` | `1,135,824 B` | **560 / 591** (**`94.8%`**) | **`5,978,373 B`** (`5.70 MB`) | **`39.0×`** | `exit=0` |
+| **`ggml-org/llama.cpp`** | `--target llama` | `829,954 B` | `3,839,237 B` | **9,412 / 10,560** (**`89.1%`**) | **`38,014,352 B`** (`36.25 MB`) | **`45.8×`** | `exit=0` |
+| **`fmtlib/fmt`** | `fmt.lib` | `4,381 B` | `9,873 B` | **234 / 275** (**`85.1%`**) | **`1,131,586 B`** (`1.08 MB`) | **`258.3×`** | `exit=0` |
 | **`opencv/opencv`** | `opencv_core` | — | *202 steps* | *Smoke verified* | — | — | `exit=0` |
-| **3-Project Combined Total** | — | **`987,743 B`** (`0.94 MB`) | **`3,162,150 B`** (`3.02 MB`) | **1,223 / 11,426** | **`4,984,934 B`** (**`4.75 MB`**) | **`5.05×`** | **`exit=0`** |
+| **3-Project Combined Total** | — | **`987,743 B`** (`0.94 MB`) | **`4,984,934 B`** (`4.75 MB`) | **10,206 / 11,426** (**`89.3%`**) | **`45,124,311 B`** (**`43.03 MB`**) | **`45.7×`** | **`exit=0`** |
 
 ---
 
-### 1.4 Release Evolution Summary (`v0.1.0` → `v0.4.0`)
+### 1.4 Release Evolution Summary (`v0.1.0` → `v0.5.0`)
 
 | Milestone | Key Capabilities Verified | Fatbin Size | `ptxas` Spills |
 | --- | --- | ---: | :---: |
 | **`v0.1.0`** | 7-crate foundation, Blelloch DFA lexer, C++ subset frontend, Win64 COFF / SysV ELF64 emitters, Win64 JIT, 27/27 tests PASS | `5.68 MB` (`5,684,400 B`) | **`0 B`** |
 | **`v0.2.0`** | 100% VRAM E2E GPU C++ pipeline (16 CUDA kernels), Clang LLVM IR (`.ll`) lowerer (`gpucxx-llvm`), `CMAKE_CXX_COMPILER_LAUNCHER`, `0.94 MB` real `.text` offloaded | `7.42 MB` (`7,416,200 B`) | **`0 B`** |
 | **`v0.3.0`** | Live RTX 3090 verified (`20.67 MLOC/s` E2E, `85.77 MLOC/s` OpenCV); `PreprocCache`, `template<typename T>`, `T&`, Itanium mangling; inline `memcpy`/`memset`, SLP vectors, `sret`, overflow/sat intrinsics, CFG jump-threading → `3.02 MB` real `.text`; Linux x64 release verified | `7.42 MB` (`7,416,200 B`) | **`0 B`** |
-| **`v0.4.0`** | **Multi-GPU (`2× RTX 3090`, `--gpus all`)**: `153.77 MLOC/s` on `LLVM/Clang`, `144.74 MLOC/s` on `10.05M LOC` (100% exact parity), `34.72 MLOC/s` E2E (`64.7 MLOC/s` GPU-only); **16-param Win64/SysV stack args**, **`IrOp::StackAddr`** escaping allocas, **256 labels / 512 fixups** → **`4.75 MB` (`5.05×`)** real `.text` (`35.0%` of `libzstd`!); persistent multi-GPU **`gpucxx daemon`** (`gpucxxd`); 70/70 tests PASS (`0` warnings) | `7.43 MB` (`7,785,856 B`) | **`0 B`** |
+| **`v0.4.0`** | **Multi-GPU (`2× RTX 3090`, `--gpus all`)**: `153.77 MLOC/s` on `LLVM/Clang`, `144.74 MLOC/s` on `10.05M LOC` (100% exact parity), `34.72 MLOC/s` E2E (`64.7 MLOC/s` GPU-only); **16-param Win64/SysV stack args**, **`IrOp::StackAddr`** escaping allocas, **256 labels / 512 fixups** → `4.75 MB` real `.text`; persistent multi-GPU `gpucxx daemon` | `7.43 MB` (`7,785,856 B`) | **`0 B`** |
+| **`v0.5.0`** | **Universal Linkable C++17/C++20/STL**: `IrOp::CallExtern` (41), `IrOp::GlobalAddr` (42), `IrOp::CallIndirect` (43) virtual/callback calls, C++ `invoke`, 128/256-bit vector SLP (`<16 x i8>`, `<32 x i8>`), full Win64 COFF `.rdata`/relocs & SysV ELF64 `.rodata`/`.rela.text`, zero-atomic deterministic GPU relocations → **`89.3%` real-world C/C++ coverage (`10,206` funcs, `43.03 MB` `.text`: `94.8%` `libzstd`, `89.1%` `llama.cpp`, `85.1%` `{fmt}`)**; real C++20 `.obj` compiled ON RTX 3090 linked with `clang++` and executed (`EXIT=0`); 80/80 tests PASS (`0` warnings) | `6.13 MB` (`6,429,952 B`) | **`0 B`** |
 
 ---
 

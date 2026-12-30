@@ -2,6 +2,7 @@ mod daemon;
 mod doctor;
 mod wrapper;
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,7 +17,7 @@ use gpucxx_codegen::{
 };
 use gpucxx_cuda::GpuCompilerContext;
 use gpucxx_frontend::Parser;
-use gpucxx_ir::{CodegenFuncMeta, CodegenResult, IrModule, TargetAbi};
+use gpucxx_ir::{CodeReloc, CodegenFuncMeta, CodegenResult, DataSymbol, IrModule, TargetAbi};
 use gpucxx_lexer::{dfa_monoid_scan_states, dfa_token_stats, tokens_from_states};
 use gpucxx_preproc::{preprocess_file, preprocess_str};
 
@@ -258,6 +259,34 @@ pub(crate) fn try_init_gpu(backend: Backend) -> Result<Option<GpuCompilerContext
     }
 }
 
+fn normalize_relocs_for_parity(
+    res: &CodegenResult,
+    side: &str,
+) -> Result<Vec<(usize, u32, u32, u32)>, String> {
+    let mut out = Vec::with_capacity(res.relocs.len());
+    for (ri, r) in res.relocs.iter().enumerate() {
+        let found = res.metas.iter().enumerate().find(|(_, m)| {
+            let start = m.code_offset;
+            let end = start.saturating_add(m.code_len);
+            r.code_offset >= start && r.code_offset < end
+        });
+        let Some((func_idx, meta)) = found else {
+            return Err(format!(
+                "codegen verify: {side} reloc #{ri} at code_offset={} does not fall inside any function span",
+                r.code_offset
+            ));
+        };
+        out.push((
+            func_idx,
+            r.code_offset - meta.code_offset,
+            r.symbol_idx,
+            r.kind,
+        ));
+    }
+    out.sort_unstable();
+    Ok(out)
+}
+
 pub(crate) fn verify_codegen_parity(
     gpu: &CodegenResult,
     cpu: &CodegenResult,
@@ -273,6 +302,26 @@ pub(crate) fn verify_codegen_parity(
             "codegen verify mismatch: {} functions (GPU) != {} functions (CPU)",
             gpu.metas.len(),
             cpu.metas.len()
+        ));
+    }
+    if gpu.extern_symbols != cpu.extern_symbols {
+        return Err(format!(
+            "codegen verify mismatch: extern_symbols differ (GPU={:?} != CPU={:?})",
+            gpu.extern_symbols, cpu.extern_symbols
+        ));
+    }
+    if gpu.data_symbols != cpu.data_symbols {
+        return Err(format!(
+            "codegen verify mismatch: data_symbols differ (GPU len={} != CPU len={})",
+            gpu.data_symbols.len(),
+            cpu.data_symbols.len()
+        ));
+    }
+    if gpu.relocs.len() != cpu.relocs.len() {
+        return Err(format!(
+            "codegen verify mismatch: {} relocs (GPU) != {} relocs (CPU)",
+            gpu.relocs.len(),
+            cpu.relocs.len()
         ));
     }
     for (idx, (gm, cm)) in gpu.metas.iter().zip(cpu.metas.iter()).enumerate() {
@@ -349,6 +398,21 @@ pub(crate) fn verify_codegen_parity(
             }
         }
     }
+    if !gpu.relocs.is_empty() {
+        let gpu_relocs = normalize_relocs_for_parity(gpu, "GPU")?;
+        let cpu_relocs = normalize_relocs_for_parity(cpu, "CPU")?;
+        if gpu_relocs != cpu_relocs {
+            let pos = gpu_relocs
+                .iter()
+                .zip(cpu_relocs.iter())
+                .position(|(a, b)| a != b)
+                .unwrap_or(0);
+            return Err(format!(
+                "codegen verify reloc mismatch at #{pos}: GPU={:?} != CPU={:?}",
+                gpu_relocs[pos], cpu_relocs[pos]
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -397,6 +461,8 @@ pub(crate) fn compile_preprocessed(
                         func_names: codegen.func_names.clone(),
                         funcs: Vec::new(),
                         insts: Vec::new(),
+                        extern_symbols: codegen.extern_symbols.clone(),
+                        data_symbols: codegen.data_symbols.clone(),
                     },
                     codegen,
                     backend_used: format!("gpu ({}) [100% VRAM E2E]", ctx.device_name),
@@ -887,16 +953,23 @@ fn split_func_ranges(total_funcs: usize, num_shards: usize) -> Vec<(usize, usize
 }
 
 /// Merge multiple sharded `CodegenResult`s into one unified `CodegenResult`, keeping
-/// each shard's base offset 16-byte aligned and preserving exact function order.
+/// each shard's base offset 16-byte aligned and preserving exact function order,
+/// deduplicated `extern_symbols`/`data_symbols`, and offset-shifted `relocs`.
 fn merge_codegen_results(
     shards: Vec<CodegenResult>,
     abi: TargetAbi,
 ) -> Result<CodegenResult, String> {
     let total_funcs: usize = shards.iter().map(|s| s.metas.len()).sum();
     let total_code_cap: usize = shards.iter().map(|s| s.code.len() + 16).sum();
+    let total_relocs: usize = shards.iter().map(|s| s.relocs.len()).sum();
     let mut func_names = Vec::with_capacity(total_funcs);
     let mut metas: Vec<CodegenFuncMeta> = Vec::with_capacity(total_funcs);
     let mut code = Vec::with_capacity(total_code_cap);
+    let mut extern_symbols: Vec<String> = Vec::new();
+    let mut extern_index: HashMap<String, u32> = HashMap::new();
+    let mut data_symbols: Vec<DataSymbol> = Vec::new();
+    let mut data_index: HashMap<String, usize> = HashMap::new();
+    let mut relocs: Vec<CodeReloc> = Vec::with_capacity(total_relocs);
 
     for shard in shards {
         if shard.abi != abi {
@@ -920,6 +993,54 @@ fn merge_codegen_results(
             metas.push(m);
         }
         code.extend_from_slice(&shard.code);
+
+        let mut sym_remap = Vec::with_capacity(shard.extern_symbols.len());
+        for sym in shard.extern_symbols {
+            let mapped = if let Some(&existing) = extern_index.get(&sym) {
+                existing
+            } else {
+                let next_idx = u32::try_from(extern_symbols.len())
+                    .map_err(|_| "merged extern_symbols count exceeds u32::MAX".to_string())?;
+                extern_index.insert(sym.clone(), next_idx);
+                extern_symbols.push(sym);
+                next_idx
+            };
+            sym_remap.push(mapped);
+        }
+
+        for ds in shard.data_symbols {
+            if let Some(&existing_idx) = data_index.get(&ds.name) {
+                if data_symbols[existing_idx].bytes != ds.bytes {
+                    return Err(format!(
+                        "cannot merge conflicting data_symbol `{}` with different bytes",
+                        ds.name
+                    ));
+                }
+                data_symbols[existing_idx].align = data_symbols[existing_idx].align.max(ds.align);
+            } else {
+                let next_idx = data_symbols.len();
+                data_index.insert(ds.name.clone(), next_idx);
+                data_symbols.push(ds);
+            }
+        }
+
+        for r in shard.relocs {
+            let code_offset = base_offset
+                .checked_add(r.code_offset)
+                .ok_or_else(|| "merged reloc code_offset overflow".to_string())?;
+            let symbol_idx = *sym_remap.get(r.symbol_idx as usize).ok_or_else(|| {
+                format!(
+                    "shard reloc symbol_idx {} out of bounds (len={})",
+                    r.symbol_idx,
+                    sym_remap.len()
+                )
+            })?;
+            relocs.push(CodeReloc {
+                code_offset,
+                symbol_idx,
+                kind: r.kind,
+            });
+        }
     }
 
     Ok(CodegenResult {
@@ -927,6 +1048,9 @@ fn merge_codegen_results(
         func_names,
         metas,
         code,
+        extern_symbols,
+        data_symbols,
+        relocs,
     })
 }
 
@@ -1125,6 +1249,8 @@ fn run_bench_multi_gpu(
                 func_names: merged.func_names.clone(),
                 funcs: Vec::new(),
                 insts: Vec::new(),
+                extern_symbols: merged.extern_symbols.clone(),
+                data_symbols: merged.data_symbols.clone(),
             },
             codegen: merged,
             backend_used: format!("gpu ({dev_label}) [100% VRAM E2E]"),
@@ -1912,6 +2038,13 @@ fn cmd_ll_compile(args: &[String]) -> Result<(), String> {
     };
     let cg_ms = t_cg.elapsed().as_secs_f64() * 1000.0;
 
+    let reloc_rdata_suffix = match (res.relocs.len(), res.data_symbols.len()) {
+        (0, 0) => String::new(),
+        (r, 0) => format!(" | relocs={r}"),
+        (0, d) => format!(" | rdata={d}"),
+        (r, d) => format!(" | relocs={r} rdata={d}"),
+    };
+
     if let Some(ref out_p) = out_path {
         let obj = match emit_fmt {
             EmitFormat::Coff => write_coff_x64(&res),
@@ -1920,7 +2053,7 @@ fn cmd_ll_compile(args: &[String]) -> Result<(), String> {
         fs::write(out_p, &obj)
             .map_err(|e| format!("failed to write `{}`: {e}", out_p.display()))?;
         println!(
-            "gpucxx ll-compile: {} -> {} | backend={} | funcs={}/{} | {} B .text ({} B {}) | ll_parse={:.2}ms codegen={:.2}ms",
+            "gpucxx ll-compile: {} -> {} | backend={} | funcs={}/{} | {} B .text ({} B {}){} | ll_parse={:.2}ms codegen={:.2}ms",
             input.display(),
             out_p.display(),
             backend_used,
@@ -1929,6 +2062,7 @@ fn cmd_ll_compile(args: &[String]) -> Result<(), String> {
             res.code.len(),
             obj.len(),
             emit_fmt.as_str(),
+            reloc_rdata_suffix,
             parse_ms,
             cg_ms
         );
@@ -1939,7 +2073,7 @@ fn cmd_ll_compile(args: &[String]) -> Result<(), String> {
         {
             let val = gpucxx_codegen::jit_exec_i64(&res, target_fn, &fn_args)?;
             println!(
-                "gpucxx ll-compile: {}::{}({:?}) => {} (backend={}, funcs={}/{}, ll_parse={:.2}ms, codegen={:.2}ms)",
+                "gpucxx ll-compile: {}::{}({:?}) => {} (backend={}, funcs={}/{}{}, ll_parse={:.2}ms, codegen={:.2}ms)",
                 input.display(),
                 target_fn,
                 fn_args,
@@ -1947,6 +2081,7 @@ fn cmd_ll_compile(args: &[String]) -> Result<(), String> {
                 backend_used,
                 report.imported_fns,
                 report.total_fns,
+                reloc_rdata_suffix,
                 parse_ms,
                 cg_ms
             );
@@ -1958,12 +2093,13 @@ fn cmd_ll_compile(args: &[String]) -> Result<(), String> {
         }
     } else if out_path.is_none() {
         println!(
-            "gpucxx ll-compile: {} | backend={} | funcs={}/{} ({} B .text) | ll_parse={:.2}ms codegen={:.2}ms",
+            "gpucxx ll-compile: {} | backend={} | funcs={}/{} ({} B .text){} | ll_parse={:.2}ms codegen={:.2}ms",
             input.display(),
             backend_used,
             report.imported_fns,
             report.total_fns,
             res.code.len(),
+            reloc_rdata_suffix,
             parse_ms,
             cg_ms
         );
@@ -2305,5 +2441,149 @@ mod multi_gpu_tests {
         assert_eq!(u16::from_le_bytes([coff[0], coff[1]]), 0x8664);
         let elf = write_elf64_x86_64(&merged);
         assert_eq!(&elf[0..4], b"\x7fELF");
+    }
+
+    #[test]
+    fn verify_codegen_parity_checks_strided_relocs_externs_and_data() {
+        use gpucxx_ir::RelocKind;
+
+        // Function 0: `48 8D 05 00 00 00 00 E8 00 00 00 00 C3` (13 B)
+        // Function 1: `E8 00 00 00 00 C3` (6 B)
+        let f0 = vec![
+            0x48, 0x8D, 0x05, 0, 0, 0, 0, // lea rax, [rip+disp32] at +3
+            0xE8, 0, 0, 0, 0,             // call rel32 at +8
+            0xC3,
+        ];
+        let f1 = vec![0xE8, 0, 0, 0, 0, 0xC3]; // call rel32 at +1
+
+        // CPU packed layout (16B aligned): f0 @ 0, f1 @ 16
+        let mut cpu_code = f0.clone();
+        cpu_code.resize(16, 0x90);
+        cpu_code.extend_from_slice(&f1);
+
+        // GPU strided layout (64B stride): f0 @ 0, f1 @ 64
+        let mut gpu_code = f0.clone();
+        gpu_code.resize(64, 0x90);
+        gpu_code.extend_from_slice(&f1);
+
+        let externs = vec![".str.0".to_string(), "host_log".to_string()];
+        let data = vec![DataSymbol {
+            name: ".str.0".to_string(),
+            align: 1,
+            bytes: b"hello\0".to_vec(),
+        }];
+
+        let cpu = CodegenResult {
+            abi: TargetAbi::Win64,
+            func_names: vec!["f0".to_string(), "f1".to_string()],
+            metas: vec![
+                CodegenFuncMeta { code_offset: 0, code_len: f0.len() as u32, status: 0, reserved: 0 },
+                CodegenFuncMeta { code_offset: 16, code_len: f1.len() as u32, status: 0, reserved: 0 },
+            ],
+            code: cpu_code,
+            extern_symbols: externs.clone(),
+            data_symbols: data.clone(),
+            relocs: vec![
+                CodeReloc { code_offset: 3, symbol_idx: 0, kind: RelocKind::RipRel32 as u32 },
+                CodeReloc { code_offset: 8, symbol_idx: 1, kind: RelocKind::CallRel32 as u32 },
+                CodeReloc { code_offset: 16 + 1, symbol_idx: 1, kind: RelocKind::CallRel32 as u32 },
+            ],
+        };
+
+        let mut gpu = CodegenResult {
+            abi: TargetAbi::Win64,
+            func_names: vec!["f0".to_string(), "f1".to_string()],
+            metas: vec![
+                CodegenFuncMeta { code_offset: 0, code_len: f0.len() as u32, status: 0, reserved: 0 },
+                CodegenFuncMeta { code_offset: 64, code_len: f1.len() as u32, status: 0, reserved: 0 },
+            ],
+            code: gpu_code,
+            extern_symbols: externs,
+            data_symbols: data,
+            // Out-of-order across threads, strided offsets
+            relocs: vec![
+                CodeReloc { code_offset: 64 + 1, symbol_idx: 1, kind: RelocKind::CallRel32 as u32 },
+                CodeReloc { code_offset: 3, symbol_idx: 0, kind: RelocKind::RipRel32 as u32 },
+                CodeReloc { code_offset: 8, symbol_idx: 1, kind: RelocKind::CallRel32 as u32 },
+            ],
+        };
+
+        verify_codegen_parity(&gpu, &cpu).expect("strided GPU relocs must match packed CPU relocs");
+
+        // Mismatched relocation kind must fail
+        gpu.relocs[0].kind = RelocKind::RipRel32 as u32;
+        assert!(verify_codegen_parity(&gpu, &cpu).is_err());
+        gpu.relocs[0].kind = RelocKind::CallRel32 as u32;
+
+        // Mismatched extern_symbols must fail
+        gpu.extern_symbols[1] = "other_fn".to_string();
+        assert!(verify_codegen_parity(&gpu, &cpu).is_err());
+        gpu.extern_symbols[1] = "host_log".to_string();
+
+        // Mismatched data_symbols must fail
+        gpu.data_symbols[0].bytes[0] = b'H';
+        assert!(verify_codegen_parity(&gpu, &cpu).is_err());
+    }
+
+    #[test]
+    fn merge_codegen_results_preserves_and_shifts_relocs_and_symbols() {
+        use gpucxx_ir::RelocKind;
+
+        let s0 = CodegenResult {
+            abi: TargetAbi::Win64,
+            func_names: vec!["a".to_string()],
+            metas: vec![CodegenFuncMeta { code_offset: 0, code_len: 6, status: 0, reserved: 0 }],
+            code: vec![0xE8, 0, 0, 0, 0, 0xC3],
+            extern_symbols: vec!["shared_fn".to_string()],
+            data_symbols: vec![DataSymbol {
+                name: ".str.a".to_string(),
+                align: 1,
+                bytes: b"A\0".to_vec(),
+            }],
+            relocs: vec![CodeReloc {
+                code_offset: 1,
+                symbol_idx: 0,
+                kind: RelocKind::CallRel32 as u32,
+            }],
+        };
+
+        let s1 = CodegenResult {
+            abi: TargetAbi::Win64,
+            func_names: vec!["b".to_string()],
+            metas: vec![CodegenFuncMeta { code_offset: 0, code_len: 13, status: 0, reserved: 0 }],
+            code: vec![0x48, 0x8D, 0x05, 0, 0, 0, 0, 0xE8, 0, 0, 0, 0, 0xC3],
+            extern_symbols: vec![".str.b".to_string(), "shared_fn".to_string()],
+            data_symbols: vec![
+                DataSymbol {
+                    name: ".str.a".to_string(),
+                    align: 4,
+                    bytes: b"A\0".to_vec(),
+                },
+                DataSymbol {
+                    name: ".str.b".to_string(),
+                    align: 8,
+                    bytes: b"B\0".to_vec(),
+                },
+            ],
+            relocs: vec![
+                CodeReloc { code_offset: 3, symbol_idx: 0, kind: RelocKind::RipRel32 as u32 },
+                CodeReloc { code_offset: 8, symbol_idx: 1, kind: RelocKind::CallRel32 as u32 },
+            ],
+        };
+
+        let merged = merge_codegen_results(vec![s0, s1], TargetAbi::Win64).expect("merge");
+        assert_eq!(merged.extern_symbols, vec!["shared_fn", ".str.b"]);
+        assert_eq!(merged.data_symbols.len(), 2);
+        assert_eq!(merged.data_symbols[0].align, 4);
+        assert_eq!(merged.data_symbols[1].name, ".str.b");
+        assert_eq!(merged.metas[1].code_offset, 16);
+        assert_eq!(
+            merged.relocs,
+            vec![
+                CodeReloc { code_offset: 1, symbol_idx: 0, kind: RelocKind::CallRel32 as u32 },
+                CodeReloc { code_offset: 16 + 3, symbol_idx: 1, kind: RelocKind::RipRel32 as u32 },
+                CodeReloc { code_offset: 16 + 8, symbol_idx: 0, kind: RelocKind::CallRel32 as u32 },
+            ]
+        );
     }
 }

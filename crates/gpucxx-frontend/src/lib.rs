@@ -237,6 +237,8 @@ impl<'a> Parser<'a> {
             func_names,
             funcs,
             insts,
+            extern_symbols: Vec::new(),
+            data_symbols: Vec::new(),
         })
     }
 

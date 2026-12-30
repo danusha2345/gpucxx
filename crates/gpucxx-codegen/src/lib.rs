@@ -7,8 +7,10 @@
 //! against this CPU oracle.
 
 use gpucxx_ir::{
-    CodegenFuncMeta, CodegenResult, IrFuncHeader, IrInst, IrModule, IrOp, TargetAbi,
+    CodeReloc, CodegenFuncMeta, CodegenResult, IrFuncHeader, IrInst, IrModule, IrOp, RelocKind,
+    TargetAbi,
 };
+use std::collections::HashMap;
 
 /// Maximum label count per function (matches CUDA general kernel).
 pub const MAX_LABELS: usize = 256;
@@ -305,7 +307,7 @@ impl RegAlloc {
                     }
                     bump(&mut reg_uses, &mut reg_score, inst.lhs, w);
                 }
-                26 => {
+                26 | 41 => {
                     has_call = true;
                     bump(&mut reg_uses, &mut reg_score, inst.dst, w);
                 }
@@ -318,6 +320,14 @@ impl RegAlloc {
                         }
                     }
                     bump(&mut reg_uses, &mut reg_score, inst.dst, w);
+                }
+                42 => {
+                    bump(&mut reg_uses, &mut reg_score, inst.dst, w);
+                }
+                43 => {
+                    has_call = true;
+                    bump(&mut reg_uses, &mut reg_score, inst.dst, w);
+                    bump(&mut reg_uses, &mut reg_score, inst.lhs, w);
                 }
                 _ => {}
             }
@@ -521,8 +531,15 @@ pub fn optimize_ir_module(module: &mut IrModule) {
 
         let mut max_reg = func.reg_count as usize;
         for inst in src_slice {
-            if inst.op == IrOp::StackAddr as u16 {
+            if inst.op == IrOp::StackAddr as u16
+                || inst.op == IrOp::CallExtern as u16
+                || inst.op == IrOp::GlobalAddr as u16
+            {
                 max_reg = max_reg.max(inst.dst as usize + 1);
+            } else if inst.op == IrOp::CallIndirect as u16 {
+                max_reg = max_reg
+                    .max(inst.dst as usize + 1)
+                    .max(inst.lhs as usize + 1);
             } else {
                 max_reg = max_reg
                     .max(inst.dst as usize + 1)
@@ -595,7 +612,8 @@ pub fn optimize_ir_module(module: &mut IrModule) {
                     || x == IrOp::Load8 as u16
                     || x == IrOp::Load32 as u16
                     || x == IrOp::I64ToF64 as u16
-                    || x == IrOp::F64ToI64 as u16 =>
+                    || x == IrOp::F64ToI64 as u16
+                    || x == IrOp::CallIndirect as u16 =>
                 {
                     inst.lhs = resolve_copy(inst.lhs, &copy_of);
                 }
@@ -622,6 +640,8 @@ pub fn optimize_ir_module(module: &mut IrModule) {
             if op == IrOp::BrIfZero as u16
                 || op == IrOp::Ret as u16
                 || op == IrOp::Call as u16
+                || op == IrOp::CallExtern as u16
+                || op == IrOp::CallIndirect as u16
                 || op == IrOp::Store64 as u16
                 || op == IrOp::Store8 as u16
                 || op == IrOp::Store32 as u16
@@ -640,6 +660,7 @@ pub fn optimize_ir_module(module: &mut IrModule) {
                 || op == IrOp::Load8 as u16
                 || op == IrOp::Load32 as u16
                 || op == IrOp::StackAddr as u16
+                || op == IrOp::GlobalAddr as u16
             {
                 invalidate_reg(inst.dst, &mut const_val, &mut copy_of);
                 func_insts.push(inst);
@@ -820,7 +841,9 @@ pub fn optimize_ir_module(module: &mut IrModule) {
                         || x == IrOp::Jmp as u16
                         || x == IrOp::Param as u16
                         || x == IrOp::Call as u16
-                        || x == IrOp::StackAddr as u16 => {}
+                        || x == IrOp::StackAddr as u16
+                        || x == IrOp::CallExtern as u16
+                        || x == IrOp::GlobalAddr as u16 => {}
                     x if x == IrOp::Copy as u16
                         || x == IrOp::Neg as u16
                         || x == IrOp::BrIfZero as u16
@@ -829,7 +852,8 @@ pub fn optimize_ir_module(module: &mut IrModule) {
                         || x == IrOp::Load8 as u16
                         || x == IrOp::Load32 as u16
                         || x == IrOp::I64ToF64 as u16
-                        || x == IrOp::F64ToI64 as u16 =>
+                        || x == IrOp::F64ToI64 as u16
+                        || x == IrOp::CallIndirect as u16 =>
                     {
                         if (inst.lhs as usize) < use_count.len() {
                             use_count[inst.lhs as usize] =
@@ -911,13 +935,14 @@ pub fn optimize_ir_module(module: &mut IrModule) {
     module.insts = new_insts;
 }
 
-/// Emit real x86-64 machine code for a single flat IR function, returning both
-/// the emitted bytes and any intra-module `CallReloc` sites (relative to offset 0).
-pub fn emit_function_x86_64_with_relocs(
+/// Emit real x86-64 machine code for a single flat IR function, returning
+/// emitted bytes, intra-module `CallReloc` sites, and external/data `CodeReloc`
+/// sites (all relative to offset 0).
+fn emit_function_x86_64_full(
     func: &IrFuncHeader,
     insts: &[IrInst],
     abi: TargetAbi,
-) -> Result<(Vec<u8>, Vec<CallReloc>), String> {
+) -> Result<(Vec<u8>, Vec<CallReloc>, Vec<CodeReloc>), String> {
     let ra = RegAlloc::build(func, insts, abi);
     let mut out = Vec::with_capacity(insts.len() * 14 + 64);
 
@@ -938,6 +963,7 @@ pub fn emit_function_x86_64_with_relocs(
     let mut label_pos = [0usize; MAX_LABELS];
     let mut fixups: Vec<(usize, usize)> = Vec::new(); // (patch_offset, label_id)
     let mut call_relocs: Vec<CallReloc> = Vec::new();
+    let mut code_relocs: Vec<CodeReloc> = Vec::new();
     let mut rax_vreg: i32 = -1;
     let mut has_folded_imm = false;
     let mut folded_imm: i64 = 0;
@@ -1051,6 +1077,39 @@ pub fn emit_function_x86_64_with_relocs(
                     emit_rbp_mem(&mut out, 0x8D, 0, disp);
                     ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
                 }
+            }
+            x if x == IrOp::CallExtern as u16 => {
+                if inst.imm < 0 {
+                    return Err(format!("negative CallExtern symbol index {}", inst.imm));
+                }
+                out.push(0xE8); // call rel32
+                let disp_pos = out.len() as u32;
+                out.extend_from_slice(&[0, 0, 0, 0]);
+                code_relocs.push(CodeReloc {
+                    code_offset: disp_pos,
+                    symbol_idx: inst.imm as u32,
+                    kind: RelocKind::CallRel32 as u32,
+                });
+                ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
+            }
+            x if x == IrOp::GlobalAddr as u16 => {
+                if inst.imm < 0 {
+                    return Err(format!("negative GlobalAddr symbol index {}", inst.imm));
+                }
+                out.extend_from_slice(&[0x48, 0x8D, 0x05]); // lea rax, [rip + disp32]
+                let disp_pos = out.len() as u32;
+                out.extend_from_slice(&[0, 0, 0, 0]);
+                code_relocs.push(CodeReloc {
+                    code_offset: disp_pos,
+                    symbol_idx: inst.imm as u32,
+                    kind: RelocKind::RipRel32 as u32,
+                });
+                ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
+            }
+            x if x == IrOp::CallIndirect as u16 => {
+                ra.emit_load(&mut out, 10, inst.lhs, &mut rax_vreg); // r10
+                out.extend_from_slice(&[0x41, 0xFF, 0xD2]); // call r10
+                ra.emit_store_rax_or_elide(&mut out, insts, k, inst.dst, &mut rax_vreg);
             }
             x if x == IrOp::Load64 as u16 => {
                 ra.emit_load(&mut out, 0, inst.lhs, &mut rax_vreg);
@@ -1475,7 +1534,17 @@ pub fn emit_function_x86_64_with_relocs(
         out[patch..patch + 4].copy_from_slice(&rel.to_le_bytes());
     }
 
-    Ok((out, call_relocs))
+    Ok((out, call_relocs, code_relocs))
+}
+
+/// Emit real x86-64 machine code for a single flat IR function, returning both
+/// the emitted bytes and any intra-module `CallReloc` sites (relative to offset 0).
+pub fn emit_function_x86_64_with_relocs(
+    func: &IrFuncHeader,
+    insts: &[IrInst],
+    abi: TargetAbi,
+) -> Result<(Vec<u8>, Vec<CallReloc>), String> {
+    emit_function_x86_64_full(func, insts, abi).map(|(bytes, calls, _)| (bytes, calls))
 }
 
 /// Emit real x86-64 machine code for a single flat IR function.
@@ -1493,6 +1562,7 @@ pub fn codegen_module_cpu(module: &IrModule, abi: TargetAbi) -> Result<CodegenRe
     let mut code = Vec::with_capacity(module.insts.len() * 24 + module.funcs.len() * 64);
     let mut metas = Vec::with_capacity(module.funcs.len());
     let mut all_relocs: Vec<CallReloc> = Vec::new();
+    let mut all_code_relocs: Vec<CodeReloc> = Vec::new();
 
     for f in &module.funcs {
         // Align each function to 16 bytes
@@ -1501,7 +1571,7 @@ pub fn codegen_module_cpu(module: &IrModule, abi: TargetAbi) -> Result<CodegenRe
         }
         let start = code.len() as u32;
         let slice = &module.insts[f.inst_offset as usize..(f.inst_offset + f.inst_count) as usize];
-        let (bytes, relocs) = emit_function_x86_64_with_relocs(f, slice, abi)?;
+        let (bytes, relocs, code_relocs) = emit_function_x86_64_full(f, slice, abi)?;
         let len = bytes.len() as u32;
         code.extend_from_slice(&bytes);
         metas.push(CodegenFuncMeta {
@@ -1514,6 +1584,13 @@ pub fn codegen_module_cpu(module: &IrModule, abi: TargetAbi) -> Result<CodegenRe
             all_relocs.push(CallReloc {
                 patch_offset: start + r.patch_offset,
                 target_func: r.target_func,
+            });
+        }
+        for r in code_relocs {
+            all_code_relocs.push(CodeReloc {
+                code_offset: start + r.code_offset,
+                symbol_idx: r.symbol_idx,
+                kind: r.kind,
             });
         }
     }
@@ -1534,22 +1611,55 @@ pub fn codegen_module_cpu(module: &IrModule, abi: TargetAbi) -> Result<CodegenRe
         func_names: module.func_names.clone(),
         metas,
         code,
+        extern_symbols: module.extern_symbols.clone(),
+        data_symbols: module.data_symbols.clone(),
+        relocs: all_code_relocs,
     })
 }
 
-/// Write a minimal valid Windows x64 COFF `.obj` file with `.text` + global symbols.
+/// Write a valid relocatable Windows x64 COFF `.obj` file with `.text`,
+/// optional `.rdata` constant data section, `.text` relocations (`IMAGE_REL_AMD64_REL32`),
+/// symbol table, and string table.
 pub fn write_coff_x64(res: &CodegenResult) -> Vec<u8> {
-    let text_len = res.code.len() as u32;
-    let sym_count = res.func_names.len() as u32;
-    let header_size = 20u32;
-    let sec_hdr_size = 40u32;
-    let raw_data_ptr = header_size + sec_hdr_size;
-    let sym_table_ptr = raw_data_ptr + text_len;
+    let has_rdata = !res.data_symbols.is_empty();
+    let num_sections: u16 = if has_rdata { 2 } else { 1 };
+
+    // Pack .rdata section with per-symbol alignment
+    let mut rdata_buf: Vec<u8> = Vec::new();
+    let mut rdata_offsets: HashMap<&str, u32> = HashMap::new();
+    let mut rdata_max_align: u32 = 16;
+    if has_rdata {
+        for ds in &res.data_symbols {
+            let align = ds.align.max(1) as usize;
+            if ds.align > rdata_max_align {
+                rdata_max_align = ds.align;
+            }
+            let rem = rdata_buf.len() % align;
+            if rem != 0 {
+                rdata_buf.resize(rdata_buf.len() + (align - rem), 0);
+            }
+            let off = rdata_buf.len() as u32;
+            rdata_offsets.insert(ds.name.as_str(), off);
+            rdata_buf.extend_from_slice(&ds.bytes);
+        }
+    }
 
     let mut str_table = vec![0u8; 4]; // length placeholder
-    let mut syms = Vec::with_capacity(sym_count as usize * 18);
+    let mut syms: Vec<u8> = Vec::with_capacity((res.func_names.len() + res.extern_symbols.len()) * 18);
+    let mut sym_count: u32 = 0;
+    let mut sym_map: HashMap<&str, u32> = HashMap::new();
 
-    for (i, name) in res.func_names.iter().enumerate() {
+    let push_sym = |syms: &mut Vec<u8>,
+                    str_table: &mut Vec<u8>,
+                    sym_count: &mut u32,
+                    name: &str,
+                    value: u32,
+                    section_number: i16,
+                    sym_type: u16,
+                    storage_class: u8|
+     -> u32 {
+        let idx = *sym_count;
+        *sym_count += 1;
         let mut sym = [0u8; 18];
         let nb = name.as_bytes();
         if nb.len() <= 8 {
@@ -1560,49 +1670,242 @@ pub fn write_coff_x64(res: &CodegenResult) -> Vec<u8> {
             str_table.push(0);
             sym[4..8].copy_from_slice(&off.to_le_bytes());
         }
-        sym[8..12].copy_from_slice(&res.metas[i].code_offset.to_le_bytes()); // Value
-        sym[12..14].copy_from_slice(&1i16.to_le_bytes()); // SectionNumber = 1 (.text)
-        sym[14..16].copy_from_slice(&0x20u16.to_le_bytes()); // Type = function
-        sym[16] = 2; // StorageClass = EXTERNAL
+        sym[8..12].copy_from_slice(&value.to_le_bytes());
+        sym[12..14].copy_from_slice(&section_number.to_le_bytes());
+        sym[14..16].copy_from_slice(&sym_type.to_le_bytes());
+        sym[16] = storage_class;
         syms.extend_from_slice(&sym);
+        idx
+    };
+
+    // 1. All defined functions in .text (SectionNumber = 1, Type = 0x20, EXTERNAL = 2)
+    for (i, name) in res.func_names.iter().enumerate() {
+        let idx = push_sym(
+            &mut syms,
+            &mut str_table,
+            &mut sym_count,
+            name,
+            res.metas[i].code_offset,
+            1,
+            0x20,
+            2,
+        );
+        sym_map.insert(name.as_str(), idx);
     }
+
+    // 2. Symbols referenced by CallExtern / GlobalAddr
+    let mut extern_sym_indices: Vec<u32> = Vec::with_capacity(res.extern_symbols.len());
+    for name in &res.extern_symbols {
+        if let Some(&existing) = sym_map.get(name.as_str()) {
+            extern_sym_indices.push(existing);
+        } else if let Some(&off) = rdata_offsets.get(name.as_str()) {
+            // Module-local .rdata symbol (SectionNumber = 2, STATIC = 3)
+            let idx = push_sym(&mut syms, &mut str_table, &mut sym_count, name, off, 2, 0, 3);
+            sym_map.insert(name.as_str(), idx);
+            extern_sym_indices.push(idx);
+        } else {
+            // Undefined external symbol (SectionNumber = 0, EXTERNAL = 2)
+            let idx = push_sym(&mut syms, &mut str_table, &mut sym_count, name, 0, 0, 0, 2);
+            sym_map.insert(name.as_str(), idx);
+            extern_sym_indices.push(idx);
+        }
+    }
+
     let st_len = str_table.len() as u32;
     str_table[0..4].copy_from_slice(&st_len.to_le_bytes());
+
+    // Build .text relocations (10 bytes each: IMAGE_RELOCATION)
+    let mut reloc_entries: Vec<(u32, u32, u16)> = Vec::with_capacity(res.relocs.len());
+    for r in &res.relocs {
+        if let Some(&sym_idx) = extern_sym_indices.get(r.symbol_idx as usize) {
+            // IMAGE_REL_AMD64_REL32 (0x0004) handles both CallRel32 and RipRel32
+            reloc_entries.push((r.code_offset, sym_idx, 0x0004u16));
+        }
+    }
+    let reloc_ovfl = reloc_entries.len() > 0xFFFF;
+    let total_reloc_records = if reloc_ovfl {
+        reloc_entries.len() + 1
+    } else {
+        reloc_entries.len()
+    };
+    let reloc_bytes_len = (total_reloc_records * 10) as u32;
+
+    let text_len = res.code.len() as u32;
+    let rdata_len = rdata_buf.len() as u32;
+    let header_size = 20u32;
+    let sec_hdr_size = 40u32 * (num_sections as u32);
+    let text_raw_ptr = header_size + sec_hdr_size;
+    let text_reloc_ptr = if reloc_entries.is_empty() {
+        0u32
+    } else {
+        text_raw_ptr + text_len
+    };
+    let after_text_and_relocs = text_raw_ptr + text_len + reloc_bytes_len;
+    let rdata_raw_ptr = if has_rdata && rdata_len > 0 {
+        (after_text_and_relocs + 15) & !15
+    } else {
+        0u32
+    };
+    let sym_table_ptr = if has_rdata && rdata_len > 0 {
+        rdata_raw_ptr + rdata_len
+    } else {
+        after_text_and_relocs
+    };
+
+    let mut text_chars: u32 = 0x6050_0020; // CNT_CODE | ALIGN_16 | MEM_EXEC | MEM_READ
+    let text_num_relocs: u16 = if reloc_ovfl {
+        text_chars |= 0x0100_0000; // IMAGE_SCN_LNK_NRELOC_OVFL
+        0xFFFF
+    } else {
+        reloc_entries.len() as u16
+    };
+
+    // .rdata characteristics: CNT_INITIALIZED_DATA | MEM_READ | ALIGN_N
+    let rdata_align_flag: u32 = if rdata_max_align <= 16 {
+        0x0050_0000 // ALIGN_16BYTES
+    } else if rdata_max_align <= 32 {
+        0x0060_0000 // ALIGN_32BYTES
+    } else if rdata_max_align <= 64 {
+        0x0070_0000 // ALIGN_64BYTES
+    } else {
+        0x0080_0000 // ALIGN_128BYTES
+    };
+    let rdata_chars: u32 = 0x4000_0040 | rdata_align_flag; // 0x4050_0040 for <= 16B align
 
     let mut out = Vec::with_capacity((sym_table_ptr as usize) + syms.len() + str_table.len());
     // COFF File Header (20 bytes)
     out.extend_from_slice(&0x8664u16.to_le_bytes()); // Machine = AMD64
-    out.extend_from_slice(&1u16.to_le_bytes()); // NumberOfSections = 1
+    out.extend_from_slice(&num_sections.to_le_bytes()); // NumberOfSections
     out.extend_from_slice(&0u32.to_le_bytes()); // TimeDateStamp
     out.extend_from_slice(&sym_table_ptr.to_le_bytes());
     out.extend_from_slice(&sym_count.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes()); // SizeOfOptionalHeader
     out.extend_from_slice(&0u16.to_le_bytes()); // Characteristics
-    // Section Header ".text" (40 bytes)
+
+    // Section 1 Header: ".text" (40 bytes)
     out.extend_from_slice(b".text\0\0\0");
     out.extend_from_slice(&0u32.to_le_bytes()); // VirtualSize
     out.extend_from_slice(&0u32.to_le_bytes()); // VirtualAddress
     out.extend_from_slice(&text_len.to_le_bytes()); // SizeOfRawData
-    out.extend_from_slice(&raw_data_ptr.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes()); // PointerToRelocations
+    out.extend_from_slice(&text_raw_ptr.to_le_bytes());
+    out.extend_from_slice(&text_reloc_ptr.to_le_bytes()); // PointerToRelocations
     out.extend_from_slice(&0u32.to_le_bytes()); // PointerToLinenumbers
-    out.extend_from_slice(&0u16.to_le_bytes()); // NumberOfRelocations
+    out.extend_from_slice(&text_num_relocs.to_le_bytes()); // NumberOfRelocations
     out.extend_from_slice(&0u16.to_le_bytes()); // NumberOfLinenumbers
-    out.extend_from_slice(&0x6050_0020u32.to_le_bytes()); // CNT_CODE | ALIGN_16 | MEM_EXEC | MEM_READ
-    // Raw .text + symbols + string table
+    out.extend_from_slice(&text_chars.to_le_bytes());
+
+    // Section 2 Header (optional): ".rdata" (40 bytes)
+    if has_rdata {
+        out.extend_from_slice(b".rdata\0\0");
+        out.extend_from_slice(&0u32.to_le_bytes()); // VirtualSize
+        out.extend_from_slice(&0u32.to_le_bytes()); // VirtualAddress
+        out.extend_from_slice(&rdata_len.to_le_bytes()); // SizeOfRawData
+        out.extend_from_slice(&rdata_raw_ptr.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // PointerToRelocations
+        out.extend_from_slice(&0u32.to_le_bytes()); // PointerToLinenumbers
+        out.extend_from_slice(&0u16.to_le_bytes()); // NumberOfRelocations
+        out.extend_from_slice(&0u16.to_le_bytes()); // NumberOfLinenumbers
+        out.extend_from_slice(&rdata_chars.to_le_bytes());
+    }
+
+    // Raw .text payload
     out.extend_from_slice(&res.code);
+
+    // .text relocations
+    if reloc_ovfl {
+        let ovfl_count = (reloc_entries.len() + 1) as u32;
+        out.extend_from_slice(&ovfl_count.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+    }
+    for (vaddr, sym_idx, rtype) in reloc_entries {
+        out.extend_from_slice(&vaddr.to_le_bytes());
+        out.extend_from_slice(&sym_idx.to_le_bytes());
+        out.extend_from_slice(&rtype.to_le_bytes());
+    }
+
+    // Raw .rdata payload (padded to rdata_raw_ptr)
+    if has_rdata && rdata_len > 0 {
+        while (out.len() as u32) < rdata_raw_ptr {
+            out.push(0);
+        }
+        out.extend_from_slice(&rdata_buf);
+    }
+
+    // Symbol table + string table
     out.extend_from_slice(&syms);
     out.extend_from_slice(&str_table);
     out
 }
 
-/// Write a valid Linux x86-64 ELF64 `.o` relocatable object file containing
-/// `.text`, `.symtab`, `.strtab`, and `.shstrtab`.
+/// Write a valid relocatable Linux x86-64 ELF64 `.o` object file containing
+/// `.text`, optional `.rodata`, optional `.rela.text`, `.symtab`, `.strtab`,
+/// and `.shstrtab`.
 pub fn write_elf64_x86_64(res: &CodegenResult) -> Vec<u8> {
+    let has_rodata = !res.data_symbols.is_empty();
+
+    // Pack .rodata with per-symbol alignment
+    let mut rodata_buf: Vec<u8> = Vec::new();
+    let mut rodata_info: HashMap<&str, (u32, u64)> = HashMap::new(); // name -> (offset, size)
+    let mut rodata_align: u64 = 16;
+    if has_rodata {
+        for ds in &res.data_symbols {
+            let align = ds.align.max(1) as usize;
+            if (align as u64) > rodata_align {
+                rodata_align = align as u64;
+            }
+            let rem = rodata_buf.len() % align;
+            if rem != 0 {
+                rodata_buf.resize(rodata_buf.len() + (align - rem), 0);
+            }
+            let off = rodata_buf.len() as u32;
+            rodata_info.insert(ds.name.as_str(), (off, ds.bytes.len() as u64));
+            rodata_buf.extend_from_slice(&ds.bytes);
+        }
+    }
+
+    let has_rela = !res.relocs.is_empty();
+
+    // Assign section indices:
+    // [0] NULL, [1] .text, [optional .rodata], [optional .rela.text], .symtab, .strtab, .shstrtab
+    let mut next_shndx: u16 = 2;
+    let rodata_shndx: Option<u16> = if has_rodata {
+        let idx = next_shndx;
+        next_shndx += 1;
+        Some(idx)
+    } else {
+        None
+    };
+    let rela_shndx: Option<u16> = if has_rela {
+        let idx = next_shndx;
+        next_shndx += 1;
+        Some(idx)
+    } else {
+        None
+    };
+    let symtab_shndx = next_shndx;
+    let strtab_shndx = next_shndx + 1;
+    let shstrtab_shndx = next_shndx + 2;
+    let num_sections = shstrtab_shndx + 1;
+
     // Section header string table (.shstrtab)
     let mut shstrtab = vec![0u8];
     let sh_text_name = shstrtab.len() as u32;
     shstrtab.extend_from_slice(b".text\0");
+    let sh_rodata_name = if has_rodata {
+        let off = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".rodata\0");
+        off
+    } else {
+        0
+    };
+    let sh_rela_name = if has_rela {
+        let off = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".rela.text\0");
+        off
+    } else {
+        0
+    };
     let sh_symtab_name = shstrtab.len() as u32;
     shstrtab.extend_from_slice(b".symtab\0");
     let sh_strtab_name = shstrtab.len() as u32;
@@ -1611,31 +1914,156 @@ pub fn write_elf64_x86_64(res: &CodegenResult) -> Vec<u8> {
     shstrtab.extend_from_slice(b".shstrtab\0");
 
     // Symbol string table (.strtab) + Symbol table (.symtab)
+    // ELF64 invariant: ALL STB_LOCAL symbols MUST precede ALL STB_GLOBAL symbols,
+    // and .symtab sh_info = index of first STB_GLOBAL symbol.
     let mut strtab = vec![0u8];
-    let mut symtab = Vec::with_capacity((res.func_names.len() + 1) * 24);
-    // Symbol 0: STN_UNDEF (24 zero bytes)
+    let mut symtab = Vec::with_capacity((res.func_names.len() + res.extern_symbols.len() + 1) * 24);
+    let mut sym_count: u32 = 1; // Symbol 0 = STN_UNDEF
     symtab.extend_from_slice(&[0u8; 24]);
 
-    for (i, name) in res.func_names.iter().enumerate() {
+    let mut sym_map: HashMap<&str, u32> = HashMap::new();
+    let func_name_set: HashMap<&str, usize> = res
+        .func_names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i))
+        .collect();
+
+    let push_elf_sym = |symtab: &mut Vec<u8>,
+                        strtab: &mut Vec<u8>,
+                        sym_count: &mut u32,
+                        name: &str,
+                        st_info: u8,
+                        st_shndx: u16,
+                        st_value: u64,
+                        st_size: u64|
+     -> u32 {
+        let idx = *sym_count;
+        *sym_count += 1;
         let name_off = strtab.len() as u32;
         strtab.extend_from_slice(name.as_bytes());
         strtab.push(0);
-
-        let meta = res.metas[i];
         symtab.extend_from_slice(&name_off.to_le_bytes()); // st_name
-        symtab.push((1u8 << 4) | 2u8); // st_info: STB_GLOBAL | STT_FUNC
+        symtab.push(st_info);
         symtab.push(0u8); // st_other: STV_DEFAULT
-        symtab.extend_from_slice(&1u16.to_le_bytes()); // st_shndx: 1 (.text)
-        symtab.extend_from_slice(&(meta.code_offset as u64).to_le_bytes()); // st_value
-        symtab.extend_from_slice(&(meta.code_len as u64).to_le_bytes()); // st_size
+        symtab.extend_from_slice(&st_shndx.to_le_bytes());
+        symtab.extend_from_slice(&st_value.to_le_bytes());
+        symtab.extend_from_slice(&st_size.to_le_bytes());
+        idx
+    };
+
+    // 1. STB_LOCAL symbols: module-local .rodata symbols referenced by extern_symbols
+    if let Some(ro_idx) = rodata_shndx {
+        for name in &res.extern_symbols {
+            if !sym_map.contains_key(name.as_str())
+                && !func_name_set.contains_key(name.as_str())
+            {
+                if let Some(&(off, sz)) = rodata_info.get(name.as_str()) {
+                    // STB_LOCAL (0 << 4) | STT_OBJECT (1)
+                    let idx = push_elf_sym(
+                        &mut symtab,
+                        &mut strtab,
+                        &mut sym_count,
+                        name,
+                        1u8,
+                        ro_idx,
+                        off as u64,
+                        sz,
+                    );
+                    sym_map.insert(name.as_str(), idx);
+                }
+            }
+        }
+    }
+
+    let first_global_sym = sym_count;
+
+    // 2. STB_GLOBAL defined .text function symbols
+    for (i, name) in res.func_names.iter().enumerate() {
+        let meta = res.metas[i];
+        // STB_GLOBAL (1 << 4) | STT_FUNC (2)
+        let idx = push_elf_sym(
+            &mut symtab,
+            &mut strtab,
+            &mut sym_count,
+            name,
+            (1u8 << 4) | 2u8,
+            1u16,
+            meta.code_offset as u64,
+            meta.code_len as u64,
+        );
+        sym_map.insert(name.as_str(), idx);
+    }
+
+    // 3. STB_GLOBAL undefined external symbols
+    for name in &res.extern_symbols {
+        if !sym_map.contains_key(name.as_str()) {
+            // STB_GLOBAL (1 << 4) | STT_NOTYPE (0), SHN_UNDEF (0)
+            let idx = push_elf_sym(
+                &mut symtab,
+                &mut strtab,
+                &mut sym_count,
+                name,
+                1u8 << 4,
+                0u16,
+                0u64,
+                0u64,
+            );
+            sym_map.insert(name.as_str(), idx);
+        }
+    }
+
+    // Build .rela.text payload (24 bytes per Elf64_Rela)
+    let mut rela_buf: Vec<u8> = Vec::with_capacity(res.relocs.len() * 24);
+    if has_rela {
+        for r in &res.relocs {
+            if let Some(name) = res.extern_symbols.get(r.symbol_idx as usize) {
+                if let Some(&sym_idx) = sym_map.get(name.as_str()) {
+                    let r_type: u64 = if r.kind == RelocKind::CallRel32 as u32 {
+                        4 // R_X86_64_PLT32
+                    } else {
+                        2 // R_X86_64_PC32
+                    };
+                    let r_info: u64 = ((sym_idx as u64) << 32) | r_type;
+                    rela_buf.extend_from_slice(&(r.code_offset as u64).to_le_bytes()); // r_offset
+                    rela_buf.extend_from_slice(&r_info.to_le_bytes()); // r_info
+                    rela_buf.extend_from_slice(&(-4i64).to_le_bytes()); // r_addend
+                }
+            }
+        }
     }
 
     // Compute section file offsets
     let ehdr_size = 64u64;
     let text_off = ehdr_size; // 64 (16-byte aligned)
     let text_len = res.code.len() as u64;
+    let mut cursor = text_off + text_len;
 
-    let symtab_off = (text_off + text_len + 7) & !7;
+    let rodata_off = if has_rodata {
+        let a = rodata_align.max(1);
+        let rem = cursor % a;
+        if rem != 0 {
+            cursor += a - rem;
+        }
+        let off = cursor;
+        cursor += rodata_buf.len() as u64;
+        off
+    } else {
+        0
+    };
+    let rodata_len = rodata_buf.len() as u64;
+
+    let rela_off = if has_rela {
+        cursor = (cursor + 7) & !7;
+        let off = cursor;
+        cursor += rela_buf.len() as u64;
+        off
+    } else {
+        0
+    };
+    let rela_len = rela_buf.len() as u64;
+
+    let symtab_off = (cursor + 7) & !7;
     let symtab_len = symtab.len() as u64;
 
     let strtab_off = symtab_off + symtab_len;
@@ -1646,7 +2074,7 @@ pub fn write_elf64_x86_64(res: &CodegenResult) -> Vec<u8> {
 
     let shoff = (shstrtab_off + shstrtab_len + 7) & !7;
 
-    let mut out = Vec::with_capacity((shoff as usize) + 5 * 64);
+    let mut out = Vec::with_capacity((shoff as usize) + (num_sections as usize) * 64);
 
     // ELF64 Header (64 bytes)
     out.extend_from_slice(&[
@@ -1668,11 +2096,23 @@ pub fn write_elf64_x86_64(res: &CodegenResult) -> Vec<u8> {
     out.extend_from_slice(&0u16.to_le_bytes()); // e_phentsize
     out.extend_from_slice(&0u16.to_le_bytes()); // e_phnum
     out.extend_from_slice(&64u16.to_le_bytes()); // e_shentsize
-    out.extend_from_slice(&5u16.to_le_bytes()); // e_shnum
-    out.extend_from_slice(&4u16.to_le_bytes()); // e_shstrndx = 4 (.shstrtab)
+    out.extend_from_slice(&num_sections.to_le_bytes()); // e_shnum
+    out.extend_from_slice(&shstrtab_shndx.to_le_bytes()); // e_shstrndx
 
     // Section payloads
     out.extend_from_slice(&res.code);
+    if has_rodata {
+        while (out.len() as u64) < rodata_off {
+            out.push(0);
+        }
+        out.extend_from_slice(&rodata_buf);
+    }
+    if has_rela {
+        while (out.len() as u64) < rela_off {
+            out.push(0);
+        }
+        out.extend_from_slice(&rela_buf);
+    }
     while (out.len() as u64) < symtab_off {
         out.push(0);
     }
@@ -1710,11 +2150,53 @@ pub fn write_elf64_x86_64(res: &CodegenResult) -> Vec<u8> {
     push_shdr(&mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     // [1] .text (SHT_PROGBITS = 1, SHF_ALLOC | SHF_EXECINSTR = 6)
     push_shdr(&mut out, sh_text_name, 1, 0x6, text_off, text_len, 0, 0, 16, 0);
-    // [2] .symtab (SHT_SYMTAB = 2, link = 3 (.strtab), info = 1 (first global))
-    push_shdr(&mut out, sh_symtab_name, 2, 0, symtab_off, symtab_len, 3, 1, 8, 24);
-    // [3] .strtab (SHT_STRTAB = 3)
+    // [optional] .rodata (SHT_PROGBITS = 1, SHF_ALLOC = 2)
+    if has_rodata {
+        push_shdr(
+            &mut out,
+            sh_rodata_name,
+            1,
+            0x2,
+            rodata_off,
+            rodata_len,
+            0,
+            0,
+            rodata_align,
+            0,
+        );
+    }
+    // [optional] .rela.text (SHT_RELA = 4, SHF_INFO_LINK = 0x40, link = symtab, info = .text)
+    if has_rela {
+        let _ = rela_shndx;
+        push_shdr(
+            &mut out,
+            sh_rela_name,
+            4,
+            0x40,
+            rela_off,
+            rela_len,
+            symtab_shndx as u32,
+            1,
+            8,
+            24,
+        );
+    }
+    // .symtab (SHT_SYMTAB = 2, link = strtab, info = first_global_sym)
+    push_shdr(
+        &mut out,
+        sh_symtab_name,
+        2,
+        0,
+        symtab_off,
+        symtab_len,
+        strtab_shndx as u32,
+        first_global_sym,
+        8,
+        24,
+    );
+    // .strtab (SHT_STRTAB = 3)
     push_shdr(&mut out, sh_strtab_name, 3, 0, strtab_off, strtab_len, 0, 0, 1, 0);
-    // [4] .shstrtab (SHT_STRTAB = 3)
+    // .shstrtab (SHT_STRTAB = 3)
     push_shdr(&mut out, sh_shstrtab_name, 3, 0, shstrtab_off, shstrtab_len, 0, 0, 1, 0);
 
     out
@@ -2541,6 +3023,245 @@ mod tests {
             assert_eq!(jit_exec_i64(&res_win, "many_labels", &[37]).unwrap(), 37);
             assert_eq!(jit_exec_i64(&res_win, "many_labels", &[75]).unwrap(), 75);
             assert_eq!(jit_exec_i64(&res_win, "many_labels", &[100]).unwrap(), 75);
+        }
+    }
+
+    #[test]
+    fn coff_and_elf64_relocs_extern_call_rdata_and_indirect_call() {
+        use gpucxx_ir::DataSymbol;
+
+        // extern "C" int64_t wave5_entry(int64_t x, int64_t (*cb)(int64_t)) {
+        //     int64_t a = host_add_and_tag("gpucxx-wave5", x);
+        //     int64_t b = cb(a);
+        //     return b + 7;
+        // }
+        let mut m = IrModule::default();
+        m.extern_symbols.push(".str.wave5_tag".into()); // idx 0 -> .rdata/.rodata
+        m.extern_symbols.push("host_add_and_tag".into()); // idx 1 -> undefined external
+        m.data_symbols.push(DataSymbol {
+            name: ".str.wave5_tag".into(),
+            align: 16,
+            bytes: b"gpucxx-wave5\0".to_vec(),
+        });
+
+        let insts = vec![
+            IrInst::new(IrOp::Param, 0, 0, 0, 0),       // r0 = x
+            IrInst::new(IrOp::Param, 1, 0, 0, 1),       // r1 = cb (fn ptr)
+            IrInst::new(IrOp::GlobalAddr, 2, 0, 0, 0),  // r2 = &"gpucxx-wave5"
+            IrInst::new(IrOp::Arg, 0, 2, 0, 0),         // arg0 = tag ptr
+            IrInst::new(IrOp::Arg, 0, 0, 0, 1),         // arg1 = x
+            IrInst::new(IrOp::CallExtern, 3, 0, 0, 1),  // r3 = host_add_and_tag(r2, r0)
+            IrInst::new(IrOp::Copy, 4, 1, 0, 0),        // r4 = cb (tests copy-prop into CallIndirect)
+            IrInst::new(IrOp::Arg, 0, 3, 0, 0),         // arg0 = r3
+            IrInst::new(IrOp::CallIndirect, 5, 4, 0, 0),// r5 = cb(r3)
+            IrInst::new(IrOp::ConstI64, 6, 0, 0, 7),    // r6 = 7
+            IrInst::new(IrOp::Add, 7, 5, 6, 0),         // r7 = r5 + 7
+            IrInst::new(IrOp::Ret, 0, 7, 0, 0),         // return r7
+        ];
+        m.func_names.push("wave5_entry".into());
+        m.funcs.push(IrFuncHeader {
+            inst_offset: 0,
+            inst_count: insts.len() as u32,
+            reg_count: 8,
+            param_count: 2,
+        });
+        m.insts = insts;
+
+        // Optimizer must preserve GlobalAddr, CallExtern, and CallIndirect!
+        optimize_ir_module(&mut m);
+        assert_eq!(m.insts.iter().filter(|i| i.op == IrOp::GlobalAddr as u16).count(), 1);
+        assert_eq!(m.insts.iter().filter(|i| i.op == IrOp::CallExtern as u16).count(), 1);
+        assert_eq!(m.insts.iter().filter(|i| i.op == IrOp::CallIndirect as u16).count(), 1);
+
+        // --- 1. Validate Win64 COFF .obj ---
+        let res_win = codegen_module_cpu(&m, TargetAbi::Win64).unwrap();
+        assert_eq!(res_win.relocs.len(), 2);
+        assert_eq!(res_win.relocs[0].symbol_idx, 0);
+        assert_eq!(res_win.relocs[0].kind, RelocKind::RipRel32 as u32);
+        assert_eq!(res_win.relocs[1].symbol_idx, 1);
+        assert_eq!(res_win.relocs[1].kind, RelocKind::CallRel32 as u32);
+        // Verify exact machine code bytes around relocation sites
+        let g_off = res_win.relocs[0].code_offset as usize;
+        assert_eq!(&res_win.code[g_off - 3..g_off + 4], &[0x48, 0x8D, 0x05, 0, 0, 0, 0]);
+        let c_off = res_win.relocs[1].code_offset as usize;
+        assert_eq!(&res_win.code[c_off - 1..c_off + 4], &[0xE8, 0, 0, 0, 0]);
+        // Verify `call r10` (`41 FF D2`) is emitted
+        assert!(res_win.code.windows(3).any(|w| w == [0x41, 0xFF, 0xD2]));
+
+        let coff = write_coff_x64(&res_win);
+        assert_eq!(u16::from_le_bytes([coff[0], coff[1]]), 0x8664); // AMD64
+        assert_eq!(u16::from_le_bytes([coff[2], coff[3]]), 2); // .text + .rdata
+        let sym_ptr = u32::from_le_bytes(coff[8..12].try_into().unwrap()) as usize;
+        let sym_cnt = u32::from_le_bytes(coff[12..16].try_into().unwrap());
+        assert_eq!(sym_cnt, 3); // wave5_entry, .str.wave5_tag, host_add_and_tag
+        assert_eq!(&coff[20..25], b".text");
+        assert_eq!(&coff[60..66], b".rdata");
+        let text_reloc_ptr = u32::from_le_bytes(coff[44..48].try_into().unwrap()) as usize;
+        let text_nreloc = u16::from_le_bytes(coff[52..54].try_into().unwrap());
+        assert_eq!(text_nreloc, 2);
+        // Check both 10-byte COFF relocations have type IMAGE_REL_AMD64_REL32 (0x0004)
+        for ri in 0..2usize {
+            let base = text_reloc_ptr + ri * 10;
+            let vaddr = u32::from_le_bytes(coff[base..base + 4].try_into().unwrap());
+            let rsym = u32::from_le_bytes(coff[base + 4..base + 8].try_into().unwrap());
+            let rtype = u16::from_le_bytes(coff[base + 8..base + 10].try_into().unwrap());
+            assert_eq!(vaddr, res_win.relocs[ri].code_offset);
+            assert_eq!(rsym, (ri + 1) as u32);
+            assert_eq!(rtype, 0x0004);
+        }
+        // Check symbol table sections & storage classes
+        assert_eq!(i16::from_le_bytes(coff[sym_ptr + 12..sym_ptr + 14].try_into().unwrap()), 1); // wave5_entry in .text
+        assert_eq!(coff[sym_ptr + 16], 2); // EXTERNAL
+        assert_eq!(i16::from_le_bytes(coff[sym_ptr + 18 + 12..sym_ptr + 18 + 14].try_into().unwrap()), 2); // .str.wave5_tag in .rdata
+        assert_eq!(coff[sym_ptr + 18 + 16], 3); // STATIC
+        assert_eq!(i16::from_le_bytes(coff[sym_ptr + 36 + 12..sym_ptr + 36 + 14].try_into().unwrap()), 0); // host_add_and_tag UNDEF
+        assert_eq!(coff[sym_ptr + 36 + 16], 2); // EXTERNAL
+
+        // --- 2. Validate SysV ELF64 .o ---
+        let res_sysv = codegen_module_cpu(&m, TargetAbi::SysV).unwrap();
+        assert_eq!(res_sysv.relocs.len(), 2);
+        let elf = write_elf64_x86_64(&res_sysv);
+        assert_eq!(&elf[0..4], b"\x7FELF");
+        assert_eq!(u16::from_le_bytes([elf[16], elf[17]]), 1); // ET_REL
+        assert_eq!(u16::from_le_bytes([elf[18], elf[19]]), 62); // EM_X86_64
+        // Sections: [0] NULL, [1] .text, [2] .rodata, [3] .rela.text, [4] .symtab, [5] .strtab, [6] .shstrtab
+        assert_eq!(u16::from_le_bytes([elf[60], elf[61]]), 7);
+        assert_eq!(u16::from_le_bytes([elf[62], elf[63]]), 6);
+        let shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+        assert_eq!(elf.len(), shoff + 7 * 64);
+
+        let read_shdr = |idx: usize| -> (u32, u64, u64, u32, u32) {
+            let b = shoff + idx * 64;
+            let sh_type = u32::from_le_bytes(elf[b + 4..b + 8].try_into().unwrap());
+            let sh_offset = u64::from_le_bytes(elf[b + 24..b + 32].try_into().unwrap());
+            let sh_size = u64::from_le_bytes(elf[b + 32..b + 40].try_into().unwrap());
+            let sh_link = u32::from_le_bytes(elf[b + 40..b + 44].try_into().unwrap());
+            let sh_info = u32::from_le_bytes(elf[b + 44..b + 48].try_into().unwrap());
+            (sh_type, sh_offset, sh_size, sh_link, sh_info)
+        };
+        let (ro_type, ro_off, ro_sz, _, _) = read_shdr(2);
+        assert_eq!(ro_type, 1); // SHT_PROGBITS
+        assert_eq!(&elf[ro_off as usize..(ro_off + ro_sz) as usize], b"gpucxx-wave5\0");
+
+        let (rela_type, rela_off, rela_sz, rela_link, rela_info) = read_shdr(3);
+        assert_eq!(rela_type, 4); // SHT_RELA
+        assert_eq!(rela_sz, 48); // 2 * 24 bytes
+        assert_eq!(rela_link, 4); // .symtab
+        assert_eq!(rela_info, 1); // .text
+
+        let (sym_type, elf_sym_off, elf_sym_sz, sym_link, sym_first_global) = read_shdr(4);
+        assert_eq!(sym_type, 2); // SHT_SYMTAB
+        assert_eq!(elf_sym_sz, 4 * 24); // UNDEF + local .str + global wave5_entry + global host_add_and_tag
+        assert_eq!(sym_link, 5); // .strtab
+        assert_eq!(sym_first_global, 2); // [0]=UNDEF, [1]=local .str, [2]=wave5_entry, [3]=host_add_and_tag
+        // Verify local symbol binding (0) before first_global, global (1) at/after first_global
+        assert_eq!(elf[elf_sym_off as usize + 24 + 4] >> 4, 0); // STB_LOCAL
+        assert_eq!(elf[elf_sym_off as usize + 48 + 4] >> 4, 1); // STB_GLOBAL
+        assert_eq!(elf[elf_sym_off as usize + 72 + 4] >> 4, 1); // STB_GLOBAL
+
+        // Verify .rela.text entries
+        let r0_off = u64::from_le_bytes(elf[rela_off as usize..rela_off as usize + 8].try_into().unwrap());
+        let r0_info = u64::from_le_bytes(elf[rela_off as usize + 8..rela_off as usize + 16].try_into().unwrap());
+        let r0_add = i64::from_le_bytes(elf[rela_off as usize + 16..rela_off as usize + 24].try_into().unwrap());
+        assert_eq!(r0_off, res_sysv.relocs[0].code_offset as u64);
+        assert_eq!(r0_info >> 32, 1); // .str.wave5_tag
+        assert_eq!(r0_info & 0xFFFF_FFFF, 2); // R_X86_64_PC32
+        assert_eq!(r0_add, -4);
+
+        let r1_off = u64::from_le_bytes(elf[rela_off as usize + 24..rela_off as usize + 32].try_into().unwrap());
+        let r1_info = u64::from_le_bytes(elf[rela_off as usize + 32..rela_off as usize + 40].try_into().unwrap());
+        let r1_add = i64::from_le_bytes(elf[rela_off as usize + 40..rela_off as usize + 48].try_into().unwrap());
+        assert_eq!(r1_off, res_sysv.relocs[1].code_offset as u64);
+        assert_eq!(r1_info >> 32, 3); // host_add_and_tag
+        assert_eq!(r1_info & 0xFFFF_FFFF, 4); // R_X86_64_PLT32
+        assert_eq!(r1_add, -4);
+
+        // --- 3. Real Link-and-Execute test with clang++ on Windows ---
+        #[cfg(windows)]
+        {
+            use std::path::Path;
+            use std::process::Command;
+            let clang_candidates = [
+                "clang++",
+                r"C:\Program Files\LLVM\bin\clang++.exe",
+                r"O:\BuildTools\VS2022\VC\Tools\Llvm\x64\bin\clang++.exe",
+            ];
+            let clang_bin = clang_candidates.iter().copied().find(|&cand| {
+                (cand == "clang++" || Path::new(cand).is_file())
+                    && Command::new(cand)
+                        .arg("--version")
+                        .output()
+                        .map(|o| o.status.success())
+                        .unwrap_or(false)
+            });
+            if let Some(clang) = clang_bin {
+                let tmp = std::env::temp_dir().join(format!(
+                    "gpucxx_wave5_link_{}",
+                    std::process::id()
+                ));
+                let _ = std::fs::create_dir_all(&tmp);
+                let obj_path = tmp.join("wave5_mod.obj");
+                let cpp_path = tmp.join("main.cpp");
+                let exe_path = tmp.join("wave5_test.exe");
+
+                std::fs::write(&obj_path, &coff).expect("write wave5_mod.obj");
+                let main_cpp = r#"
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+extern "C" int64_t host_add_and_tag(const char* tag, int64_t x) {
+    int64_t len = static_cast<int64_t>(std::strlen(tag));
+    std::printf("TAG=%s LEN=%lld X=%lld\n", tag, (long long)len, (long long)x);
+    return x * 10 + len;
+}
+
+extern "C" int64_t triple_cb(int64_t v) {
+    return v * 3;
+}
+
+extern "C" int64_t wave5_entry(int64_t x, int64_t (*cb)(int64_t));
+
+int main() {
+    int64_t out = wave5_entry(5, &triple_cb);
+    std::printf("RES=%lld\n", (long long)out);
+    // host_add_and_tag("gpucxx-wave5", 5) = 5*10 + 12 = 62
+    // triple_cb(62) = 186; + 7 = 193
+    return (out == 193) ? 0 : 1;
+}
+"#;
+                std::fs::write(&cpp_path, main_cpp).expect("write main.cpp");
+
+                let link_out = Command::new(clang)
+                    .arg("-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH")
+                    .arg(&cpp_path)
+                    .arg(&obj_path)
+                    .arg("-o")
+                    .arg(&exe_path)
+                    .output()
+                    .expect("failed to invoke clang++");
+                assert!(
+                    link_out.status.success(),
+                    "clang++ ({clang}) link failed:\nstdout: {}\nstderr: {}",
+                    String::from_utf8_lossy(&link_out.stdout),
+                    String::from_utf8_lossy(&link_out.stderr)
+                );
+
+                let run_out = Command::new(&exe_path)
+                    .output()
+                    .expect("failed to execute linked wave5_test.exe");
+                let stdout = String::from_utf8_lossy(&run_out.stdout);
+                let stderr = String::from_utf8_lossy(&run_out.stderr);
+                let _ = std::fs::remove_dir_all(&tmp);
+
+                assert!(
+                    run_out.status.success(),
+                    "wave5_test.exe failed (code={:?})\nstdout: {stdout}\nstderr: {stderr}",
+                    run_out.status.code()
+                );
+                let norm = stdout.replace("\r\n", "\n");
+                assert_eq!(norm, "TAG=gpucxx-wave5 LEN=12 X=5\nRES=193\n");
+            }
         }
     }
 }

@@ -5,7 +5,9 @@
 mod unix_loader;
 
 use core::ffi::{c_char, c_int, c_uint, c_void};
-use gpucxx_ir::{CodegenFuncMeta, CodegenResult, IrFuncHeader, IrInst, IrModule, IrOp, TargetAbi};
+use gpucxx_ir::{
+    CodeReloc, CodegenFuncMeta, CodegenResult, IrFuncHeader, IrInst, IrModule, IrOp, TargetAbi,
+};
 use std::ffi::CString;
 use std::path::Path;
 use std::sync::Mutex;
@@ -659,6 +661,9 @@ impl GpuCompilerContext {
                 func_names: Vec::new(),
                 metas: Vec::new(),
                 code: Vec::new(),
+                extern_symbols: module.extern_symbols.clone(),
+                data_symbols: module.data_symbols.clone(),
+                relocs: Vec::new(),
             });
         }
         let max_insts = module
@@ -675,29 +680,30 @@ impl GpuCompilerContext {
             .unwrap_or(0);
         let stride = ((max_insts * 36 + 128 + 15) & !15) as u32;
         let mut use_small_kernel = max_reg_count <= 64 && stride <= u16::MAX as u32;
-        if use_small_kernel {
-            for f in &module.funcs {
-                let start = f.inst_offset as usize;
-                let end = start
-                    .saturating_add(f.inst_count as usize)
-                    .min(module.insts.len());
-                let mut branches = 0usize;
-                for inst in &module.insts[start..end] {
+        let mut fn_reloc_offsets = Vec::with_capacity(nf);
+        let mut total_relocs: usize = 0;
+        for f in &module.funcs {
+            fn_reloc_offsets.push(total_relocs as u32);
+            let start = f.inst_offset as usize;
+            let end = start
+                .saturating_add(f.inst_count as usize)
+                .min(module.insts.len());
+            let mut branches = 0usize;
+            for inst in &module.insts[start..end] {
+                if inst.op == IrOp::CallExtern as u16 || inst.op == IrOp::GlobalAddr as u16 {
+                    total_relocs += 1;
+                }
+                if use_small_kernel {
                     if inst.op == IrOp::Label as u16 {
                         if inst.imm < 0 || inst.imm >= 64 {
                             use_small_kernel = false;
-                            break;
                         }
                     } else if inst.op == IrOp::Jmp as u16 || inst.op == IrOp::BrIfZero as u16 {
                         branches += 1;
                         if inst.imm < 0 || inst.imm >= 64 || branches > 128 {
                             use_small_kernel = false;
-                            break;
                         }
                     }
-                }
-                if !use_small_kernel {
-                    break;
                 }
             }
         }
@@ -705,12 +711,21 @@ impl GpuCompilerContext {
         let funcs_bytes = nf * core::mem::size_of::<IrFuncHeader>();
         let insts_bytes = module.insts.len().max(1) * core::mem::size_of::<IrInst>();
         let metas_bytes = nf * core::mem::size_of::<CodegenFuncMeta>();
+        let reloc_offsets_bytes = if total_relocs > 0 {
+            nf * core::mem::size_of::<u32>()
+        } else {
+            0
+        };
+        let relocs_bytes = total_relocs * core::mem::size_of::<CodeReloc>();
 
-        // Single contiguous device buffer: [funcs | insts | code | metas] (16-byte aligned)
+        // Single contiguous device buffer:
+        // [funcs | insts | code | metas | opt_fn_reloc_offsets | opt_relocs] (16-byte aligned)
         let off_insts = (funcs_bytes + 15) & !15;
         let off_code = (off_insts + insts_bytes + 15) & !15;
         let off_meta = (off_code + code_bytes + 15) & !15;
-        let total_bytes = off_meta + metas_bytes;
+        let off_reloc_offsets = (off_meta + metas_bytes + 15) & !15;
+        let off_relocs = (off_reloc_offsets + reloc_offsets_bytes + 15) & !15;
+        let total_bytes = off_relocs + relocs_bytes;
 
         unsafe {
             let mut d_buf: CuDevicePtr = 0;
@@ -723,6 +738,16 @@ impl GpuCompilerContext {
             let mut d_insts = d_buf + off_insts as u64;
             let mut d_code = d_buf + off_code as u64;
             let mut d_meta = d_buf + off_meta as u64;
+            let mut d_reloc_offsets: CuDevicePtr = if total_relocs > 0 {
+                d_buf + off_reloc_offsets as u64
+            } else {
+                0
+            };
+            let mut d_relocs: CuDevicePtr = if total_relocs > 0 {
+                d_buf + off_relocs as u64
+            } else {
+                0
+            };
 
             let res = (|| -> Result<CodegenResult, String> {
                 let rc = (self.api.cu_memcpy_htod)(
@@ -743,6 +768,16 @@ impl GpuCompilerContext {
                         return Err(format!("cuMemcpyHtoD(insts) failed rc={rc}"));
                     }
                 }
+                if total_relocs > 0 {
+                    let rc = (self.api.cu_memcpy_htod)(
+                        d_reloc_offsets,
+                        fn_reloc_offsets.as_ptr() as *const c_void,
+                        reloc_offsets_bytes,
+                    );
+                    if rc != 0 {
+                        return Err(format!("cuMemcpyHtoD(fn_reloc_offsets) failed rc={rc}"));
+                    }
+                }
 
                 let mut nf_u32 = nf as u32;
                 let mut abi_u32 = abi as u32;
@@ -754,7 +789,7 @@ impl GpuCompilerContext {
                 } else {
                     self.k_ir_x86
                 };
-                let mut params: [*mut c_void; 7] = [
+                let mut params: [*mut c_void; 9] = [
                     &mut d_funcs as *mut _ as *mut c_void,
                     &mut d_insts as *mut _ as *mut c_void,
                     &mut nf_u32 as *mut _ as *mut c_void,
@@ -762,6 +797,8 @@ impl GpuCompilerContext {
                     &mut stride_u32 as *mut _ as *mut c_void,
                     &mut d_code as *mut _ as *mut c_void,
                     &mut d_meta as *mut _ as *mut c_void,
+                    &mut d_reloc_offsets as *mut _ as *mut c_void,
+                    &mut d_relocs as *mut _ as *mut c_void,
                 ];
                 let rc = (self.api.cu_launch_kernel)(
                     kernel,
@@ -816,11 +853,34 @@ impl GpuCompilerContext {
                     return Err(format!("cuMemcpyDtoH(metas) failed rc={rc}"));
                 }
 
+                let mut relocs = Vec::new();
+                if total_relocs > 0 {
+                    relocs.resize(
+                        total_relocs,
+                        CodeReloc {
+                            code_offset: 0,
+                            symbol_idx: 0,
+                            kind: 0,
+                        },
+                    );
+                    let rc = (self.api.cu_memcpy_dtoh)(
+                        relocs.as_mut_ptr() as *mut c_void,
+                        d_relocs,
+                        relocs_bytes,
+                    );
+                    if rc != 0 {
+                        return Err(format!("cuMemcpyDtoH(relocs) failed rc={rc}"));
+                    }
+                }
+
                 Ok(CodegenResult {
                     abi,
                     func_names: module.func_names.clone(),
                     metas,
                     code,
+                    extern_symbols: module.extern_symbols.clone(),
+                    data_symbols: module.data_symbols.clone(),
+                    relocs,
                 })
             })();
 
@@ -1205,6 +1265,9 @@ impl GpuCompilerContext {
                     func_names: Vec::new(),
                     metas: Vec::new(),
                     code: Vec::new(),
+                    extern_symbols: Vec::new(),
+                    data_symbols: Vec::new(),
+                    relocs: Vec::new(),
                 },
                 0.0,
                 0.0,
@@ -1652,7 +1715,9 @@ impl GpuCompilerContext {
                     // 3. Back-to-back VRAM x86-64 codegen on Stream 0
                     let mut abi_u32 = abi as u32;
                     let mut stride_u32 = code_stride;
-                    let mut p_cg: [*mut c_void; 7] = [
+                    let mut d_null_reloc_offsets: CuDevicePtr = 0;
+                    let mut d_null_relocs: CuDevicePtr = 0;
+                    let mut p_cg: [*mut c_void; 9] = [
                         &mut d_funcs as *mut _ as *mut c_void,
                         &mut d_insts as *mut _ as *mut c_void,
                         &mut nf_u32 as *mut _ as *mut c_void,
@@ -1660,6 +1725,8 @@ impl GpuCompilerContext {
                         &mut stride_u32 as *mut _ as *mut c_void,
                         &mut d_code as *mut _ as *mut c_void,
                         &mut d_meta as *mut _ as *mut c_void,
+                        &mut d_null_reloc_offsets as *mut _ as *mut c_void,
+                        &mut d_null_relocs as *mut _ as *mut c_void,
                     ];
                     let rc = (self.api.cu_launch_kernel)(
                         self.k_ir_x86_small,
@@ -1860,6 +1927,9 @@ impl GpuCompilerContext {
                             func_names,
                             metas,
                             code,
+                            extern_symbols: Vec::new(),
+                            data_symbols: Vec::new(),
+                            relocs: Vec::new(),
                         },
                         lex_ms,
                         0.0,
@@ -2255,6 +2325,115 @@ mod tests {
             .codegen_module_gpu(&m_lbl, TargetAbi::Win64)
             .expect("codegen_module_gpu (90 labels / 150 branches) failed");
         assert_eq!(jit_eval_i64(&res_lbl, 0, 42, 0), 42);
+    }
+
+    #[test]
+    fn gpu_codegen_relocs_extern_call_global_addr_and_indirect_call() {
+        use gpucxx_ir::{DataSymbol, RelocKind};
+        let Some(ctx) = try_open_ctx() else {
+            return;
+        };
+
+        // 1. Small kernel (<= 64 vregs): GlobalAddr + CallExtern + CallIndirect
+        let mut m = IrModule::default();
+        m.extern_symbols.push(".str.gpu_wave5".into());
+        m.extern_symbols.push("ext_fn".into());
+        m.data_symbols.push(DataSymbol {
+            name: ".str.gpu_wave5".into(),
+            align: 16,
+            bytes: b"gpu\0".to_vec(),
+        });
+
+        let f0 = vec![
+            IrInst::new(IrOp::Param, 0, 0, 0, 0),
+            IrInst::new(IrOp::Param, 1, 0, 0, 1),
+            IrInst::new(IrOp::GlobalAddr, 2, 0, 0, 0),
+            IrInst::new(IrOp::Arg, 0, 2, 0, 0),
+            IrInst::new(IrOp::Arg, 0, 0, 0, 1),
+            IrInst::new(IrOp::CallExtern, 3, 0, 0, 1),
+            IrInst::new(IrOp::Arg, 0, 3, 0, 0),
+            IrInst::new(IrOp::CallIndirect, 4, 1, 0, 0),
+            IrInst::new(IrOp::Ret, 0, 4, 0, 0),
+        ];
+        // f1: pure CallIndirect callable via JIT
+        let f1 = vec![
+            IrInst::new(IrOp::Param, 0, 0, 0, 0),       // r0 = x
+            IrInst::new(IrOp::Param, 1, 0, 0, 1),       // r1 = cb(x)
+            IrInst::new(IrOp::Arg, 0, 0, 0, 0),
+            IrInst::new(IrOp::CallIndirect, 2, 1, 0, 0),
+            IrInst::new(IrOp::ConstI64, 3, 0, 0, 5),
+            IrInst::new(IrOp::Add, 4, 2, 3, 0),
+            IrInst::new(IrOp::Ret, 0, 4, 0, 0),
+        ];
+
+        m.func_names.push("reloc_fn".into());
+        m.funcs.push(IrFuncHeader {
+            inst_offset: 0,
+            inst_count: f0.len() as u32,
+            reg_count: 5,
+            param_count: 2,
+        });
+        let off1 = f0.len() as u32;
+        m.func_names.push("indirect_jit_fn".into());
+        m.funcs.push(IrFuncHeader {
+            inst_offset: off1,
+            inst_count: f1.len() as u32,
+            reg_count: 5,
+            param_count: 2,
+        });
+        m.insts.extend(f0);
+        m.insts.extend(f1);
+
+        let res = ctx
+            .codegen_module_gpu(&m, TargetAbi::Win64)
+            .expect("codegen_module_gpu (relocs + indirect) failed");
+        assert_eq!(res.metas[0].status, 0);
+        assert_eq!(res.metas[1].status, 0);
+        assert_eq!(res.relocs.len(), 2);
+        assert_eq!(res.relocs[0].symbol_idx, 0);
+        assert_eq!(res.relocs[0].kind, RelocKind::RipRel32 as u32);
+        assert_eq!(res.relocs[1].symbol_idx, 1);
+        assert_eq!(res.relocs[1].kind, RelocKind::CallRel32 as u32);
+        let g_off = res.relocs[0].code_offset as usize;
+        assert_eq!(&res.code[g_off - 3..g_off + 4], &[0x48, 0x8D, 0x05, 0, 0, 0, 0]);
+        let c_off = res.relocs[1].code_offset as usize;
+        assert_eq!(&res.code[c_off - 1..c_off + 4], &[0xE8, 0, 0, 0, 0]);
+
+        extern "C" fn rust_cb(v: i64) -> i64 {
+            v * 7 + 1
+        }
+        // rust_cb(10) + 5 = 71 + 5 = 76
+        assert_eq!(
+            jit_eval_i64(&res, 1, 10, rust_cb as *const () as usize as i64),
+            76
+        );
+
+        // 2. General kernel (> 64 vregs): verify CallExtern & GlobalAddr reloc recording
+        let mut m_big = IrModule::default();
+        m_big.extern_symbols.push("big_sym".into());
+        let mut big_insts = vec![IrInst::new(IrOp::GlobalAddr, 0, 0, 0, 0)];
+        for r in 1u16..70u16 {
+            big_insts.push(IrInst::new(IrOp::ConstI64, r, 0, 0, 1));
+            big_insts.push(IrInst::new(IrOp::Add, 0, 0, r, 0));
+        }
+        big_insts.push(IrInst::new(IrOp::CallExtern, 70, 0, 0, 0));
+        big_insts.push(IrInst::new(IrOp::Ret, 0, 70, 0, 0));
+        m_big.func_names.push("big_reloc".into());
+        m_big.funcs.push(IrFuncHeader {
+            inst_offset: 0,
+            inst_count: big_insts.len() as u32,
+            reg_count: 71,
+            param_count: 0,
+        });
+        m_big.insts = big_insts;
+
+        let res_big = ctx
+            .codegen_module_gpu(&m_big, TargetAbi::Win64)
+            .expect("codegen_module_gpu (big relocs) failed");
+        assert_eq!(res_big.metas[0].status, 0);
+        assert_eq!(res_big.relocs.len(), 2);
+        assert_eq!(res_big.relocs[0].kind, RelocKind::RipRel32 as u32);
+        assert_eq!(res_big.relocs[1].kind, RelocKind::CallRel32 as u32);
     }
 
     #[test]
