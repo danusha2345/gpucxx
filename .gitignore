@@ -1,0 +1,13 @@
+/target
+**/*.obj
+**/*.o
+**/*.exe
+**/*.pdb
+**/*.ll
+**/*.bc
+**/*.tmp
+*.tar
+*.zip
+*.bundle
+.DS_Store
+Thumbs.db
