@@ -21,7 +21,7 @@
   <rect x="0" y="0" width="920" height="500" rx="14" fill="url(#bg)" stroke="#30363d" stroke-width="1.5"/>
 
   <!-- Header -->
-  <text x="24" y="34" class="title">gpucxx — Live GPU vs CPU Benchmarks (sm_75..sm_120, 0 B spills)</text>
+  <text x="24" y="34" class="title">gpucxx v0.5.0 — CUDA C++ Compiler (89.3% Real C++ · 2× RTX 3090)</text>
   <text x="24" y="54" class="sub">GPU Stand: AMD EPYC 9J15 (32C/64T) + 2× NVIDIA GeForce RTX 3090 (48 GB) · Host C++ Compilers: Ryzen 9 7950X (16C/32T)</text>
 
   <!-- Legend -->
@@ -139,8 +139,8 @@
 
   <!-- BOTTOM PANEL: Head-to-Head vs clang++ 23 & g++ 14 (5,000 C++ funcs / 40,002 LOC) -->
   <line x1="24" y1="318" x2="896" y2="318" stroke="#30363d" stroke-width="1"/>
-  <text x="24" y="342" class="sec">Head-to-Head Compile Time (5,000 C++ Funcs / 40,002 LOC): Ryzen 9 7950X vs 1× RTX 3090 (3.26 ms)</text>
-  <text x="896" y="342" text-anchor="end" class="muted">100% VRAM E2E · 100K funcs = 23.04 ms on 2× RTX 3090 (34.7 MLOC/s)</text>
+  <text x="24" y="342" class="sec">Head-to-Head (5K C++ Funcs): Ryzen 9 7950X vs 1× RTX 3090</text>
+  <text x="896" y="342" text-anchor="end" class="muted">100K E2E: 23.04 ms on 2× RTX 3090 (34.7 MLOC/s)</text>
 
   <!-- 4 paired rows, max=4100ms -> w=540px -->
   <!-- g++ -O3: 4048.64 vs 3.26 -->
