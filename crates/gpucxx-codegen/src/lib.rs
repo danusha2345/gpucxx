@@ -1724,7 +1724,7 @@ pub fn codegen_module_cpu(module: &IrModule, abi: TargetAbi) -> Result<CodegenRe
         let start = code.len() as u32;
         let slice = &module.insts[f.inst_offset as usize..(f.inst_offset + f.inst_count) as usize];
         let (bytes, relocs, code_relocs) = if abi == TargetAbi::ArmThumb2M {
-            codegen_func_thumb2(slice, f.reg_count, f.param_count, func_idx)?
+            codegen_func_thumb2(slice, f.reg_count, f.param_count, func_idx, module.funcs.len())?
         } else {
             emit_function_x86_64_full(f, slice, abi)?
         };
@@ -1760,7 +1760,7 @@ pub fn codegen_module_cpu(module: &IrModule, abi: TargetAbi) -> Result<CodegenRe
         let patch_pos = r.patch_offset as usize;
         let rel = (target_off - (patch_pos as i64 + 4)) as i32;
         if abi == TargetAbi::ArmThumb2M {
-            let (hw1, hw2) = encode_thumb2_bl(rel);
+            let (hw1, hw2) = encode_thumb2_bl_checked(rel)?;
             code[patch_pos..patch_pos + 2].copy_from_slice(&hw1.to_le_bytes());
             code[patch_pos + 2..patch_pos + 4].copy_from_slice(&hw2.to_le_bytes());
         } else {
@@ -1980,6 +1980,36 @@ pub fn encode_thumb2_bcond_w(cond: u8, offset: i32) -> (u16, u16) {
     (hw1, hw2)
 }
 
+/// Checked 32-bit Thumb-2 unconditional branch `b.w rel24` (B T4):
+/// validates halfword alignment and signed 25-bit range `[-16777216, 16777214]`.
+#[inline]
+pub fn encode_thumb2_b_w_checked(offset: i32) -> Result<(u16, u16), String> {
+    if (offset & 1) != 0 || !(-16_777_216..=16_777_214).contains(&offset) {
+        return Err(format!("Thumb-2 b.w offset {offset} out of range or misaligned"));
+    }
+    Ok(encode_thumb2_b_w(offset))
+}
+
+/// Checked 32-bit Thumb-2 branch-with-link `bl rel24` (BL T1):
+/// validates halfword alignment and signed 25-bit range `[-16777216, 16777214]`.
+#[inline]
+pub fn encode_thumb2_bl_checked(offset: i32) -> Result<(u16, u16), String> {
+    if (offset & 1) != 0 || !(-16_777_216..=16_777_214).contains(&offset) {
+        return Err(format!("Thumb-2 bl offset {offset} out of range or misaligned"));
+    }
+    Ok(encode_thumb2_bl(offset))
+}
+
+/// Checked 32-bit Thumb-2 conditional branch `b<cond>.w rel20` (B T3):
+/// validates halfword alignment and signed 21-bit range `[-1048576, 1048574]`.
+#[inline]
+pub fn encode_thumb2_bcond_w_checked(cond: u8, offset: i32) -> Result<(u16, u16), String> {
+    if (offset & 1) != 0 || !(-1_048_576..=1_048_574).contains(&offset) {
+        return Err(format!("Thumb-2 bcond.w offset {offset} out of range or misaligned"));
+    }
+    Ok(encode_thumb2_bcond_w(cond, offset))
+}
+
 /// Emit valid 32-bit little-endian ARMv7E-M Thumb-2 (+ FPv4-SP) machine code for a single
 /// flat IR function, matching `k_ir_to_thumb2` in `cuda/gpucxx_kernels.cu` byte-for-byte.
 ///
@@ -1994,6 +2024,7 @@ pub fn codegen_func_thumb2(
     reg_count: u32,
     param_count: u32,
     _func_idx: usize,
+    num_funcs: usize,
 ) -> Result<(Vec<u8>, Vec<CallReloc>, Vec<CodeReloc>), String> {
     const T2_REG_POOL: [u8; 7] = [4, 5, 6, 8, 9, 10, 11];
 
@@ -2457,7 +2488,7 @@ pub fn codegen_func_thumb2(
                 }
                 let p = inst.imm as u32;
                 if p < 4 {
-                    if need_param_save {
+                    if need_param_save && param_count > 0 {
                         let rd = dst_reg(inst.dst, 0);
                         t2_ldr_off(&mut out, rd, 13, param_save_base + p * 4);
                         finish_dst(&mut out, inst.dst, rd);
@@ -2486,6 +2517,12 @@ pub fn codegen_func_thumb2(
             }
             26 => {
                 // Call (intra-module direct bl 0 with R_ARM_THM_CALL reloc for --gc-sections)
+                if inst.imm < 0 || (inst.imm as u64) >= (num_funcs as u64) {
+                    return Err(format!(
+                        "Thumb-2 Call target {} out of bounds (num_funcs={num_funcs})",
+                        inst.imm
+                    ));
+                }
                 let patch = out.len() as u32;
                 t2_emit_w(&mut out, 0xF7FF, 0xFFFE); // bl placeholder (-4 addend)
                 code_relocs.push(CodeReloc {
@@ -2640,9 +2677,11 @@ pub fn codegen_func_thumb2(
             }
             44 => {
                 // AtomicRmw: dmb sy; ldrex/op/strex loop; dmb sy
+                // 32-bit ARMv7E-M only supports 1-byte (ldrexb/strexb) and 4-byte (ldrex/strex)
+                // single-register exclusives; reject width == 8 instead of silently truncating.
                 let width = (inst.imm & 0xFF) as u8;
                 let subop = ((inst.imm >> 8) & 0xFF) as u8;
-                if !(width == 1 || width == 4 || width == 8) || subop > 5 {
+                if !(width == 1 || width == 4) || subop > 5 {
                     return Err(format!("invalid Thumb-2 AtomicRmw width={width} subop={subop}"));
                 }
                 load_vreg_into(&mut out, 1, inst.lhs); // r1 = ptr
@@ -2669,17 +2708,19 @@ pub fn codegen_func_thumb2(
                 }
                 t2_emit_w(&mut out, 0xF1BC, 0x0F00); // cmp.w r12, #0
                 let br_pos = out.len();
-                let (hw1, hw2) = encode_thumb2_bcond_w(1, (loop_pos as i32) - (br_pos as i32 + 4));
+                let (hw1, hw2) =
+                    encode_thumb2_bcond_w_checked(1, (loop_pos as i32) - (br_pos as i32 + 4))?;
                 t2_emit_w(&mut out, hw1, hw2); // bne.w loop_pos
                 t2_emit_w(&mut out, 0xF3BF, 0x8F5F); // dmb sy
                 store_vreg(&mut out, inst.dst, 0);
             }
             45 => {
                 // AtomicCmpXchg: dmb sy; ldrex/cmp/strex loop; dmb sy
+                // Reject 64-bit width == 8 on 32-bit ARMv7E-M instead of silently truncating.
                 let width = (inst.imm & 0xFF) as u8;
                 let want_flag = ((inst.imm >> 8) & 1) != 0;
                 let desired = ((inst.imm >> 16) & 0xFFFF) as u16;
-                if !(width == 1 || width == 4 || width == 8) {
+                if !(width == 1 || width == 4) {
                     return Err(format!("invalid Thumb-2 AtomicCmpXchg width={width}"));
                 }
                 load_vreg_into(&mut out, 1, inst.lhs); // r1 = ptr
@@ -2705,16 +2746,20 @@ pub fn codegen_func_thumb2(
                 }
                 t2_emit_w(&mut out, 0xF1BC, 0x0F00); // cmp.w r12, #0
                 let retry_br_pos = out.len();
-                let (rhw1, rhw2) =
-                    encode_thumb2_bcond_w(1, (loop_pos as i32) - (retry_br_pos as i32 + 4));
+                let (rhw1, rhw2) = encode_thumb2_bcond_w_checked(
+                    1,
+                    (loop_pos as i32) - (retry_br_pos as i32 + 4),
+                )?;
                 t2_emit_w(&mut out, rhw1, rhw2); // bne.w loop_pos
                 if want_flag {
                     t2_emit_hw(&mut out, 0x2001); // mov r0, #1
                     t2_emit_hw(&mut out, 0xE000); // b.n +2 (skip mov r0, #0)
                 }
                 let fail_pos = out.len();
-                let (fhw1, fhw2) =
-                    encode_thumb2_bcond_w(1, (fail_pos as i32) - (fail_br_pos as i32 + 4));
+                let (fhw1, fhw2) = encode_thumb2_bcond_w_checked(
+                    1,
+                    (fail_pos as i32) - (fail_br_pos as i32 + 4),
+                )?;
                 out[fail_br_pos..fail_br_pos + 2].copy_from_slice(&fhw1.to_le_bytes());
                 out[fail_br_pos + 2..fail_br_pos + 4].copy_from_slice(&fhw2.to_le_bytes());
                 if want_flag {
@@ -2744,9 +2789,9 @@ pub fn codegen_func_thumb2(
         let target = label_pos[lbl] as i32;
         let rel = target - (patch as i32 + 4);
         let (hw1, hw2) = if is_beq {
-            encode_thumb2_bcond_w(0, rel)
+            encode_thumb2_bcond_w_checked(0, rel)?
         } else {
-            encode_thumb2_b_w(rel)
+            encode_thumb2_b_w_checked(rel)?
         };
         out[patch..patch + 2].copy_from_slice(&hw1.to_le_bytes());
         out[patch + 2..patch + 4].copy_from_slice(&hw2.to_le_bytes());
@@ -6998,5 +7043,71 @@ int main() {
             "expected crc32_byte <= 88 bytes, got {}",
             res.metas[1].code_len
         );
+    }
+
+    #[test]
+    fn lean4_verified_thumb2_safety_checks() {
+        // Bug 1: Thumb-2 AtomicRmw / AtomicCmpXchg must reject width == 8 instead of truncating to 32-bit ldrex/strex
+        for op in [IrOp::AtomicRmw, IrOp::AtomicCmpXchg] {
+            let mut m = IrModule::default();
+            m.func_names.push("atomic64".into());
+            let insts = vec![
+                IrInst::new(IrOp::Param, 0, 0, 0, 0),
+                IrInst::new(IrOp::Param, 1, 0, 0, 1),
+                IrInst::new(op, 2, 0, 1, 8), // width = 8
+                IrInst::new(IrOp::Ret, 0, 2, 0, 0),
+            ];
+            m.funcs.push(IrFuncHeader {
+                inst_offset: 0,
+                inst_count: insts.len() as u32,
+                reg_count: 3,
+                param_count: 2,
+            });
+            m.insts = insts;
+            assert!(
+                codegen_module_cpu(&m, TargetAbi::ArmThumb2M).is_err(),
+                "Thumb-2 {:?} width=8 must be rejected",
+                op
+            );
+        }
+
+        // Bug 2: CPU codegen_func_thumb2 must reject out-of-bounds Call targets (-1 and 0x8000_0000)
+        for bad_target in [-1i64, 1i64, 0x8000_0000i64] {
+            let mut m = IrModule::default();
+            m.func_names.push("caller".into());
+            let insts = vec![
+                IrInst::new(IrOp::Call, 0, 0, 0, bad_target),
+                IrInst::new(IrOp::Ret, 0, 0, 0, 0),
+            ];
+            m.funcs.push(IrFuncHeader {
+                inst_offset: 0,
+                inst_count: insts.len() as u32,
+                reg_count: 1,
+                param_count: 0,
+            });
+            m.insts = insts;
+            assert!(
+                codegen_module_cpu(&m, TargetAbi::ArmThumb2M).is_err(),
+                "Thumb-2 Call target {bad_target} must be rejected when num_funcs=1"
+            );
+        }
+
+        // Bug 3: Checked Thumb-2 branch encoders must reject out-of-range and odd offsets
+        assert!(encode_thumb2_bcond_w_checked(0, -1_048_576).is_ok());
+        assert!(encode_thumb2_bcond_w_checked(0, 1_048_574).is_ok());
+        assert!(encode_thumb2_bcond_w_checked(0, 1_048_576).is_err());
+        assert!(encode_thumb2_bcond_w_checked(0, -1_048_578).is_err());
+        assert!(encode_thumb2_bcond_w_checked(0, 3).is_err());
+
+        assert!(encode_thumb2_b_w_checked(-16_777_216).is_ok());
+        assert!(encode_thumb2_b_w_checked(16_777_214).is_ok());
+        assert!(encode_thumb2_b_w_checked(16_777_216).is_err());
+        assert!(encode_thumb2_b_w_checked(-16_777_218).is_err());
+        assert!(encode_thumb2_b_w_checked(3).is_err());
+
+        assert!(encode_thumb2_bl_checked(-16_777_216).is_ok());
+        assert!(encode_thumb2_bl_checked(16_777_214).is_ok());
+        assert!(encode_thumb2_bl_checked(16_777_216).is_err());
+        assert!(encode_thumb2_bl_checked(1).is_err());
     }
 }

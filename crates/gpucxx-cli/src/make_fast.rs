@@ -717,6 +717,64 @@ fn unwrap_compiler_invocation(tokens: &[String]) -> Option<(String, Vec<String>)
     Some((compiler.clone(), tokens[idx + 1..].to_vec()))
 }
 
+/// Convert MSYS2/Git-Bash POSIX drive paths (`/c/foo`, `/g/bar`) into native Windows
+/// drive paths (`C:/foo`, `G:/bar`), including common compiler prefixes (`-I/g/...`,
+/// `-L/g/...`, `-T/g/...`, `-isystem/g/...`, `-include/g/...`, `@/g/...`, `-Wl,-Map=/g/...`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn normalize_msys_drive_path(token: &str) -> String {
+    fn convert_bare(s: &str) -> Option<String> {
+        let bytes = s.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b'/'
+        {
+            let drive = (bytes[1] as char).to_ascii_uppercase();
+            return Some(format!("{drive}:/{}", &s[3..]));
+        }
+        None
+    }
+
+    if let Some(conv) = convert_bare(token) {
+        return conv;
+    }
+    for prefix in [
+        "-I",
+        "-L",
+        "-T",
+        "-isystem",
+        "-include",
+        "-imacros",
+        "-iquote",
+        "-o",
+        "@",
+    ] {
+        if let Some(rest) = token.strip_prefix(prefix) {
+            if let Some(conv) = convert_bare(rest) {
+                return format!("{prefix}{conv}");
+            }
+        }
+    }
+    if let Some(eq_idx) = token.find('=') {
+        let (head, tail) = token.split_at(eq_idx + 1);
+        if let Some(conv) = convert_bare(tail) {
+            return format!("{head}{conv}");
+        }
+    }
+    token.to_string()
+}
+
+fn normalize_tokens_for_host(tokens: Vec<String>) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        tokens.into_iter().map(|t| normalize_msys_drive_path(&t)).collect()
+    }
+    #[cfg(not(windows))]
+    {
+        tokens
+    }
+}
+
 /// Parse GNU `make -n` stdout into a [`MakePlan`].
 pub fn parse_make_dry_run(output: &str) -> MakePlan {
     let mut plan = MakePlan::default();
@@ -734,12 +792,13 @@ pub fn parse_make_dry_run(output: &str) -> MakePlan {
                 continue;
             }
 
-            let Some(tokens) = tokenize_shell_command(sub_trimmed) else {
+            let Some(raw_tokens) = tokenize_shell_command(sub_trimmed) else {
                 plan.seq_jobs.push(SeqJob::Shell {
                     command: sub_trimmed.to_string(),
                 });
                 continue;
             };
+            let tokens = normalize_tokens_for_host(raw_tokens);
 
             if tokens.is_empty() || is_decorative_command(&tokens) {
                 continue;
@@ -1273,5 +1332,23 @@ arm-none-eabi-size obj/firmware.elf | tee obj/size.txt
 
         assert!(parse_make_fast_args(&s(&["-j", "0"])).is_err());
         assert!(parse_make_fast_args(&s(&["--jobs=abc"])).is_err());
+    }
+
+    #[test]
+    fn normalizes_msys_drive_paths() {
+        assert_eq!(
+            normalize_msys_drive_path("/g/betaflight/tools/bin/arm-none-eabi-gcc"),
+            "G:/betaflight/tools/bin/arm-none-eabi-gcc"
+        );
+        assert_eq!(
+            normalize_msys_drive_path("-I/c/msys64/include"),
+            "-IC:/msys64/include"
+        );
+        assert_eq!(
+            normalize_msys_drive_path("-Wl,-Map=/g/out/fw.map"),
+            "-Wl,-Map=G:/out/fw.map"
+        );
+        assert_eq!(normalize_msys_drive_path("/usr/bin/gcc"), "/usr/bin/gcc");
+        assert_eq!(normalize_msys_drive_path("-O2"), "-O2");
     }
 }

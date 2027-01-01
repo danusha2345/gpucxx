@@ -3569,8 +3569,9 @@ __global__ __launch_bounds__(64, 8) void k_optimize_ir_gpu(
         }
     }
 
-    // Pass 2: 4-iteration fixed-point dead-instruction elimination with uint64_t used_mask
-    for (int iter = 0; iter < 4; ++iter) {
+    // Pass 2: fixed-point dead-instruction elimination with uint64_t used_mask
+    // (bounded by `count` so arbitrarily deep dead def-use chains reach fixed point, matching CPU).
+    for (uint32_t iter = 0u; iter < count; ++iter) {
         uint64_t used_mask = 0ull;
         for (uint32_t k = 0u; k < count; ++k) {
             GpuIrInst in = fi[k];
@@ -3927,6 +3928,14 @@ static __device__ __forceinline__ void t2_str_off(
     }
 }
 
+static __device__ __forceinline__ bool t2_b_w_in_range(int32_t offset) {
+    return ((offset & 1) == 0) && (offset >= -16777216) && (offset <= 16777214);
+}
+
+static __device__ __forceinline__ bool t2_bcond_w_in_range(int32_t offset) {
+    return ((offset & 1) == 0) && (offset >= -1048576) && (offset <= 1048574);
+}
+
 static __device__ __forceinline__ uint32_t t2_encode_b_w(int32_t offset) {
     uint32_t u     = (uint32_t)offset;
     uint32_t s     = (u >> 24) & 1u;
@@ -3938,20 +3947,6 @@ static __device__ __forceinline__ uint32_t t2_encode_b_w(int32_t offset) {
     uint32_t imm11 = (u >> 1) & 0x7FFu;
     uint32_t hw1   = 0xF000u | (s << 10) | imm10;
     uint32_t hw2   = 0x9000u | (j1 << 13) | (j2 << 11) | imm11;
-    return hw1 | (hw2 << 16);
-}
-
-static __device__ __forceinline__ uint32_t t2_encode_bl(int32_t offset) {
-    uint32_t u     = (uint32_t)offset;
-    uint32_t s     = (u >> 24) & 1u;
-    uint32_t i1    = (u >> 23) & 1u;
-    uint32_t i2    = (u >> 22) & 1u;
-    uint32_t j1    = (!(i1 ^ s)) & 1u;
-    uint32_t j2    = (!(i2 ^ s)) & 1u;
-    uint32_t imm10 = (u >> 12) & 0x3FFu;
-    uint32_t imm11 = (u >> 1) & 0x7FFu;
-    uint32_t hw1   = 0xF000u | (s << 10) | imm10;
-    uint32_t hw2   = 0xD000u | (j1 << 13) | (j2 << 11) | imm11;
     return hw1 | (hw2 << 16);
 }
 
@@ -4367,7 +4362,7 @@ __global__ __launch_bounds__(64, 8) void k_ir_to_thumb2(
             if (in.imm < 0LL || in.imm >= 16LL) { err = 5u; break; }
             uint32_t p = (uint32_t)in.imm;
             if (p < 4u) {
-                if (need_param_save) {
+                if (need_param_save && fn.param_count > 0u) {
                     uint8_t rd = dst_reg(in.dst, 0u);
                     t2_ldr_off(buf, pos, stride_bytes, rd, 13u, param_save_base + p * 4u, err);
                     finish_dst(in.dst, rd);
@@ -4541,10 +4536,10 @@ __global__ __launch_bounds__(64, 8) void k_ir_to_thumb2(
             store_vreg(in.dst, 0u);
             break;
         }
-        case 44u: { // AtomicRmw
+        case 44u: { // AtomicRmw (1-byte / 4-byte only on 32-bit ARMv7E-M; reject width == 8)
             uint8_t width = (uint8_t)(in.imm & 0xFFLL);
             uint8_t subop = (uint8_t)((in.imm >> 8) & 0xFFLL);
-            if (!(width == 1u || width == 4u || width == 8u) || subop > 5u) { err = 10u; break; }
+            if (!(width == 1u || width == 4u) || subop > 5u) { err = 10u; break; }
             load_vreg_into(1u, in.lhs);
             load_vreg_into(2u, in.rhs);
             t2_emit_w(buf, pos, stride_bytes, 0xF3BFu, 0x8F5Fu, err);
@@ -4561,17 +4556,19 @@ __global__ __launch_bounds__(64, 8) void k_ir_to_thumb2(
             else             t2_emit_w(buf, pos, stride_bytes, 0xE841u, 0x3C00u, err);
             t2_emit_w(buf, pos, stride_bytes, 0xF1BCu, 0x0F00u, err);
             uint32_t br_pos = pos;
-            uint32_t enc = t2_encode_bcond_w(1u, (int32_t)loop_pos - (int32_t)(br_pos + 4u));
+            int32_t br_rel = (int32_t)loop_pos - (int32_t)(br_pos + 4u);
+            if (!t2_bcond_w_in_range(br_rel)) { err = 11u; break; }
+            uint32_t enc = t2_encode_bcond_w(1u, br_rel);
             t2_emit_w(buf, pos, stride_bytes, (uint16_t)(enc & 0xFFFFu), (uint16_t)(enc >> 16), err);
             t2_emit_w(buf, pos, stride_bytes, 0xF3BFu, 0x8F5Fu, err);
             store_vreg(in.dst, 0u);
             break;
         }
-        case 45u: { // AtomicCmpXchg
+        case 45u: { // AtomicCmpXchg (1-byte / 4-byte only on 32-bit ARMv7E-M; reject width == 8)
             uint8_t width = (uint8_t)(in.imm & 0xFFLL);
             bool want_flag = (((uint64_t)in.imm >> 8) & 1ull) != 0ull;
             uint16_t desired = (uint16_t)(((uint64_t)in.imm >> 16) & 0xFFFFu);
-            if (!(width == 1u || width == 4u || width == 8u)) { err = 10u; break; }
+            if (!(width == 1u || width == 4u)) { err = 10u; break; }
             load_vreg_into(1u, in.lhs);
             load_vreg_into(2u, in.rhs);
             load_vreg_into(3u, desired);
@@ -4587,14 +4584,18 @@ __global__ __launch_bounds__(64, 8) void k_ir_to_thumb2(
             else             t2_emit_w(buf, pos, stride_bytes, 0xE841u, 0x3C00u, err);
             t2_emit_w(buf, pos, stride_bytes, 0xF1BCu, 0x0F00u, err);
             uint32_t retry_br_pos = pos;
-            uint32_t renc = t2_encode_bcond_w(1u, (int32_t)loop_pos - (int32_t)(retry_br_pos + 4u));
+            int32_t retry_rel = (int32_t)loop_pos - (int32_t)(retry_br_pos + 4u);
+            if (!t2_bcond_w_in_range(retry_rel)) { err = 11u; break; }
+            uint32_t renc = t2_encode_bcond_w(1u, retry_rel);
             t2_emit_w(buf, pos, stride_bytes, (uint16_t)(renc & 0xFFFFu), (uint16_t)(renc >> 16), err);
             if (want_flag) {
                 t2_emit_hw(buf, pos, stride_bytes, 0x2001u, err);
                 t2_emit_hw(buf, pos, stride_bytes, 0xE000u, err);
             }
             uint32_t fail_pos = pos;
-            uint32_t fenc = t2_encode_bcond_w(1u, (int32_t)fail_pos - (int32_t)(fail_br_pos + 4u));
+            int32_t fail_rel = (int32_t)fail_pos - (int32_t)(fail_br_pos + 4u);
+            if (!t2_bcond_w_in_range(fail_rel)) { err = 11u; break; }
+            uint32_t fenc = t2_encode_bcond_w(1u, fail_rel);
             if (fail_br_pos + 4u <= stride_bytes) {
                 buf[fail_br_pos + 0u] = (uint8_t)(fenc & 0xFFu);
                 buf[fail_br_pos + 1u] = (uint8_t)((fenc >> 8) & 0xFFu);
@@ -4630,13 +4631,18 @@ __global__ __launch_bounds__(64, 8) void k_ir_to_thumb2(
         for (uint32_t f = 0u; f < n_fix; ++f) {
             uint32_t p = fix_patch[f];
             int32_t rel = (int32_t)label_pos[fix_lbl[f]] - (int32_t)(p + 4u);
+            if (fix_is_beq[f]) {
+                if (!t2_bcond_w_in_range(rel)) { err = 11u; break; }
+            } else {
+                if (!t2_b_w_in_range(rel)) { err = 11u; break; }
+            }
             uint32_t enc = fix_is_beq[f] ? t2_encode_bcond_w(0u, rel) : t2_encode_b_w(rel);
             buf[p + 0u] = (uint8_t)(enc & 0xFFu);
             buf[p + 1u] = (uint8_t)((enc >> 8) & 0xFFu);
             buf[p + 2u] = (uint8_t)((enc >> 16) & 0xFFu);
             buf[p + 3u] = (uint8_t)((enc >> 24) & 0xFFu);
         }
-        if ((pos & 3u) != 0u) {
+        if (!err && (pos & 3u) != 0u) {
             t2_emit_hw(buf, pos, stride_bytes, 0xBF00u, err);
         }
     }
