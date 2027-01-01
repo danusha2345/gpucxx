@@ -1752,6 +1752,139 @@ fn collect_corpus_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String
     Ok(())
 }
 
+/// Read all corpus files in parallel across a bounded `std::thread::scope` worker pool
+/// and concatenate them in exact sorted `paths` order (with a trailing `\n` per file).
+/// Returns `(concat_bytes, total_lines, files_read)`.
+fn read_corpus_concat_parallel(paths: &[PathBuf]) -> (Vec<u8>, u64, usize) {
+    if paths.is_empty() {
+        return (Vec::new(), 0, 0);
+    }
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(16)
+        .min(paths.len().max(1));
+
+    if threads <= 1 {
+        let mut buf = Vec::new();
+        let mut total_lines = 0u64;
+        let mut files_read = 0usize;
+        for path in paths {
+            if let Ok(data) = fs::read(path) {
+                total_lines += data.iter().filter(|&&b| b == b'\n').count() as u64 + 1;
+                buf.extend_from_slice(&data);
+                buf.push(b'\n');
+                files_read += 1;
+            }
+        }
+        return (buf, total_lines, files_read);
+    }
+
+    let ranges = split_func_ranges(paths.len(), threads);
+    let mut chunks: Vec<(Vec<u8>, u64, usize)> = thread::scope(|s| {
+        let mut handles = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges {
+            let slice = &paths[start..end];
+            handles.push(s.spawn(move || {
+                let mut local_buf = Vec::new();
+                let mut local_lines = 0u64;
+                let mut local_files = 0usize;
+                for path in slice {
+                    if let Ok(data) = fs::read(path) {
+                        local_lines += data.iter().filter(|&&b| b == b'\n').count() as u64 + 1;
+                        local_buf.extend_from_slice(&data);
+                        local_buf.push(b'\n');
+                        local_files += 1;
+                    }
+                }
+                (local_buf, local_lines, local_files)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("corpus reader thread panicked"))
+            .collect()
+    });
+
+    if chunks.len() == 1 {
+        return chunks.pop().unwrap();
+    }
+
+    let total_bytes: usize = chunks.iter().map(|(b, _, _)| b.len()).sum();
+    let mut merged = Vec::with_capacity(total_bytes);
+    let mut total_lines = 0u64;
+    let mut files_read = 0usize;
+    for (chunk_buf, lines, files) in chunks {
+        merged.extend_from_slice(&chunk_buf);
+        total_lines += lines;
+        files_read += files;
+    }
+    (merged, total_lines, files_read)
+}
+
+/// Read all corpus files as individual byte blobs in parallel across `std::thread::scope`,
+/// preserving exact sorted `paths` order. Returns `(file_blobs, total_lines, total_bytes)`.
+fn read_corpus_blobs_parallel(paths: &[PathBuf]) -> (Vec<Vec<u8>>, u64, usize) {
+    if paths.is_empty() {
+        return (Vec::new(), 0, 0);
+    }
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(16)
+        .min(paths.len().max(1));
+
+    if threads <= 1 {
+        let mut blobs = Vec::with_capacity(paths.len());
+        let mut total_lines = 0u64;
+        let mut total_bytes = 0usize;
+        for path in paths {
+            if let Ok(data) = fs::read(path) {
+                total_lines += data.iter().filter(|&&b| b == b'\n').count() as u64 + 1;
+                total_bytes += data.len() + 1;
+                blobs.push(data);
+            }
+        }
+        return (blobs, total_lines, total_bytes);
+    }
+
+    let ranges = split_func_ranges(paths.len(), threads);
+    let chunks: Vec<(Vec<Vec<u8>>, u64, usize)> = thread::scope(|s| {
+        let mut handles = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges {
+            let slice = &paths[start..end];
+            handles.push(s.spawn(move || {
+                let mut local_blobs = Vec::with_capacity(slice.len());
+                let mut local_lines = 0u64;
+                let mut local_bytes = 0usize;
+                for path in slice {
+                    if let Ok(data) = fs::read(path) {
+                        local_lines += data.iter().filter(|&&b| b == b'\n').count() as u64 + 1;
+                        local_bytes += data.len() + 1;
+                        local_blobs.push(data);
+                    }
+                }
+                (local_blobs, local_lines, local_bytes)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("corpus blob reader thread panicked"))
+            .collect()
+    });
+
+    let total_blobs: usize = chunks.iter().map(|(b, _, _)| b.len()).sum();
+    let mut blobs = Vec::with_capacity(total_blobs);
+    let mut total_lines = 0u64;
+    let mut total_bytes = 0usize;
+    for (local_blobs, lines, bytes) in chunks {
+        blobs.extend(local_blobs);
+        total_lines += lines;
+        total_bytes += bytes;
+    }
+    (blobs, total_lines, total_bytes)
+}
+
 fn cmd_corpus(args: &[String]) -> Result<(), String> {
     let mut target_dir: Option<PathBuf> = None;
     let mut backend = Backend::Auto;
@@ -1834,16 +1967,7 @@ fn cmd_corpus(args: &[String]) -> Result<(), String> {
         && files.len() >= 2;
 
     if use_multi_gpu {
-        let mut file_blobs: Vec<Vec<u8>> = Vec::with_capacity(files.len());
-        let mut total_lines: u64 = 0;
-        let mut total_bytes: usize = 0;
-        for path in &files {
-            if let Ok(data) = fs::read(path) {
-                total_lines += data.iter().filter(|&&b| b == b'\n').count() as u64 + 1;
-                total_bytes += data.len() + 1;
-                file_blobs.push(data);
-            }
-        }
+        let (file_blobs, total_lines, total_bytes) = read_corpus_blobs_parallel(&files);
         let buckets = partition_corpus_buckets(file_blobs, num_gpus);
         let io_ms = t_scan.elapsed().as_secs_f64() * 1000.0;
 
@@ -1891,15 +2015,7 @@ fn cmd_corpus(args: &[String]) -> Result<(), String> {
     let gpu_ctx = try_init_gpu(backend)?;
 
     let t_read = Instant::now();
-    let mut buf: Vec<u8> = Vec::new();
-    let mut total_lines: u64 = 0;
-    for path in &files {
-        if let Ok(data) = fs::read(path) {
-            total_lines += data.iter().filter(|&&b| b == b'\n').count() as u64 + 1;
-            buf.extend_from_slice(&data);
-            buf.push(b'\n');
-        }
-    }
+    let (buf, total_lines, _files_read) = read_corpus_concat_parallel(&files);
     let io_ms = (t_scan.elapsed().as_secs_f64() * 1000.0).max(t_read.elapsed().as_secs_f64() * 1000.0);
 
     let t_lex = Instant::now();
@@ -2641,5 +2757,73 @@ mod multi_gpu_tests {
                 CodeReloc { code_offset: 16 + 8, symbol_idx: 0, kind: RelocKind::CallRel32 as u32 },
             ]
         );
+    }
+
+    #[test]
+    fn corpus_parallel_read_matches_sequential_byte_for_byte() {
+        let dir = env::temp_dir().join(format!(
+            "gpucxx_parallel_corpus_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp corpus dir");
+
+        struct DirGuard(PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = DirGuard(dir.clone());
+
+        let mut paths = Vec::new();
+        for i in 0..37usize {
+            let p = dir.join(format!("unit_{i:03}.cpp"));
+            let content = if i == 0 {
+                String::new()
+            } else if i % 5 == 0 {
+                format!("namespace ns_{i} {{ struct S_{i} {{ int x; }}; }}")
+            } else {
+                format!(
+                    "// file {i}\nnamespace ns_{i} {{\nclass C_{i} {{\n  int64_t v = {i};\n}};\nstruct T_{i} {{}};\n}}\n"
+                )
+            };
+            fs::write(&p, content.as_bytes()).expect("write corpus file");
+            paths.push(p);
+        }
+        paths.sort();
+
+        // Sequential reference
+        let mut seq_buf = Vec::new();
+        let mut seq_lines = 0u64;
+        let mut seq_files = 0usize;
+        for path in &paths {
+            if let Ok(data) = fs::read(path) {
+                seq_lines += data.iter().filter(|&&b| b == b'\n').count() as u64 + 1;
+                seq_buf.extend_from_slice(&data);
+                seq_buf.push(b'\n');
+                seq_files += 1;
+            }
+        }
+
+        let (par_buf, par_lines, par_files) = read_corpus_concat_parallel(&paths);
+        assert_eq!(par_buf, seq_buf);
+        assert_eq!(par_lines, seq_lines);
+        assert_eq!(par_files, seq_files);
+
+        let seq_states = dfa_monoid_scan_states(&seq_buf);
+        let par_states = dfa_monoid_scan_states(&par_buf);
+        assert_eq!(dfa_token_stats(&par_buf, &par_states), dfa_token_stats(&seq_buf, &seq_states));
+
+        let (par_blobs, blob_lines, blob_bytes) = read_corpus_blobs_parallel(&paths);
+        assert_eq!(par_blobs.len(), seq_files);
+        assert_eq!(blob_lines, seq_lines);
+        assert_eq!(blob_bytes, seq_buf.len());
+        let mut recon = Vec::with_capacity(blob_bytes);
+        for b in par_blobs {
+            recon.extend_from_slice(&b);
+            recon.push(b'\n');
+        }
+        assert_eq!(recon, seq_buf);
     }
 }

@@ -1,11 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 536" width="920" height="536" role="img" aria-label="gpucxx v0.6.0 Live Benchmarks: AMD EPYC 9J15 vs 1x and 2x NVIDIA RTX 3090">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 568" width="920" height="568" role="img" aria-label="gpucxx v0.7.0 Live Benchmarks: AMD EPYC 9J15 vs 1x and 2x NVIDIA RTX 3090">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0%" stop-color="#0d1117"/>
       <stop offset="100%" stop-color="#141b24"/>
     </linearGradient>
     <style>
-      .title { font: 700 17.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #f0f6fc; }
+      .title { font: 700 17px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #f0f6fc; }
       .sub { font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #8b949e; }
       .sec { font: 700 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #e6edf3; }
       .lbl { font: 600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #e6edf3; }
@@ -18,11 +18,11 @@
     </style>
   </defs>
 
-  <rect x="0" y="0" width="920" height="536" rx="14" fill="url(#bg)" stroke="#30363d" stroke-width="1.5"/>
+  <rect x="0" y="0" width="920" height="568" rx="14" fill="url(#bg)" stroke="#30363d" stroke-width="1.5"/>
 
   <!-- Header -->
-  <text x="24" y="34" class="title">gpucxx v0.6.0 — CUDA C++ Compiler (98.5% Real C++ · 245.8K Funcs · 2× RTX 3090)</text>
-  <text x="24" y="54" class="sub">GPU Stand: AMD EPYC 9J15 (32C/64T) + 2× NVIDIA GeForce RTX 3090 (48 GB) · Host C++ Compilers: Ryzen 9 7950X (16C/32T)</text>
+  <text x="24" y="34" class="title">gpucxx v0.7.0 — CUDA C/C++ Compiler (14.87M LOC · 154.3 MLOC/s · 2× RTX 3090)</text>
+  <text x="24" y="54" class="sub">GPU Stand: AMD EPYC 9J15 (32C/64T) + 2× NVIDIA GeForce RTX 3090 (48 GB) · Host Compilers: Ryzen 9 7950X (16C/32T)</text>
 
   <!-- Legend -->
   <rect x="24" y="68" width="12" height="12" rx="3" class="cpu"/>
@@ -39,24 +39,24 @@
   <text x="24" y="114" class="sec">Throughput (MLOC/s): CPU → 1× GPU → 2× GPU</text>
   <text x="444" y="114" text-anchor="end" class="muted">higher = faster</text>
 
-  <!-- Scale: max=160 MLOC/s -> w=210px (1.3125 px per MLOC/s) -->
-  <!-- Row 1: LLVM/Clang (10.69 -> 85.82 -> 153.77 MLOC/s) -->
-  <text x="24" y="143" class="lbl">LLVM/Clang</text>
+  <!-- Scale: max=160 MLOC/s -> w=210px -->
+  <!-- Row 1: All 8 (14.9M): 11.45 -> 84.22 -> 154.30 MLOC/s -->
+  <text x="24" y="143" class="lbl">All 8 (14.9M)</text>
   <rect x="110" y="130" width="210" height="17" rx="4" class="track"/>
-  <rect x="110" y="130" width="14.0" height="17" rx="3" class="cpu"/>
-  <rect x="125.0" y="130" width="97.6" height="17" class="g1"/>
-  <rect x="223.6" y="130" width="88.2" height="17" rx="3" class="g2"/>
-  <text x="328" y="143" class="mono" fill="#22c55e">14.4× <tspan class="muted">(+1,338%)</tspan></text>
+  <rect x="110" y="130" width="15.0" height="17" rx="3" class="cpu"/>
+  <rect x="126.0" y="130" width="94.5" height="17" class="g1"/>
+  <rect x="221.5" y="130" width="91.0" height="17" rx="3" class="g2"/>
+  <text x="328" y="143" class="mono" fill="#22c55e">13.5× <tspan class="muted">(+1,247%)</tspan></text>
 
-  <!-- Row 2: All 7 (11.7M) (11.22 -> 83.82 -> 146.50 MLOC/s) -->
-  <text x="24" y="175" class="lbl">All 7 (11.7M)</text>
+  <!-- Row 2: LLVM/Clang: 10.69 -> 85.82 -> 153.77 MLOC/s -->
+  <text x="24" y="175" class="lbl">LLVM/Clang</text>
   <rect x="110" y="162" width="210" height="17" rx="4" class="track"/>
-  <rect x="110" y="162" width="14.7" height="17" rx="3" class="cpu"/>
-  <rect x="125.7" y="162" width="94.3" height="17" class="g1"/>
-  <rect x="221.0" y="162" width="81.3" height="17" rx="3" class="g2"/>
-  <text x="328" y="175" class="mono" fill="#22c55e">13.1× <tspan class="muted">(+1,206%)</tspan></text>
+  <rect x="110" y="162" width="14.0" height="17" rx="3" class="cpu"/>
+  <rect x="125.0" y="162" width="97.6" height="17" class="g1"/>
+  <rect x="223.6" y="162" width="88.2" height="17" rx="3" class="g2"/>
+  <text x="328" y="175" class="mono" fill="#22c55e">14.4× <tspan class="muted">(+1,338%)</tspan></text>
 
-  <!-- Row 3: OpenCV (12.22 -> 85.27 -> 134.51 MLOC/s) -->
+  <!-- Row 3: OpenCV: 12.22 -> 85.27 -> 134.51 MLOC/s -->
   <text x="24" y="207" class="lbl">OpenCV</text>
   <rect x="110" y="194" width="210" height="17" rx="4" class="track"/>
   <rect x="110" y="194" width="16.0" height="17" rx="3" class="cpu"/>
@@ -64,7 +64,7 @@
   <rect x="222.9" y="194" width="63.6" height="17" rx="3" class="g2"/>
   <text x="328" y="207" class="mono" fill="#22c55e">11.0× <tspan class="muted">(+1,001%)</tspan></text>
 
-  <!-- Row 4: llama.cpp (10.23 -> 75.98 -> 130.38 MLOC/s) -->
+  <!-- Row 4: llama.cpp: 10.23 -> 75.98 -> 130.38 MLOC/s -->
   <text x="24" y="239" class="lbl">llama.cpp</text>
   <rect x="110" y="226" width="210" height="17" rx="4" class="track"/>
   <rect x="110" y="226" width="13.4" height="17" rx="3" class="cpu"/>
@@ -72,126 +72,144 @@
   <rect x="210.7" y="226" width="70.4" height="17" rx="3" class="g2"/>
   <text x="328" y="239" class="mono" fill="#22c55e">12.8× <tspan class="muted">(+1,175%)</tspan></text>
 
-  <!-- Row 5: DuckDB (9.71 -> 66.65 -> 116.93 MLOC/s) -->
-  <text x="24" y="271" class="lbl">DuckDB</text>
+  <!-- Row 5: Betaflight: 12.26 -> 72.38 -> 128.11 MLOC/s -->
+  <text x="24" y="271" class="lbl">Betaflight</text>
   <rect x="110" y="258" width="210" height="17" rx="4" class="track"/>
-  <rect x="110" y="258" width="12.7" height="17" rx="3" class="cpu"/>
-  <rect x="123.7" y="258" width="73.8" height="17" class="g1"/>
-  <rect x="198.5" y="258" width="65.0" height="17" rx="3" class="g2"/>
-  <text x="328" y="271" class="mono" fill="#22c55e">12.0× <tspan class="muted">(+1,105%)</tspan></text>
+  <rect x="110" y="258" width="16.1" height="17" rx="3" class="cpu"/>
+  <rect x="127.1" y="258" width="77.9" height="17" class="g1"/>
+  <rect x="206.0" y="258" width="72.1" height="17" rx="3" class="g2"/>
+  <text x="328" y="271" class="mono" fill="#22c55e">10.4× <tspan class="muted">(+945%)</tspan></text>
 
-  <!-- Row 6: E2E 20K (1.61 -> 18.57 -> 27.36 MLOC/s) -->
-  <text x="24" y="303" class="lbl">E2E 20K</text>
+  <!-- Row 6: DuckDB: 9.71 -> 66.65 -> 116.93 MLOC/s -->
+  <text x="24" y="303" class="lbl">DuckDB</text>
   <rect x="110" y="290" width="210" height="17" rx="4" class="track"/>
-  <rect x="110" y="290" width="4.0" height="17" rx="3" class="cpu"/>
-  <rect x="115.0" y="290" width="20.4" height="17" class="g1"/>
-  <rect x="136.4" y="290" width="11.5" height="17" rx="3" class="g2"/>
-  <text x="328" y="303" class="mono" fill="#22c55e">17.0× <tspan class="muted">(+1,599%)</tspan></text>
+  <rect x="110" y="290" width="12.7" height="17" rx="3" class="cpu"/>
+  <rect x="123.7" y="290" width="73.8" height="17" class="g1"/>
+  <rect x="198.5" y="290" width="65.0" height="17" rx="3" class="g2"/>
+  <text x="328" y="303" class="mono" fill="#22c55e">12.0× <tspan class="muted">(+1,105%)</tspan></text>
+
+  <!-- Row 7: E2E 20K: 1.61 -> 18.57 -> 27.36 MLOC/s -->
+  <text x="24" y="335" class="lbl">E2E 20K</text>
+  <rect x="110" y="322" width="210" height="17" rx="4" class="track"/>
+  <rect x="110" y="322" width="4.0" height="17" rx="3" class="cpu"/>
+  <rect x="115.0" y="322" width="20.4" height="17" class="g1"/>
+  <rect x="136.4" y="322" width="11.5" height="17" rx="3" class="g2"/>
+  <text x="328" y="335" class="mono" fill="#22c55e">17.0× <tspan class="muted">(+1,599%)</tspan></text>
 
   <!-- Vertical divider -->
-  <line x1="462" y1="102" x2="462" y2="322" stroke="#30363d" stroke-width="1"/>
+  <line x1="462" y1="102" x2="462" y2="354" stroke="#30363d" stroke-width="1"/>
 
   <!-- RIGHT PANEL: Tightly Paired Flush Time Bars (ms) -->
   <text x="480" y="114" class="sec">Time (ms): CPU / 1× GPU / 2× GPU</text>
   <text x="896" y="114" text-anchor="end" class="muted">lower = faster</text>
 
-  <!-- Scale: max=1080ms -> w=186px -->
-  <!-- Row 1: All 7 (11.7M): 1046.41 / 140.03 / 80.12 -->
-  <text x="480" y="145" class="lbl">All 7 (11.7M)</text>
+  <!-- Scale: max=1320ms -> w=186px -->
+  <!-- Row 1: All 8 (14.9M): 1298.56 / 176.55 / 96.37 -->
+  <text x="480" y="145" class="lbl">All 8 (14.9M)</text>
   <rect x="570" y="129" width="186" height="5.5" rx="2" class="track"/>
-  <rect x="570" y="129" width="180.2" height="5.5" rx="2" class="cpu"/>
+  <rect x="570" y="129" width="183.0" height="5.5" rx="2" class="cpu"/>
   <rect x="570" y="136" width="186" height="5.5" rx="2" class="track"/>
-  <rect x="570" y="136" width="24.1" height="5.5" rx="2" class="g1"/>
+  <rect x="570" y="136" width="24.9" height="5.5" rx="2" class="g1"/>
   <rect x="570" y="143" width="186" height="5.5" rx="2" class="track"/>
-  <rect x="570" y="143" width="13.8" height="5.5" rx="2" class="g2"/>
-  <text x="762" y="143" class="muted">1,046 → <tspan fill="#38bdf8">140</tspan> → <tspan fill="#22c55e" font-weight="700">80 ms</tspan></text>
+  <rect x="570" y="143" width="13.6" height="5.5" rx="2" class="g2"/>
+  <text x="762" y="143" class="muted">1,299 → <tspan fill="#38bdf8">177</tspan> → <tspan fill="#22c55e" font-weight="700">96 ms</tspan></text>
 
   <!-- Row 2: LLVM/Clang: 604.08 / 75.22 / 41.98 -->
   <text x="480" y="177" class="lbl">LLVM/Clang</text>
   <rect x="570" y="161" width="186" height="5.5" rx="2" class="track"/>
-  <rect x="570" y="161" width="104.0" height="5.5" rx="2" class="cpu"/>
+  <rect x="570" y="161" width="85.1" height="5.5" rx="2" class="cpu"/>
   <rect x="570" y="168" width="186" height="5.5" rx="2" class="track"/>
-  <rect x="570" y="168" width="13.0" height="5.5" rx="2" class="g1"/>
+  <rect x="570" y="168" width="10.6" height="5.5" rx="2" class="g1"/>
   <rect x="570" y="175" width="186" height="5.5" rx="2" class="track"/>
-  <rect x="570" y="175" width="7.2" height="5.5" rx="2" class="g2"/>
+  <rect x="570" y="175" width="5.9" height="5.5" rx="2" class="g2"/>
   <text x="762" y="175" class="muted">604 → <tspan fill="#38bdf8">75</tspan> → <tspan fill="#22c55e" font-weight="700">42 ms</tspan></text>
 
-  <!-- Row 3: DuckDB: 174.18 / 25.37 / 14.46 -->
-  <text x="480" y="209" class="lbl">DuckDB</text>
+  <!-- Row 3: Betaflight: 255.42 / 43.28 / 24.45 -->
+  <text x="480" y="209" class="lbl">Betaflight</text>
   <rect x="570" y="193" width="186" height="5.5" rx="2" class="track"/>
-  <rect x="570" y="193" width="30.0" height="5.5" rx="2" class="cpu"/>
+  <rect x="570" y="193" width="36.0" height="5.5" rx="2" class="cpu"/>
   <rect x="570" y="200" width="186" height="5.5" rx="2" class="track"/>
-  <rect x="570" y="200" width="4.4" height="5.5" rx="2" class="g1"/>
+  <rect x="570" y="200" width="6.1" height="5.5" rx="2" class="g1"/>
   <rect x="570" y="207" width="186" height="5.5" rx="2" class="track"/>
-  <rect x="570" y="207" width="2.6" height="5.5" rx="2" class="g2"/>
-  <text x="762" y="207" class="muted">174 → <tspan fill="#38bdf8">25</tspan> → <tspan fill="#22c55e" font-weight="700">14.5 ms</tspan></text>
+  <rect x="570" y="207" width="3.5" height="5.5" rx="2" class="g2"/>
+  <text x="762" y="207" class="muted">255 → <tspan fill="#38bdf8">43</tspan> → <tspan fill="#22c55e" font-weight="700">24.5 ms</tspan></text>
 
-  <!-- Row 4: OpenCV: 161.54 / 23.15 / 14.68 -->
-  <text x="480" y="241" class="lbl">OpenCV</text>
+  <!-- Row 4: DuckDB: 174.18 / 25.37 / 14.46 -->
+  <text x="480" y="241" class="lbl">DuckDB</text>
   <rect x="570" y="225" width="186" height="5.5" rx="2" class="track"/>
-  <rect x="570" y="225" width="27.8" height="5.5" rx="2" class="cpu"/>
+  <rect x="570" y="225" width="24.5" height="5.5" rx="2" class="cpu"/>
   <rect x="570" y="232" width="186" height="5.5" rx="2" class="track"/>
-  <rect x="570" y="232" width="4.0" height="5.5" rx="2" class="g1"/>
+  <rect x="570" y="232" width="3.6" height="5.5" rx="2" class="g1"/>
   <rect x="570" y="239" width="186" height="5.5" rx="2" class="track"/>
-  <rect x="570" y="239" width="2.6" height="5.5" rx="2" class="g2"/>
-  <text x="762" y="239" class="muted">162 → <tspan fill="#38bdf8">23</tspan> → <tspan fill="#22c55e" font-weight="700">14.7 ms</tspan></text>
+  <rect x="570" y="239" width="2.2" height="5.5" rx="2" class="g2"/>
+  <text x="762" y="239" class="muted">174 → <tspan fill="#38bdf8">25</tspan> → <tspan fill="#22c55e" font-weight="700">14.5 ms</tspan></text>
 
-  <!-- Row 5: llama.cpp: 109.81 / 14.78 / 8.61 -->
-  <text x="480" y="273" class="lbl">llama.cpp</text>
+  <!-- Row 5: OpenCV: 161.54 / 23.15 / 14.68 -->
+  <text x="480" y="273" class="lbl">OpenCV</text>
   <rect x="570" y="257" width="186" height="5.5" rx="2" class="track"/>
-  <rect x="570" y="257" width="18.9" height="5.5" rx="2" class="cpu"/>
+  <rect x="570" y="257" width="22.8" height="5.5" rx="2" class="cpu"/>
   <rect x="570" y="264" width="186" height="5.5" rx="2" class="track"/>
-  <rect x="570" y="264" width="2.8" height="5.5" rx="2" class="g1"/>
+  <rect x="570" y="264" width="3.3" height="5.5" rx="2" class="g1"/>
   <rect x="570" y="271" width="186" height="5.5" rx="2" class="track"/>
-  <rect x="570" y="271" width="2.0" height="5.5" rx="2" class="g2"/>
-  <text x="762" y="271" class="muted">110 → <tspan fill="#38bdf8">15</tspan> → <tspan fill="#22c55e" font-weight="700">8.6 ms</tspan></text>
+  <rect x="570" y="271" width="2.2" height="5.5" rx="2" class="g2"/>
+  <text x="762" y="271" class="muted">162 → <tspan fill="#38bdf8">23</tspan> → <tspan fill="#22c55e" font-weight="700">14.7 ms</tspan></text>
 
-  <!-- Row 6: E2E 20K: 99.15 / 8.61 / 5.85 -->
-  <text x="480" y="305" class="lbl">E2E 20K</text>
+  <!-- Row 6: llama.cpp: 109.81 / 14.78 / 8.61 -->
+  <text x="480" y="305" class="lbl">llama.cpp</text>
   <rect x="570" y="289" width="186" height="5.5" rx="2" class="track"/>
-  <rect x="570" y="289" width="17.1" height="5.5" rx="2" class="cpu"/>
+  <rect x="570" y="289" width="15.5" height="5.5" rx="2" class="cpu"/>
   <rect x="570" y="296" width="186" height="5.5" rx="2" class="track"/>
-  <rect x="570" y="296" width="2.2" height="5.5" rx="2" class="g1"/>
+  <rect x="570" y="296" width="2.3" height="5.5" rx="2" class="g1"/>
   <rect x="570" y="303" width="186" height="5.5" rx="2" class="track"/>
   <rect x="570" y="303" width="1.7" height="5.5" rx="2" class="g2"/>
-  <text x="762" y="303" class="muted">99.2 → <tspan fill="#38bdf8">8.6</tspan> → <tspan fill="#22c55e" font-weight="700">5.9 ms</tspan></text>
+  <text x="762" y="303" class="muted">110 → <tspan fill="#38bdf8">15</tspan> → <tspan fill="#22c55e" font-weight="700">8.6 ms</tspan></text>
+
+  <!-- Row 7: E2E 20K: 99.15 / 8.61 / 5.85 -->
+  <text x="480" y="337" class="lbl">E2E 20K</text>
+  <rect x="570" y="321" width="186" height="5.5" rx="2" class="track"/>
+  <rect x="570" y="321" width="14.0" height="5.5" rx="2" class="cpu"/>
+  <rect x="570" y="328" width="186" height="5.5" rx="2" class="track"/>
+  <rect x="570" y="328" width="1.9" height="5.5" rx="2" class="g1"/>
+  <rect x="570" y="335" width="186" height="5.5" rx="2" class="track"/>
+  <rect x="570" y="335" width="1.5" height="5.5" rx="2" class="g2"/>
+  <text x="762" y="335" class="muted">99.2 → <tspan fill="#38bdf8">8.6</tspan> → <tspan fill="#22c55e" font-weight="700">5.9 ms</tspan></text>
 
   <!-- BOTTOM PANEL: Head-to-Head vs clang++ 23 & g++ 14 + Real CMake 98.5% Summary -->
-  <line x1="24" y1="334" x2="896" y2="334" stroke="#30363d" stroke-width="1"/>
-  <text x="24" y="356" class="sec">Head-to-Head (5K C++ Funcs): Ryzen 9 7950X vs 1× RTX 3090</text>
-  <text x="896" y="356" text-anchor="end" class="muted">CMake Offload: {fmt} 99.6% · DuckDB 99.1% · OpenCV 98.2% · zstd 94.8% · llama 94.0%</text>
+  <line x1="24" y1="366" x2="896" y2="366" stroke="#30363d" stroke-width="1"/>
+  <text x="24" y="388" class="sec">Head-to-Head (5K C++ Funcs): Ryzen 9 7950X vs 1× RTX 3090</text>
+  <text x="896" y="388" text-anchor="end" class="muted">CMake: {fmt} 99.6% · DuckDB 99.1% · OpenCV 98.2% · zstd 94.8% · llama 94.0%</text>
 
   <!-- g++ -O3: 4048.64 vs 3.26 -->
-  <text x="24" y="388" class="lbl">g++ 14 -O3</text>
-  <rect x="128" y="374" width="540" height="7" rx="2" class="track"/>
-  <rect x="128" y="374" width="533.2" height="7" rx="2" class="cpu"/>
-  <rect x="128" y="383" width="540" height="7" rx="2" class="track"/>
-  <rect x="128" y="383" width="3.0" height="7" rx="2" class="g1"/>
-  <text x="680" y="387" class="mono">4,049 → <tspan fill="#38bdf8">3.26 ms</tspan> <tspan fill="#22c55e">(1,242×)</tspan></text>
+  <text x="24" y="420" class="lbl">g++ 14 -O3</text>
+  <rect x="128" y="406" width="540" height="7" rx="2" class="track"/>
+  <rect x="128" y="406" width="533.2" height="7" rx="2" class="cpu"/>
+  <rect x="128" y="415" width="540" height="7" rx="2" class="track"/>
+  <rect x="128" y="415" width="3.0" height="7" rx="2" class="g1"/>
+  <text x="680" y="419" class="mono">4,049 → <tspan fill="#38bdf8">3.26 ms</tspan> <tspan fill="#22c55e">(1,242×)</tspan></text>
 
   <!-- g++ -O0: 2042.18 vs 3.26 -->
-  <text x="24" y="419" class="lbl">g++ 14 -O0</text>
-  <rect x="128" y="405" width="540" height="7" rx="2" class="track"/>
-  <rect x="128" y="405" width="269.0" height="7" rx="2" class="cpu"/>
-  <rect x="128" y="414" width="540" height="7" rx="2" class="track"/>
-  <rect x="128" y="414" width="3.0" height="7" rx="2" class="g1"/>
-  <text x="680" y="418" class="mono">2,042 → <tspan fill="#38bdf8">3.26 ms</tspan> <tspan fill="#22c55e">(626×)</tspan></text>
+  <text x="24" y="451" class="lbl">g++ 14 -O0</text>
+  <rect x="128" y="437" width="540" height="7" rx="2" class="track"/>
+  <rect x="128" y="437" width="269.0" height="7" rx="2" class="cpu"/>
+  <rect x="128" y="446" width="540" height="7" rx="2" class="track"/>
+  <rect x="128" y="446" width="3.0" height="7" rx="2" class="g1"/>
+  <text x="680" y="450" class="mono">2,042 → <tspan fill="#38bdf8">3.26 ms</tspan> <tspan fill="#22c55e">(626×)</tspan></text>
 
   <!-- clang++ -O3: 1612.37 vs 3.26 -->
-  <text x="24" y="450" class="lbl">clang++ 23 -O3</text>
-  <rect x="128" y="436" width="540" height="7" rx="2" class="track"/>
-  <rect x="128" y="436" width="212.4" height="7" rx="2" class="cpu"/>
-  <rect x="128" y="445" width="540" height="7" rx="2" class="track"/>
-  <rect x="128" y="445" width="3.0" height="7" rx="2" class="g1"/>
-  <text x="680" y="449" class="mono">1,612 → <tspan fill="#38bdf8">3.26 ms</tspan> <tspan fill="#22c55e">(495×)</tspan></text>
+  <text x="24" y="482" class="lbl">clang++ 23 -O3</text>
+  <rect x="128" y="468" width="540" height="7" rx="2" class="track"/>
+  <rect x="128" y="468" width="212.4" height="7" rx="2" class="cpu"/>
+  <rect x="128" y="477" width="540" height="7" rx="2" class="track"/>
+  <rect x="128" y="477" width="3.0" height="7" rx="2" class="g1"/>
+  <text x="680" y="481" class="mono">1,612 → <tspan fill="#38bdf8">3.26 ms</tspan> <tspan fill="#22c55e">(495×)</tspan></text>
 
   <!-- clang++ -O0: 363.53 vs 3.26 -->
-  <text x="24" y="481" class="lbl">clang++ 23 -O0</text>
-  <rect x="128" y="467" width="540" height="7" rx="2" class="track"/>
-  <rect x="128" y="467" width="47.9" height="7" rx="2" class="cpu"/>
-  <rect x="128" y="476" width="540" height="7" rx="2" class="track"/>
-  <rect x="128" y="476" width="3.0" height="7" rx="2" class="g1"/>
-  <text x="680" y="480" class="mono">364 → <tspan fill="#38bdf8">3.26 ms</tspan> <tspan fill="#22c55e">(112×)</tspan></text>
+  <text x="24" y="513" class="lbl">clang++ 23 -O0</text>
+  <rect x="128" y="499" width="540" height="7" rx="2" class="track"/>
+  <rect x="128" y="499" width="47.9" height="7" rx="2" class="cpu"/>
+  <rect x="128" y="508" width="540" height="7" rx="2" class="track"/>
+  <rect x="128" y="508" width="3.0" height="7" rx="2" class="g1"/>
+  <text x="680" y="512" class="mono">364 → <tspan fill="#38bdf8">3.26 ms</tspan> <tspan fill="#22c55e">(112×)</tspan></text>
 
-  <text x="24" y="514" class="muted">Real CMake + Ninja (631.8 MiB .text emitted): 245,753 / 249,577 C/C++ funcs (98.47%) · 100K VRAM E2E: 23.04 ms (34.72 MLOC/s)</text>
+  <text x="24" y="546" class="muted">v0.7.0: Pinned/Streams/VRAM-pool (6.33 GB/s) · Parallel LLVM IR (2.2×) · GPUCXX_DIRECT_REPLACE=1 (17/30 zstd units direct)</text>
 </svg>

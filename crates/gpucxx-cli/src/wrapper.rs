@@ -19,6 +19,7 @@
 //!   and `<obj_stem>.gpucxx.json`, and optionally appends an NDJSON summary
 //!   record to `GPUCXX_SUMMARY_LOG`.
 
+use std::collections::HashSet;
 use std::env;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -191,6 +192,11 @@ fn env_flag_enabled(var: &str) -> bool {
 /// Returns `true` if `GPUCXX_LLVM_OFFLOAD=1` or `GPUCXX_OFFLOAD=1` is set.
 fn llvm_offload_enabled() -> bool {
     env_flag_enabled("GPUCXX_LLVM_OFFLOAD") || env_flag_enabled("GPUCXX_OFFLOAD")
+}
+
+/// Returns `true` if `GPUCXX_DIRECT_REPLACE=1` (or `true`/`yes`) is set.
+pub fn direct_replace_enabled() -> bool {
+    env_flag_enabled("GPUCXX_DIRECT_REPLACE")
 }
 
 /// Returns `true` if `GPUCXX_WRAPPER_VERBOSE=1` is set.
@@ -454,6 +460,221 @@ pub fn should_offload_cxx(args: &[String]) -> bool {
     true
 }
 
+/// Check CLI-level safety guards for `GPUCXX_DIRECT_REPLACE=1`.
+///
+/// Rejects debug info (`-g*`, `/Zi`, `/Z7`, `/ZI`, `/DEBUG`), LTO (`-flto*`, `/GL`),
+/// sanitizers (`-fsanitize=*`), coverage/profiling (`-fprofile-*`, `-fcoverage-*`,
+/// `--coverage`, `-pg`), `/showIncludes`, and non-compile invocations.
+/// Depfile flags (`-MD`, `-MMD`, `-MP`, `-MF`, `-MT`, `-MQ`) are permitted and
+/// forwarded to `clang++ -S -emit-llvm -o -` so Ninja still receives `.d` files.
+pub fn direct_replace_cli_eligible(args: &[String]) -> bool {
+    if !should_offload_cxx(args) {
+        return false;
+    }
+    let Some(obj) = extract_output_obj(args) else {
+        return false;
+    };
+    if obj == Path::new("-") {
+        return false;
+    }
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if flag_takes_separate_value(a) {
+            i += 2;
+            continue;
+        }
+        let lower = a.to_ascii_lowercase();
+
+        // Reject debug info flags.
+        if matches!(
+            a,
+            "-g" | "-g1"
+                | "-g2"
+                | "-g3"
+                | "-gcodeview"
+                | "-gsplit-dwarf"
+                | "-gline-tables-only"
+        ) || a.starts_with("-gdwarf")
+            || a.starts_with("-ggdb")
+            || matches!(lower.as_str(), "/zi" | "/z7" | "/debug")
+            || lower.starts_with("/debug:")
+        {
+            return false;
+        }
+
+        // Reject LTO flags.
+        if a == "-flto" || a.starts_with("-flto=") || lower == "/gl" {
+            return false;
+        }
+
+        // Reject sanitizers, profiling, and coverage flags.
+        if a.starts_with("-fsanitize=")
+            || a.starts_with("-fprofile-")
+            || a.starts_with("-fcoverage-")
+            || a == "--coverage"
+            || a == "-pg"
+        {
+            return false;
+        }
+
+        // Reject MSVC /showIncludes (requires stdout include stream) and preprocess-only -MG.
+        if lower == "/showincludes" || a == "-MG" {
+            return false;
+        }
+
+        i += 1;
+    }
+
+    true
+}
+
+/// Extract the names of all non-external global variable definitions (`@name = ... global|constant ...`)
+/// from textual LLVM IR.
+fn extract_defined_ll_globals(ll_text: &str) -> HashSet<String> {
+    let mut defined = HashSet::new();
+    for raw_line in ll_text.lines() {
+        let line = raw_line.trim_start();
+        if !line.starts_with('@') {
+            continue;
+        }
+        let rest = &line[1..];
+        let (name, after_name) = if let Some(quoted) = rest.strip_prefix('"') {
+            let Some(end_q) = quoted.find('"') else {
+                continue;
+            };
+            (&quoted[..end_q], &quoted[end_q + 1..])
+        } else {
+            let end = rest
+                .find(|c: char| {
+                    !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$' | '-'))
+                })
+                .unwrap_or(rest.len());
+            if end == 0 {
+                continue;
+            }
+            (&rest[..end], &rest[end..])
+        };
+
+        if name.starts_with("llvm.") {
+            continue;
+        }
+        let after_eq = match after_name.trim_start().strip_prefix('=') {
+            Some(s) => s,
+            None => continue,
+        };
+
+        // Scan linkage/attribute keywords up to `global` or `constant`.
+        let mut is_external_or_special = false;
+        let mut is_global_def = false;
+        for tok in after_eq.split_whitespace() {
+            let word = tok.split('(').next().unwrap_or(tok);
+            match word {
+                "global" | "constant" => {
+                    is_global_def = true;
+                    break;
+                }
+                "external"
+                | "extern_weak"
+                | "available_externally"
+                | "dllimport"
+                | "appending"
+                | "alias"
+                | "ifunc"
+                | "thread_local" => {
+                    is_external_or_special = true;
+                    break;
+                }
+                "private"
+                | "internal"
+                | "linkonce"
+                | "linkonce_odr"
+                | "weak"
+                | "weak_odr"
+                | "common"
+                | "unnamed_addr"
+                | "local_unnamed_addr"
+                | "dso_local"
+                | "dso_preemptable"
+                | "default"
+                | "hidden"
+                | "protected"
+                | "dllexport"
+                | "externally_initialized"
+                | "comdat"
+                | "addrspace" => {}
+                _ => break,
+            }
+        }
+
+        if is_global_def && !is_external_or_special {
+            defined.insert(name.to_string());
+        }
+    }
+    defined
+}
+
+/// Check IR-level safety guards for `GPUCXX_DIRECT_REPLACE=1`.
+///
+/// Ensures 100% of defined functions were lowered cleanly, no C++ EH/SEH,
+/// no global constructors/destructors, no LLVM aliases/weak symbols/vtables,
+/// no thread-local storage, and no dropped initialized globals.
+pub fn direct_replace_ir_eligible(
+    ll_text: &str,
+    module: &IrModule,
+    report: &gpucxx_llvm::LlvmImportReport,
+) -> bool {
+    if report.total_fns == 0
+        || report.imported_fns != report.total_fns
+        || report.skipped_fns != 0
+        || module.funcs.is_empty()
+    {
+        return false;
+    }
+
+    // No C++ exception handling / Windows SEH.
+    if ll_text.contains("landingpad ")
+        || ll_text.contains("catchpad ")
+        || ll_text.contains("cleanuppad ")
+        || ll_text.contains("personality ")
+    {
+        return false;
+    }
+
+    // No global constructors/destructors.
+    if ll_text.contains("@llvm.global_ctors") || ll_text.contains("@llvm.global_dtors") {
+        return false;
+    }
+
+    // No LLVM aliases, weak global definitions, or MSVC/Itanium vtables.
+    if ll_text.contains(" = alias ")
+        || ll_text.contains(" = weak ")
+        || ll_text.contains("??_7")
+        || ll_text.contains("@_ZTV")
+    {
+        return false;
+    }
+
+    // No thread-local variables.
+    if ll_text.contains("thread_local") {
+        return false;
+    }
+
+    // Every non-external global defined in the module that is referenced in
+    // `module.extern_symbols` must be present in `module.data_symbols`.
+    let defined_globals = extract_defined_ll_globals(ll_text);
+    for sym in &module.extern_symbols {
+        if defined_globals.contains(sym)
+            && !module.data_symbols.iter().any(|d| d.name == *sym)
+        {
+            return false;
+        }
+    }
+
+    true
+}
+
 /// Rewrite compiler arguments for a sidecar `clang++ -S -emit-llvm -o <ll_out>`
 /// invocation:
 /// - Strips `-c` / `/c`, `-o <obj>` / `/Fo<obj>`, dependency-file flags
@@ -461,8 +682,17 @@ pub fn should_offload_cxx(args: &[String]) -> bool {
 ///   linker/LTO flags that conflict with `-S -emit-llvm`.
 /// - When wrapping MSVC `cl.exe` / `clang-cl`, translates common `/I`, `/D`,
 ///   `/U`, `/std:`, and `/O` flags to Clang syntax and drops MSVC-only `/` flags.
-/// - Appends `-S -emit-llvm -o <ll_out>`.
+/// - Appends `-S -emit-llvm -o <ll_out>` (pass `Path::new("-")` for stdout RAM pipe).
 pub fn build_emit_llvm_args(compiler: &str, args: &[String], ll_out: &Path) -> Vec<String> {
+    build_emit_llvm_args_inner(compiler, args, ll_out, false)
+}
+
+fn build_emit_llvm_args_inner(
+    compiler: &str,
+    args: &[String],
+    ll_out: &Path,
+    preserve_depfiles: bool,
+) -> Vec<String> {
     let msvc = is_msvc_style_compiler(compiler);
     let mut out = Vec::with_capacity(args.len() + 4);
     let mut i = 0;
@@ -489,16 +719,22 @@ pub fn build_emit_llvm_args(compiler: &str, args: &[String], ll_out: &Path) -> V
             continue;
         }
 
-        // Strip dependency-generation flags so sidecar emission never clobbers `.d` files.
-        if matches!(a, "-MF" | "-MT" | "-MQ") {
-            i += 2;
-            continue;
-        }
-        if matches!(a, "-MD" | "-MMD" | "-MP" | "/showIncludes")
-            || a.starts_with("-MF")
-            || a.starts_with("-MT")
-            || a.starts_with("-MQ")
-        {
+        // Strip dependency-generation flags in sidecar mode so sidecar emission never
+        // clobbers `.d` files; preserve them in direct-replace mode so Ninja gets its `.d`.
+        if !preserve_depfiles {
+            if matches!(a, "-MF" | "-MT" | "-MQ") {
+                i += 2;
+                continue;
+            }
+            if matches!(a, "-MD" | "-MMD" | "-MP" | "/showIncludes")
+                || a.starts_with("-MF")
+                || a.starts_with("-MT")
+                || a.starts_with("-MQ")
+            {
+                i += 1;
+                continue;
+            }
+        } else if a == "/showIncludes" {
             i += 1;
             continue;
         }
@@ -664,12 +900,6 @@ pub fn resolve_offload_dir(args: &[String], env_override: Option<&str>) -> PathB
         return PathBuf::from(".");
     }
     env::temp_dir()
-}
-
-fn temp_ll_path(unit_stem: &str) -> PathBuf {
-    let pid = std::process::id();
-    let safe = sanitize_filename(unit_stem);
-    env::temp_dir().join(format!("gpucxx_wrap_{safe}_{pid}.ll"))
 }
 
 /// Escape a string for safe embedding inside a JSON string literal.
@@ -1341,31 +1571,25 @@ fn try_offload_llvm(compiler: &str, args: &[String]) {
         }
     };
 
-    let ll_path = temp_ll_path(&unit_stem);
-    let ll_args = build_emit_llvm_args(compiler, args, &ll_path);
-
-    let shadow_ok = Command::new(&emit_compiler)
+    // In-memory RAM pipe: emit textual LLVM IR directly to stdout (`-o -`),
+    // eliminating disk write/read/delete of temporary `gpucxx_wrap_*.ll` files.
+    let ll_args = build_emit_llvm_args(compiler, args, Path::new("-"));
+    let output = match Command::new(&emit_compiler)
         .args(&ll_args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+        .output()
+    {
+        Ok(o) => o,
+        Err(_) => return,
+    };
 
-    if !shadow_ok || !ll_path.exists() {
-        let _ = std::fs::remove_file(&ll_path);
+    if !output.status.success() || output.stdout.is_empty() {
         return;
     }
 
-    let ll_text = match std::fs::read_to_string(&ll_path) {
-        Ok(t) => t,
-        Err(_) => {
-            let _ = std::fs::remove_file(&ll_path);
-            return;
-        }
-    };
-    let _ = std::fs::remove_file(&ll_path);
+    let ll_text = String::from_utf8_lossy(&output.stdout);
 
     let requested_backend = env::var("GPUCXX_BACKEND").unwrap_or_else(|_| "auto".to_string());
     let t_parse = Instant::now();
@@ -1548,12 +1772,214 @@ fn try_offload_llvm(compiler: &str, args: &[String]) {
     }
 }
 
+/// Attempt safe direct object replacement (`GPUCXX_DIRECT_REPLACE=1`):
+/// emits LLVM IR via in-memory RAM pipe (`-S -emit-llvm -o -`, preserving depfile
+/// flags for Ninja/Make), checks all CLI and IR safety guards, compiles the module
+/// via daemon/GPU/CPU, and writes the COFF `.obj` or ELF64 `.o` directly to the
+/// target `-o <obj>` / `/Fo<obj>` path without invoking the native x86-64 backend.
+///
+/// Returns `Some(0)` if direct replacement succeeded, or `None` to fall back
+/// transparently to the native compiler.
+pub fn try_direct_replace(compiler: &str, args: &[String]) -> Option<i32> {
+    if !direct_replace_cli_eligible(args) {
+        return None;
+    }
+    let target_obj = extract_output_obj(args)?;
+    let unit_stem = extract_unit_stem(args);
+    let compiler_tag = compiler
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(compiler)
+        .to_string();
+
+    let emit_compiler: PathBuf = if is_direct_clang(compiler) {
+        PathBuf::from(compiler)
+    } else {
+        discover_clangxx()?
+    };
+
+    // Emit textual LLVM IR once over stdout RAM pipe, preserving `-MD`/`-MF`/`-MT`
+    // so Ninja/Make still receive their exact `.d` dependency file.
+    let ll_args = build_emit_llvm_args_inner(compiler, args, Path::new("-"), true);
+    let output = Command::new(&emit_compiler)
+        .args(&ll_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+
+    if !output.status.success() || output.stdout.is_empty() {
+        return None;
+    }
+
+    let ll_text = String::from_utf8_lossy(&output.stdout);
+    let t_parse = Instant::now();
+    let (mut module, report) = gpucxx_llvm::parse_llvm_ir_with_report(&ll_text).ok()?;
+
+    if !direct_replace_ir_eligible(&ll_text, &module, &report) {
+        if wrapper_verbose_enabled() {
+            eprintln!(
+                "[gpucxx-wrapper] unit={unit_stem} direct-replace skipped by IR safety guard (imported={}/{}); falling back to native compiler",
+                report.imported_fns, report.total_fns
+            );
+        }
+        return None;
+    }
+
+    let total_funcs = report.total_fns.max(module.funcs.len());
+    let requested_backend = env::var("GPUCXX_BACKEND").unwrap_or_else(|_| "auto".to_string());
+    let abi = TargetAbi::host_default();
+    let emit_elf = matches!(abi, TargetAbi::SysV);
+
+    let daemon_result = env::var("GPUCXX_DAEMON")
+        .ok()
+        .and_then(|v| crate::daemon::resolve_daemon_addr(Some(&v)))
+        .and_then(|addr| {
+            let ll_parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
+            match crate::daemon::daemon_compile_ir(&addr, &module, abi, emit_elf, true) {
+                Ok(reply) if reply.text_bytes > 0 && !reply.obj_bytes.is_empty() => Some((
+                    reply.obj_bytes,
+                    format!("daemon:{} (direct)", reply.backend),
+                    reply.codegen_ms,
+                    ll_parse_ms,
+                    reply.text_bytes as usize,
+                    module.func_names.clone(),
+                )),
+                Ok(_) => None,
+                Err(err) => {
+                    if wrapper_verbose_enabled() {
+                        eprintln!(
+                            "[gpucxx-wrapper] unit={unit_stem} direct-replace daemon `{addr}` unavailable ({err}); falling back to local codegen"
+                        );
+                    }
+                    None
+                }
+            }
+        });
+
+    let (obj_bytes, backend_label, cg_ms, ll_parse_ms, text_bytes, offloaded_names) =
+        if let Some(d) = daemon_result {
+            d
+        } else {
+            optimize_ir_module(&mut module);
+            let ll_parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
+            let (res, base_backend, cg_ms) =
+                codegen_ir_module(&module, &requested_backend, abi).ok()?;
+
+            // Require 100% of functions to compile cleanly before replacing the target object.
+            if res.metas.len() != module.funcs.len()
+                || res.metas.iter().any(|m| m.status != 0)
+            {
+                return None;
+            }
+            let text_bytes: usize = res.metas.iter().map(|m| m.code_len as usize).sum();
+            if text_bytes == 0 {
+                return None;
+            }
+            let obj_bytes = if emit_elf {
+                write_elf64_x86_64(&res)
+            } else {
+                write_coff_x64(&res)
+            };
+            let direct_backend = format!("{base_backend} (direct)");
+            (
+                obj_bytes,
+                direct_backend,
+                cg_ms,
+                ll_parse_ms,
+                text_bytes,
+                res.func_names,
+            )
+        };
+
+    if obj_bytes.is_empty() || offloaded_names.len() != total_funcs {
+        return None;
+    }
+
+    if let Some(parent) = target_obj.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    if std::fs::write(&target_obj, &obj_bytes).is_err() {
+        return None;
+    }
+
+    let obj_size = obj_bytes.len();
+    let obj_path_str = target_obj.to_string_lossy().into_owned();
+    let env_dir = env::var("GPUCXX_OFFLOAD_DIR").ok();
+    let out_dir = resolve_offload_dir(args, env_dir.as_deref());
+    let _ = std::fs::create_dir_all(&out_dir);
+    let safe_stem = sanitize_filename(&unit_stem);
+    let json_path = out_dir.join(format!("{safe_stem}.gpucxx.json"));
+
+    let manifest = OffloadManifest {
+        unit: &unit_stem,
+        compiler: &compiler_tag,
+        backend: &backend_label,
+        total_funcs,
+        offloaded_funcs: offloaded_names.len(),
+        total_text_bytes: text_bytes,
+        obj_bytes: obj_size,
+        ll_parse_ms,
+        codegen_ms: cg_ms,
+        obj_path: &obj_path_str,
+        func_names: &offloaded_names,
+    };
+    let json_text = format_offload_manifest(&manifest);
+    let _ = std::fs::write(&json_path, json_text.as_bytes());
+
+    eprintln!(
+        "[gpucxx-wrapper] unit={unit_stem} compiler={compiler_tag} direct-replace={}/{total_funcs} funcs ({text_bytes} B x86-64 on {backend_label}) -> {}",
+        offloaded_names.len(),
+        target_obj.display()
+    );
+
+    record_unit_summary(&UnitSummaryRecord {
+        unit: &unit_stem,
+        compiler: &compiler_tag,
+        backend: &backend_label,
+        total_funcs,
+        offloaded_funcs: offloaded_names.len(),
+        text_bytes,
+        obj_bytes: obj_size,
+        ll_parse_ms,
+        codegen_ms: cg_ms,
+        obj_path: &obj_path_str,
+    });
+
+    Some(0)
+}
+
 /// Execute `compiler` transparently with `args` (inheriting stdio and
-/// propagating its exact exit code). When `compiler` succeeds and
-/// `GPUCXX_LLVM_OFFLOAD=1` (or `GPUCXX_OFFLOAD=1`) is enabled for a real `-c`
-/// compilation, runs sidecar LLVM IR offload to emit `.gpucxx.{obj,o}` and
-/// `.gpucxx.json`.
+/// propagating its exact exit code).
+///
+/// - When `GPUCXX_DIRECT_REPLACE=1` is set and all CLI + IR safety guards pass,
+///   emits the target object file directly via `gpucxx` and returns `0` without
+///   invoking the native compiler x86-64 backend (falling back cleanly to the
+///   native compiler if any guard fails).
+/// - Otherwise runs `compiler` verbatim; if it succeeds and
+///   `GPUCXX_LLVM_OFFLOAD=1` (or `GPUCXX_OFFLOAD=1`) is enabled for a real `-c`
+///   compilation, runs sidecar LLVM IR offload to emit `.gpucxx.{obj,o}` and
+///   `.gpucxx.json`.
 pub fn run_wrapper(compiler: &str, args: &[String]) -> i32 {
+    if direct_replace_enabled() && direct_replace_cli_eligible(args) {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            try_direct_replace(compiler, args)
+        })) {
+            Ok(Some(code)) => return code,
+            Ok(None) => {}
+            Err(_) => {
+                if wrapper_verbose_enabled() {
+                    eprintln!(
+                        "[gpucxx-wrapper] warning: direct-replace panicked; falling back to native compiler"
+                    );
+                }
+            }
+        }
+    }
+
     let status = match Command::new(compiler)
         .args(args)
         .stdin(Stdio::inherit())
@@ -2372,6 +2798,287 @@ int main() {
         );
         let norm = stdout.replace("\r\n", "\n");
         assert_eq!(norm, "STANDALONE_OK prev=100 final=144 sqrt=12\n");
+
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
+
+    #[test]
+    fn direct_replace_guards_reject_debug_lto_eh_and_ctors() {
+        use gpucxx_ir::{DataSymbol, IrFuncHeader, IrInst, IrOp, SymbolLinkage};
+        use gpucxx_llvm::LlvmImportReport;
+
+        let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+        // Clean -O2 compile with Ninja depfile flags -> eligible!
+        assert!(direct_replace_cli_eligible(&s(&[
+            "-O2",
+            "-std=c++20",
+            "-MD",
+            "-MT",
+            "build/unit.obj",
+            "-MF",
+            "build/unit.obj.d",
+            "-c",
+            "src/unit.cpp",
+            "-o",
+            "build/unit.obj",
+        ])));
+
+        // RAM pipe `-o -` in build_emit_llvm_args and depfile preservation in inner helper.
+        let pipe_args = build_emit_llvm_args(
+            "clang++",
+            &s(&["-O2", "-MD", "-MF", "u.d", "-c", "u.cpp", "-o", "u.obj"]),
+            Path::new("-"),
+        );
+        assert_eq!(pipe_args[pipe_args.len() - 4], "-S");
+        assert_eq!(pipe_args[pipe_args.len() - 3], "-emit-llvm");
+        assert_eq!(pipe_args[pipe_args.len() - 2], "-o");
+        assert_eq!(pipe_args[pipe_args.len() - 1], "-");
+        assert!(!pipe_args.contains(&"-MD".to_string()));
+
+        let direct_pipe_args = build_emit_llvm_args_inner(
+            "clang++",
+            &s(&["-O2", "-MD", "-MF", "u.d", "-c", "u.cpp", "-o", "u.obj"]),
+            Path::new("-"),
+            true,
+        );
+        assert!(direct_pipe_args.contains(&"-MD".to_string()));
+        assert!(direct_pipe_args.contains(&"-MF".to_string()));
+        assert!(direct_pipe_args.contains(&"u.d".to_string()));
+        assert_eq!(direct_pipe_args[direct_pipe_args.len() - 1], "-");
+
+        // Debug info flags -> rejected!
+        for dbg in ["-g", "-g1", "-g2", "-g3", "-gdwarf-4", "/Zi", "/Z7", "/ZI", "/DEBUG"] {
+            assert!(
+                !direct_replace_cli_eligible(&s(&[dbg, "-O2", "-c", "a.cpp", "-o", "a.obj"])),
+                "expected debug flag `{dbg}` to be rejected"
+            );
+        }
+
+        // LTO flags -> rejected!
+        for lto in ["-flto", "-flto=thin", "/GL"] {
+            assert!(
+                !direct_replace_cli_eligible(&s(&[lto, "-O2", "-c", "a.cpp", "-o", "a.obj"])),
+                "expected LTO flag `{lto}` to be rejected"
+            );
+        }
+
+        // Sanitizers & coverage/profiling -> rejected!
+        for flag in [
+            "-fsanitize=address",
+            "-fprofile-generate",
+            "-fcoverage-mapping",
+            "--coverage",
+        ] {
+            assert!(
+                !direct_replace_cli_eligible(&s(&[flag, "-O2", "-c", "a.cpp", "-o", "a.obj"])),
+                "expected flag `{flag}` to be rejected"
+            );
+        }
+
+        // Missing -o target -> rejected!
+        assert!(!direct_replace_cli_eligible(&s(&["-O2", "-c", "a.cpp"])));
+
+        // IR-level guards: construct a clean baseline module + report.
+        let clean_mod = IrModule {
+            func_names: vec!["add".to_string()],
+            func_linkages: vec![SymbolLinkage::External],
+            funcs: vec![IrFuncHeader {
+                inst_offset: 0,
+                inst_count: 1,
+                reg_count: 1,
+                param_count: 0,
+            }],
+            insts: vec![IrInst::new(IrOp::Ret, 0, 0, 0, 0)],
+            extern_symbols: vec!["g_lut".to_string(), "ext_fn".to_string()],
+            data_symbols: vec![DataSymbol {
+                name: "g_lut".to_string(),
+                align: 8,
+                bytes: vec![1, 0, 0, 0, 0, 0, 0, 0],
+                writable: false,
+                linkage: SymbolLinkage::Internal,
+            }],
+        };
+        let clean_report = LlvmImportReport {
+            total_fns: 1,
+            imported_fns: 1,
+            skipped_fns: 0,
+            skip_reasons: Vec::new(),
+        };
+        let clean_ll = "@g_lut = internal constant i64 1\n@ext_fn = external global i64\ndefine i64 @add() { ret i64 0 }\n";
+        assert!(direct_replace_ir_eligible(clean_ll, &clean_mod, &clean_report));
+
+        // Skipped function -> rejected!
+        let partial_report = LlvmImportReport {
+            total_fns: 2,
+            imported_fns: 1,
+            skipped_fns: 1,
+            skip_reasons: vec![("bad".to_string(), "unsupported".to_string())],
+        };
+        assert!(!direct_replace_ir_eligible(clean_ll, &clean_mod, &partial_report));
+
+        // EH / SEH -> rejected!
+        for eh_ll in [
+            "define void @f() personality ptr @__gxx_personality_v0 { ret void }",
+            "define void @f() { %lp = landingpad { ptr, i32 } cleanup ret void }",
+            "define void @f() { %cp = catchpad within none [] ret void }",
+            "define void @f() { %cl = cleanuppad within none [] ret void }",
+        ] {
+            assert!(
+                !direct_replace_ir_eligible(eh_ll, &clean_mod, &clean_report),
+                "expected EH IR to be rejected: {eh_ll}"
+            );
+        }
+
+        // Global ctors/dtors -> rejected!
+        assert!(!direct_replace_ir_eligible(
+            "@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] zeroinitializer",
+            &clean_mod,
+            &clean_report
+        ));
+        assert!(!direct_replace_ir_eligible(
+            "@llvm.global_dtors = appending global [1 x { i32, ptr, ptr }] zeroinitializer",
+            &clean_mod,
+            &clean_report
+        ));
+
+        // Aliases, weak globals, vtables, thread_local -> rejected!
+        for bad_ll in [
+            "@foo = alias i64 (), ptr @add",
+            "@bar = weak global i64 0",
+            "@\"??_7Base@@6B@\" = linkonce_odr constant [1 x ptr] zeroinitializer",
+            "@_ZTV4Base = constant [1 x ptr] zeroinitializer",
+            "@tls_x = thread_local global i64 0",
+        ] {
+            assert!(
+                !direct_replace_ir_eligible(bad_ll, &clean_mod, &clean_report),
+                "expected IR to be rejected: {bad_ll}"
+            );
+        }
+
+        // Dropped defined global referenced in extern_symbols -> rejected!
+        let missing_global_ll = "@g_lut = internal constant i64 1\n@dropped_tbl = internal global i64 42\n";
+        let mut mod_with_dropped = clean_mod.clone();
+        mod_with_dropped.extern_symbols.push("dropped_tbl".to_string());
+        assert!(!direct_replace_ir_eligible(
+            missing_global_ll,
+            &mod_with_dropped,
+            &clean_report
+        ));
+    }
+
+    #[test]
+    fn e2e_direct_replace_compiles_links_and_runs_cpp20_without_host_backend() {
+        let Some(clangxx) = discover_clangxx() else {
+            eprintln!(
+                "skipping e2e_direct_replace_compiles_links_and_runs_cpp20_without_host_backend (clang++ not found)"
+            );
+            return;
+        };
+
+        let work_dir = env::temp_dir().join(format!(
+            "gpucxx_e2e_direct_replace_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&work_dir);
+        std::fs::create_dir_all(&work_dir).expect("create direct_replace temp dir");
+
+        let src_path = work_dir.join("direct_unit.cpp");
+        let src = r#"#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+
+static std::atomic<int64_t> g_counter{81};
+
+int main() {
+    int64_t prev = g_counter.fetch_add(19, std::memory_order_seq_cst);
+    int64_t cur = g_counter.load(std::memory_order_seq_cst);
+    int64_t root = static_cast<int64_t>(std::sqrt(static_cast<double>(cur)));
+    std::printf(
+        "DIRECT_REPLACE_OK prev=%lld cur=%lld sqrt=%lld\n",
+        static_cast<long long>(prev),
+        static_cast<long long>(cur),
+        static_cast<long long>(root));
+    return (prev == 81 && cur == 100 && root == 10) ? 0 : 1;
+}
+"#;
+        std::fs::write(&src_path, src).expect("write direct_unit.cpp");
+
+        let obj_ext = if cfg!(windows) { "obj" } else { "o" };
+        let obj_path = work_dir.join(format!("direct_unit.{obj_ext}"));
+        let dep_path = work_dir.join("direct_unit.d");
+        let args = vec![
+            "-std=c++20".to_string(),
+            "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH".to_string(),
+            "-D_NO_CRT_STDIO_INLINE".to_string(),
+            "-O2".to_string(),
+            "-MD".to_string(),
+            "-MF".to_string(),
+            dep_path.to_string_lossy().into_owned(),
+            "-c".to_string(),
+            src_path.to_string_lossy().into_owned(),
+            "-o".to_string(),
+            obj_path.to_string_lossy().into_owned(),
+        ];
+
+        // Invoke direct-replace path directly (verifies host x86-64 backend is NOT used).
+        let rc = try_direct_replace(&clangxx.to_string_lossy(), &args)
+            .expect("try_direct_replace should succeed on clean C++20 atomic+sqrt+printf TU");
+        assert_eq!(rc, 0);
+        assert!(
+            obj_path.is_file(),
+            "expected direct-replace object at {}",
+            obj_path.display()
+        );
+        assert!(
+            dep_path.is_file(),
+            "expected Ninja depfile at {}",
+            dep_path.display()
+        );
+
+        // Verify the manifest was emitted with a `(direct)` backend tag.
+        let manifest_path = work_dir.join("direct_unit.gpucxx.json");
+        let manifest_text =
+            std::fs::read_to_string(&manifest_path).expect("read direct_unit.gpucxx.json");
+        assert!(
+            manifest_text.contains("(direct)"),
+            "expected `(direct)` backend tag in manifest:\n{manifest_text}"
+        );
+
+        // Link the gpucxx-generated object with clang++ and execute the binary!
+        let exe_path = work_dir.join(if cfg!(windows) {
+            "direct_app.exe"
+        } else {
+            "direct_app"
+        });
+        let link_out = Command::new(&clangxx)
+            .arg(&obj_path)
+            .arg("-o")
+            .arg(&exe_path)
+            .output()
+            .expect("link direct-replace object with clang++");
+        assert!(
+            link_out.status.success() && exe_path.is_file(),
+            "clang++ link of direct-replace object failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&link_out.stdout),
+            String::from_utf8_lossy(&link_out.stderr)
+        );
+
+        let run_out = Command::new(&exe_path)
+            .output()
+            .expect("execute direct_app");
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        let stderr = String::from_utf8_lossy(&run_out.stderr);
+        assert!(
+            run_out.status.success(),
+            "direct_app failed (code={:?}):\nstdout: {stdout}\nstderr: {stderr}",
+            run_out.status.code()
+        );
+        assert_eq!(
+            stdout.replace("\r\n", "\n"),
+            "DIRECT_REPLACE_OK prev=81 cur=100 sqrt=10\n"
+        );
 
         let _ = std::fs::remove_dir_all(&work_dir);
     }

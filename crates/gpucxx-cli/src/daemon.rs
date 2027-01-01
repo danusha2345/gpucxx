@@ -27,6 +27,7 @@
 //!     -> on `status = 1`:
 //!     `[1u8][err_len: u32 LE][err_utf8]`
 
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
@@ -40,7 +41,8 @@ use gpucxx_codegen::{
 };
 use gpucxx_cuda::GpuCompilerContext;
 use gpucxx_ir::{
-    CodegenResult, DataSymbol, IrFuncHeader, IrInst, IrModule, SymbolLinkage, TargetAbi,
+    CodeReloc, CodegenFuncMeta, CodegenResult, DataSymbol, IrFuncHeader, IrInst, IrModule, IrOp,
+    SymbolLinkage, TargetAbi,
 };
 
 use crate::{find_kernel_binary, format_gpu_device_label};
@@ -60,6 +62,12 @@ const STATUS_ERR: u8 = 1;
 
 /// Upper bound on single frame payload (256 MiB) to guard against corrupt frames.
 const MAX_PAYLOAD_LEN: usize = 256 * 1024 * 1024;
+/// Bounded in-memory content-addressed `.obj`/`.o` cache limits.
+const MAX_CACHE_ENTRIES: usize = 512;
+const MAX_CACHE_BYTES: usize = 128 * 1024 * 1024;
+/// GPU micro-batch coalescing limits per worker launch.
+const MAX_BATCH_JOBS: usize = 32;
+const MAX_BATCH_INSTS: usize = 200_000;
 /// Short TCP connect timeout so unreachable daemons fall back immediately.
 const CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_millis(150);
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -111,6 +119,8 @@ struct DaemonStats {
     requests: AtomicU64,
     funcs_compiled: AtomicU64,
     text_bytes: AtomicU64,
+    cache_hits: AtomicU64,
+    batches_coalesced: AtomicU64,
     stopping: AtomicBool,
 }
 
@@ -121,6 +131,8 @@ impl DaemonStats {
             requests: AtomicU64::new(0),
             funcs_compiled: AtomicU64::new(0),
             text_bytes: AtomicU64::new(0),
+            cache_hits: AtomicU64::new(0),
+            batches_coalesced: AtomicU64::new(0),
             stopping: AtomicBool::new(false),
         }
     }
@@ -130,8 +142,10 @@ impl DaemonStats {
         let requests = self.requests.load(Ordering::Relaxed);
         let funcs_compiled = self.funcs_compiled.load(Ordering::Relaxed);
         let text_bytes = self.text_bytes.load(Ordering::Relaxed);
+        let cache_hits = self.cache_hits.load(Ordering::Relaxed);
+        let batches_coalesced = self.batches_coalesced.load(Ordering::Relaxed);
         format!(
-            "{{\"version\":\"{}\",\"backend\":\"{}\",\"device\":\"{}\",\"gpus\":{},\"uptime_s\":{:.3},\"requests\":{},\"funcs_compiled\":{},\"text_bytes\":{}}}",
+            "{{\"version\":\"{}\",\"backend\":\"{}\",\"device\":\"{}\",\"gpus\":{},\"uptime_s\":{:.3},\"requests\":{},\"funcs_compiled\":{},\"text_bytes\":{},\"cache_hits\":{},\"batches_coalesced\":{}}}",
             json_escape(env!("CARGO_PKG_VERSION")),
             json_escape(backend),
             json_escape(device),
@@ -139,9 +153,249 @@ impl DaemonStats {
             uptime_s,
             requests,
             funcs_compiled,
-            text_bytes
+            text_bytes,
+            cache_hits,
+            batches_coalesced
         )
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct CacheKey {
+    h1: u64,
+    h2: u64,
+    len: usize,
+}
+
+#[derive(Clone)]
+struct CachedObject {
+    backend_label: String,
+    text_bytes: u32,
+    compiled_funcs: u64,
+    obj_bytes: Vec<u8>,
+}
+
+/// Thread-safe bounded content-addressed `.obj`/`.o` cache (FIFO eviction,
+/// capped at `MAX_CACHE_ENTRIES` entries and `MAX_CACHE_BYTES` total bytes).
+struct ObjCache {
+    map: HashMap<CacheKey, CachedObject>,
+    order: VecDeque<CacheKey>,
+    total_bytes: usize,
+}
+
+impl ObjCache {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn get(&self, key: &CacheKey) -> Option<CachedObject> {
+        self.map.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: CacheKey, value: CachedObject) {
+        let entry_bytes = value.obj_bytes.len();
+        if entry_bytes > MAX_CACHE_BYTES {
+            return;
+        }
+        if self.map.contains_key(&key) {
+            return;
+        }
+        while self.map.len() >= MAX_CACHE_ENTRIES
+            || self.total_bytes.saturating_add(entry_bytes) > MAX_CACHE_BYTES
+        {
+            let Some(evict_key) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.map.remove(&evict_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.obj_bytes.len());
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+        self.map.insert(key, value);
+        self.order.push_back(key);
+    }
+}
+
+/// Dual-seed 128-bit FNV-1a hash + payload length for content-addressed caching
+/// (zero external crate dependencies). The `OP_COMPILE_IR` payload begins with
+/// `(abi, emit_elf, optimize)` followed by the entire serialized `IrModule`.
+fn compute_payload_cache_key(payload: &[u8]) -> CacheKey {
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01B3;
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4 ^ ((payload.len() as u64).rotate_left(17));
+    for (idx, &b) in payload.iter().enumerate() {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(FNV_PRIME);
+        h2 ^= (b as u64).wrapping_add((idx as u64) & 0xFF);
+        h2 = h2.wrapping_mul(FNV_PRIME).rotate_left(5);
+    }
+    CacheKey {
+        h1,
+        h2,
+        len: payload.len(),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BatchJobSlice {
+    func_base: usize,
+    func_count: usize,
+    extern_base: u32,
+}
+
+/// Concatenate multiple `IrModule`s into a single combined `IrModule` for a single
+/// coalesced GPU kernel launch (shifting `inst_offset`, remapping `IrOp::Call`
+/// targets by per-job `func_base`, and remapping `CallExtern`/`GlobalAddr`
+/// `symbol_idx` into disjoint ranges of `combined.extern_symbols`).
+fn coalesce_ir_batch(modules: &[&IrModule]) -> (IrModule, Vec<BatchJobSlice>) {
+    let total_funcs: usize = modules.iter().map(|m| m.funcs.len()).sum();
+    let total_insts: usize = modules.iter().map(|m| m.insts.len()).sum();
+    let total_externs: usize = modules.iter().map(|m| m.extern_symbols.len()).sum();
+
+    let mut combined = IrModule {
+        func_names: Vec::with_capacity(total_funcs),
+        func_linkages: Vec::with_capacity(total_funcs),
+        funcs: Vec::with_capacity(total_funcs),
+        insts: Vec::with_capacity(total_insts),
+        extern_symbols: Vec::with_capacity(total_externs),
+        data_symbols: Vec::new(),
+    };
+    let mut slices = Vec::with_capacity(modules.len());
+
+    let call_op = IrOp::Call as u16;
+    let call_extern_op = IrOp::CallExtern as u16;
+    let global_addr_op = IrOp::GlobalAddr as u16;
+
+    for m in modules {
+        let func_base = combined.funcs.len();
+        let inst_base = combined.insts.len() as u32;
+        let extern_base = combined.extern_symbols.len() as u32;
+
+        combined.func_names.extend(m.func_names.iter().cloned());
+        for f_idx in 0..m.funcs.len() {
+            let lk = m
+                .func_linkages
+                .get(f_idx)
+                .copied()
+                .unwrap_or(SymbolLinkage::External);
+            combined.func_linkages.push(lk);
+        }
+
+        for f in &m.funcs {
+            combined.funcs.push(IrFuncHeader {
+                inst_offset: f.inst_offset + inst_base,
+                inst_count: f.inst_count,
+                reg_count: f.reg_count,
+                param_count: f.param_count,
+            });
+        }
+
+        for inst in &m.insts {
+            let mut remapped = *inst;
+            if remapped.op == call_op {
+                remapped.imm += func_base as i64;
+            } else if remapped.op == call_extern_op || remapped.op == global_addr_op {
+                remapped.imm += extern_base as i64;
+            }
+            combined.insts.push(remapped);
+        }
+
+        combined
+            .extern_symbols
+            .extend(m.extern_symbols.iter().cloned());
+
+        slices.push(BatchJobSlice {
+            func_base,
+            func_count: m.funcs.len(),
+            extern_base,
+        });
+    }
+
+    (combined, slices)
+}
+
+/// Slice a coalesced `CodegenResult` cleanly back into one `CodegenResult` per
+/// original `IrModule` in the batch, preserving exact per-job `code`, `metas`,
+/// `relocs`, `func_names`, `func_linkages`, `extern_symbols`, and `data_symbols`.
+fn split_codegen_batch(
+    combined: &CodegenResult,
+    slices: &[BatchJobSlice],
+    orig_modules: &[&IrModule],
+) -> Vec<CodegenResult> {
+    let mut results = Vec::with_capacity(slices.len());
+
+    for (slice, orig) in slices.iter().zip(orig_modules.iter()) {
+        let f_start = slice.func_base;
+        let f_end = f_start + slice.func_count;
+        let job_metas_raw = &combined.metas[f_start..f_end];
+
+        let mut min_off = u32::MAX;
+        let mut max_end = 0u32;
+        for m in job_metas_raw {
+            if m.code_len > 0 {
+                min_off = min_off.min(m.code_offset);
+                max_end = max_end.max(m.code_offset.saturating_add(m.code_len));
+            }
+        }
+
+        let (code, base_off) = if min_off <= max_end && max_end as usize <= combined.code.len() {
+            (combined.code[min_off as usize..max_end as usize].to_vec(), min_off)
+        } else {
+            (Vec::new(), 0)
+        };
+
+        let metas: Vec<CodegenFuncMeta> = job_metas_raw
+            .iter()
+            .map(|m| CodegenFuncMeta {
+                code_offset: if m.code_len > 0 {
+                    m.code_offset - base_off
+                } else {
+                    0
+                },
+                code_len: m.code_len,
+                status: m.status,
+                reserved: m.reserved,
+            })
+            .collect();
+
+        let extern_end = slice.extern_base.saturating_add(orig.extern_symbols.len() as u32);
+        let relocs: Vec<CodeReloc> = if min_off <= max_end {
+            combined
+                .relocs
+                .iter()
+                .filter(|r| {
+                    r.code_offset >= min_off
+                        && r.code_offset < max_end
+                        && r.symbol_idx >= slice.extern_base
+                        && r.symbol_idx < extern_end
+                })
+                .map(|r| CodeReloc {
+                    code_offset: r.code_offset - base_off,
+                    symbol_idx: r.symbol_idx - slice.extern_base,
+                    kind: r.kind,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        results.push(CodegenResult {
+            abi: combined.abi,
+            func_names: orig.func_names.clone(),
+            func_linkages: orig.func_linkages.clone(),
+            metas,
+            code,
+            extern_symbols: orig.extern_symbols.clone(),
+            data_symbols: orig.data_symbols.clone(),
+            relocs,
+        });
+    }
+
+    results
 }
 
 struct GpuCompileJob {
@@ -158,7 +412,8 @@ struct DaemonState {
     device_name: String,
     backend_label: String,
     wake_addr: SocketAddr,
-    stats: DaemonStats,
+    stats: Arc<DaemonStats>,
+    obj_cache: Mutex<ObjCache>,
     in_flight: (Mutex<usize>, Condvar),
 }
 
@@ -273,6 +528,7 @@ pub fn run_daemon_with_gpus(bind_addr: &str, max_gpus: Option<usize>) -> Result<
 fn spawn_gpu_workers(
     kernel_path: &PathBuf,
     target_gpus: usize,
+    stats: &Arc<DaemonStats>,
 ) -> (
     Vec<Mutex<mpsc::Sender<GpuCompileJob>>>,
     Vec<String>,
@@ -283,6 +539,7 @@ fn spawn_gpu_workers(
         let (job_tx, job_rx) = mpsc::channel::<GpuCompileJob>();
         let (init_tx, init_rx) = mpsc::channel::<Result<String, String>>();
         let kp = kernel_path.clone();
+        let stats_clone = Arc::clone(stats);
         let spawn_res = thread::Builder::new()
             .name(format!("gpucxxd-gpu-{dev_idx}"))
             .spawn(move || {
@@ -298,12 +555,7 @@ fn spawn_gpu_workers(
                     }
                 };
 
-                while let Ok(job) = job_rx.recv() {
-                    let t_cg = Instant::now();
-                    let res = ctx.codegen_module_gpu(&job.module, job.abi);
-                    let codegen_ms = t_cg.elapsed().as_secs_f64() * 1000.0;
-                    let _ = job.reply_tx.send(res.map(|r| (r, codegen_ms)));
-                }
+                gpu_worker_loop(&ctx, &job_rx, &stats_clone);
             });
 
         if let Ok(handle) = spawn_res {
@@ -332,6 +584,77 @@ fn spawn_gpu_workers(
     (worker_txs, device_names, worker_handles)
 }
 
+fn gpu_worker_loop(
+    ctx: &GpuCompilerContext,
+    job_rx: &mpsc::Receiver<GpuCompileJob>,
+    stats: &DaemonStats,
+) {
+    let mut pending_next: Option<GpuCompileJob> = None;
+
+    loop {
+        let first = match pending_next.take() {
+            Some(job) => job,
+            None => match job_rx.recv() {
+                Ok(job) => job,
+                Err(_) => break,
+            },
+        };
+
+        let batch_abi = first.abi;
+        let mut total_insts = first.module.insts.len();
+        let mut batch = vec![first];
+
+        // Drain any already-queued jobs matching `batch_abi` up to MAX_BATCH_JOBS / MAX_BATCH_INSTS.
+        while batch.len() < MAX_BATCH_JOBS {
+            match job_rx.try_recv() {
+                Ok(next_job) => {
+                    let next_insts = next_job.module.insts.len();
+                    if next_job.abi == batch_abi
+                        && total_insts.saturating_add(next_insts) <= MAX_BATCH_INSTS
+                    {
+                        total_insts += next_insts;
+                        batch.push(next_job);
+                    } else {
+                        pending_next = Some(next_job);
+                        break;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+
+        if batch.len() == 1 {
+            let job = batch.pop().unwrap();
+            let t_cg = Instant::now();
+            let res = ctx.codegen_module_gpu(&job.module, job.abi);
+            let codegen_ms = t_cg.elapsed().as_secs_f64() * 1000.0;
+            let _ = job.reply_tx.send(res.map(|r| (r, codegen_ms)));
+        } else {
+            let mod_refs: Vec<&IrModule> = batch.iter().map(|j| &j.module).collect();
+            let (combined, slices) = coalesce_ir_batch(&mod_refs);
+            let t_cg = Instant::now();
+            let res = ctx.codegen_module_gpu(&combined, batch_abi);
+            let codegen_ms = t_cg.elapsed().as_secs_f64() * 1000.0;
+
+            match res {
+                Ok(combined_res) => {
+                    stats.batches_coalesced.fetch_add(1, Ordering::Relaxed);
+                    let per_job_ms = codegen_ms / (batch.len() as f64);
+                    let split = split_codegen_batch(&combined_res, &slices, &mod_refs);
+                    for (job, job_res) in batch.into_iter().zip(split.into_iter()) {
+                        let _ = job.reply_tx.send(Ok((job_res, per_job_ms)));
+                    }
+                }
+                Err(err) => {
+                    for job in batch {
+                        let _ = job.reply_tx.send(Err(err.clone()));
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn compute_wake_addr(local_addr: SocketAddr) -> SocketAddr {
     if local_addr.ip().is_unspecified() {
         match local_addr {
@@ -353,6 +676,8 @@ fn serve_loop(
         .map_err(|e| format!("failed to query daemon local_addr: {e}"))?;
     let wake_addr = compute_wake_addr(local_addr);
 
+    let stats = Arc::new(DaemonStats::new());
+
     let (workers, device_names, worker_handles) = match find_kernel_binary() {
         Some(kp) => {
             let detected = GpuCompilerContext::device_count();
@@ -365,7 +690,7 @@ fn serve_loop(
                 0
             };
             if target_gpus > 0 {
-                spawn_gpu_workers(&kp, target_gpus)
+                spawn_gpu_workers(&kp, target_gpus, &stats)
             } else {
                 (Vec::new(), Vec::new(), Vec::new())
             }
@@ -393,7 +718,8 @@ fn serve_loop(
         device_name,
         backend_label: backend_label.clone(),
         wake_addr,
-        stats: DaemonStats::new(),
+        stats,
+        obj_cache: Mutex::new(ObjCache::new()),
         in_flight: (Mutex::new(0), Condvar::new()),
     });
 
@@ -539,53 +865,89 @@ fn handle_connection(stream: &mut TcpStream, state: &DaemonState) -> Result<(), 
             Ok(())
         }
         OP_COMPILE_IR => {
-            let decoded = match decode_compile_payload(&payload) {
-                Ok(d) => d,
-                Err(err) => {
-                    let _ = write_error_response(stream, &err);
-                    return Err(err);
-                }
+            let cache_key = compute_payload_cache_key(&payload);
+            let cached_hit = {
+                let cache = state.obj_cache.lock().unwrap_or_else(|e| e.into_inner());
+                cache.get(&cache_key)
             };
 
-            let (abi, emit_elf, optimize, mut module) = decoded;
-            if optimize {
-                optimize_ir_module(&mut module);
-            }
+            let (resp_backend, codegen_ms, text_bytes_u32, obj_bytes) =
+                if let Some(hit) = cached_hit {
+                    state.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
+                    state.stats.requests.fetch_add(1, Ordering::Relaxed);
+                    state
+                        .stats
+                        .funcs_compiled
+                        .fetch_add(hit.compiled_funcs, Ordering::Relaxed);
+                    state
+                        .stats
+                        .text_bytes
+                        .fetch_add(hit.text_bytes as u64, Ordering::Relaxed);
+                    (hit.backend_label, 0.0_f64, hit.text_bytes, hit.obj_bytes)
+                } else {
+                    let decoded = match decode_compile_payload(&payload) {
+                        Ok(d) => d,
+                        Err(err) => {
+                            let _ = write_error_response(stream, &err);
+                            return Err(err);
+                        }
+                    };
 
-            let (res, codegen_ms) = match dispatch_codegen(state, module, abi) {
-                Ok(r) => r,
-                Err(err) => {
-                    let _ = write_error_response(stream, &err);
-                    return Err(err);
-                }
-            };
+                    let (abi, emit_elf, optimize, mut module) = decoded;
+                    if optimize {
+                        optimize_ir_module(&mut module);
+                    }
 
-            let compiled_funcs = res.metas.iter().filter(|m| m.status == 0).count() as u64;
-            let text_bytes_u64: u64 = res
-                .metas
-                .iter()
-                .filter(|m| m.status == 0)
-                .map(|m| m.code_len as u64)
-                .sum();
-            let text_bytes_u32 = u32::try_from(text_bytes_u64).unwrap_or(u32::MAX);
+                    let (res, codegen_ms) = match dispatch_codegen(state, module, abi) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            let _ = write_error_response(stream, &err);
+                            return Err(err);
+                        }
+                    };
 
-            let obj_bytes = if emit_elf {
-                write_elf64_x86_64(&res)
-            } else {
-                write_coff_x64(&res)
-            };
+                    let compiled_funcs = res.metas.iter().filter(|m| m.status == 0).count() as u64;
+                    let text_bytes_u64: u64 = res
+                        .metas
+                        .iter()
+                        .filter(|m| m.status == 0)
+                        .map(|m| m.code_len as u64)
+                        .sum();
+                    let text_bytes_u32 = u32::try_from(text_bytes_u64).unwrap_or(u32::MAX);
 
-            state.stats.requests.fetch_add(1, Ordering::Relaxed);
-            state
-                .stats
-                .funcs_compiled
-                .fetch_add(compiled_funcs, Ordering::Relaxed);
-            state
-                .stats
-                .text_bytes
-                .fetch_add(text_bytes_u64, Ordering::Relaxed);
+                    let obj_bytes = if emit_elf {
+                        write_elf64_x86_64(&res)
+                    } else {
+                        write_coff_x64(&res)
+                    };
 
-            let backend_bytes = state.backend_label.as_bytes();
+                    state.stats.requests.fetch_add(1, Ordering::Relaxed);
+                    state
+                        .stats
+                        .funcs_compiled
+                        .fetch_add(compiled_funcs, Ordering::Relaxed);
+                    state
+                        .stats
+                        .text_bytes
+                        .fetch_add(text_bytes_u64, Ordering::Relaxed);
+
+                    {
+                        let mut cache = state.obj_cache.lock().unwrap_or_else(|e| e.into_inner());
+                        cache.insert(
+                            cache_key,
+                            CachedObject {
+                                backend_label: state.backend_label.clone(),
+                                text_bytes: text_bytes_u32,
+                                compiled_funcs,
+                                obj_bytes: obj_bytes.clone(),
+                            },
+                        );
+                    }
+
+                    (state.backend_label.clone(), codegen_ms, text_bytes_u32, obj_bytes)
+                };
+
+            let backend_bytes = resp_backend.as_bytes();
             let backend_len = u16::try_from(backend_bytes.len())
                 .map_err(|_| "backend label exceeds u16::MAX".to_string())?;
             let obj_len = u32::try_from(obj_bytes.len())
@@ -1490,5 +1852,162 @@ mod tests {
 
         daemon_stop(&addr).expect("daemon_stop");
         server.join().expect("daemon exited cleanly");
+    }
+
+    #[test]
+    fn daemon_content_cache_hits_on_identical_ir() {
+        let server = DaemonServer::bind("127.0.0.1:0").expect("bind ephemeral daemon");
+        let addr = server.addr().to_string();
+
+        let status0 = daemon_status(&addr).expect("initial status");
+        assert!(status0.contains("\"cache_hits\":0"));
+        assert!(status0.contains("\"batches_coalesced\":0"));
+
+        let fib = build_fib_module();
+        let first = daemon_compile_ir(&addr, &fib, TargetAbi::Win64, false, true)
+            .expect("first compile (miss)");
+        let second = daemon_compile_ir(&addr, &fib, TargetAbi::Win64, false, true)
+            .expect("second compile (hit)");
+
+        assert_eq!(first.obj_bytes, second.obj_bytes);
+        assert_eq!(first.text_bytes, second.text_bytes);
+        assert_eq!(second.codegen_ms, 0.0);
+
+        let status1 = daemon_status(&addr).expect("post-hit status");
+        assert_eq!(extract_json_u64(&status1, "requests"), 2);
+        assert_eq!(extract_json_u64(&status1, "cache_hits"), 1);
+
+        // Different ABI/emit format must NOT collide in cache.
+        let elf = daemon_compile_ir(&addr, &fib, TargetAbi::SysV, true, true)
+            .expect("third compile (different abi/format -> miss)");
+        assert_eq!(&elf.obj_bytes[0..4], b"\x7fELF");
+        let status2 = daemon_status(&addr).expect("post-elf status");
+        assert_eq!(extract_json_u64(&status2, "cache_hits"), 1);
+
+        daemon_stop(&addr).expect("daemon_stop");
+        server.join().expect("daemon exited cleanly");
+    }
+
+    #[test]
+    fn daemon_batch_coalescing_produces_exact_per_job_objects() {
+        // Job 0: single-function fib.
+        let job0 = build_fib_module();
+
+        // Job 1: two functions with intra-module IrOp::Call (remapped by func_base).
+        let j1_f0 = vec![
+            IrInst::new(IrOp::Param, 0, 0, 0, 0),
+            IrInst::new(IrOp::ConstI64, 1, 0, 0, 3),
+            IrInst::new(IrOp::Mul, 2, 0, 1, 0),
+            IrInst::new(IrOp::Ret, 0, 2, 0, 0),
+        ];
+        let j1_f1 = vec![
+            IrInst::new(IrOp::Param, 0, 0, 0, 0),
+            IrInst::new(IrOp::Arg, 0, 0, 0, 0),
+            IrInst::new(IrOp::Call, 1, 0, 0, 0), // calls local func 0 -> must remap to func_base + 0
+            IrInst::new(IrOp::ConstI64, 2, 0, 0, 7),
+            IrInst::new(IrOp::Add, 3, 1, 2, 0),
+            IrInst::new(IrOp::Ret, 0, 3, 0, 0),
+        ];
+        let mut job1 = IrModule {
+            func_names: vec!["triple".to_string(), "triple_plus_7".to_string()],
+            func_linkages: vec![SymbolLinkage::Internal, SymbolLinkage::External],
+            funcs: vec![
+                IrFuncHeader {
+                    inst_offset: 0,
+                    inst_count: j1_f0.len() as u32,
+                    reg_count: 3,
+                    param_count: 1,
+                },
+                IrFuncHeader {
+                    inst_offset: j1_f0.len() as u32,
+                    inst_count: j1_f1.len() as u32,
+                    reg_count: 4,
+                    param_count: 1,
+                },
+            ],
+            insts: Vec::new(),
+            extern_symbols: Vec::new(),
+            data_symbols: Vec::new(),
+        };
+        job1.insts.extend(j1_f0);
+        job1.insts.extend(j1_f1);
+
+        // Job 2: function using GlobalAddr + CallExtern + DataSymbol (remapped by extern_base).
+        let j2_insts = vec![
+            IrInst::new(IrOp::GlobalAddr, 0, 0, 0, 1), // &.str.tag
+            IrInst::new(IrOp::Arg, 0, 0, 0, 0),
+            IrInst::new(IrOp::CallExtern, 1, 0, 0, 0), // ext_sink(&.str.tag)
+            IrInst::new(IrOp::Ret, 0, 1, 0, 0),
+        ];
+        let job2 = IrModule {
+            func_names: vec!["emit_tag".to_string()],
+            func_linkages: vec![SymbolLinkage::WeakOdr],
+            funcs: vec![IrFuncHeader {
+                inst_offset: 0,
+                inst_count: j2_insts.len() as u32,
+                reg_count: 2,
+                param_count: 0,
+            }],
+            insts: j2_insts,
+            extern_symbols: vec!["ext_sink".to_string(), ".str.tag".to_string()],
+            data_symbols: vec![DataSymbol {
+                name: ".str.tag".to_string(),
+                align: 1,
+                bytes: b"batch-ok\0".to_vec(),
+                writable: false,
+                linkage: SymbolLinkage::Internal,
+            }],
+        };
+
+        let jobs: Vec<&IrModule> = vec![&job0, &job1, &job2];
+        let (combined, slices) = coalesce_ir_batch(&jobs);
+        assert_eq!(combined.funcs.len(), 4);
+
+        // Verify byte-for-byte identical COFF & ELF64 output on CPU codegen.
+        for abi in [TargetAbi::Win64, TargetAbi::SysV] {
+            let combined_cpu = codegen_module_cpu(&combined, abi).expect("combined CPU codegen");
+            let split_cpu = split_codegen_batch(&combined_cpu, &slices, &jobs);
+            assert_eq!(split_cpu.len(), jobs.len());
+
+            for (idx, (orig, batched)) in jobs.iter().zip(split_cpu.iter()).enumerate() {
+                let single = codegen_module_cpu(orig, abi).expect("single CPU codegen");
+                assert_eq!(
+                    write_coff_x64(batched),
+                    write_coff_x64(&single),
+                    "COFF mismatch on CPU for job #{idx} ({abi:?})"
+                );
+                assert_eq!(
+                    write_elf64_x86_64(batched),
+                    write_elf64_x86_64(&single),
+                    "ELF64 mismatch on CPU for job #{idx} ({abi:?})"
+                );
+            }
+        }
+
+        // If a CUDA GPU + kernel binary is present, verify byte-for-byte identical GPU batching too!
+        if let Some(kp) = find_kernel_binary() {
+            if let Ok(ctx) = GpuCompilerContext::try_new(&kp) {
+                let abi = TargetAbi::host_default();
+                let combined_gpu = ctx
+                    .codegen_module_gpu(&combined, abi)
+                    .expect("combined GPU codegen");
+                let split_gpu = split_codegen_batch(&combined_gpu, &slices, &jobs);
+                for (idx, (orig, batched)) in jobs.iter().zip(split_gpu.iter()).enumerate() {
+                    let single = ctx
+                        .codegen_module_gpu(orig, abi)
+                        .expect("single GPU codegen");
+                    assert_eq!(
+                        write_coff_x64(batched),
+                        write_coff_x64(&single),
+                        "COFF mismatch on GPU for job #{idx}"
+                    );
+                    assert_eq!(
+                        write_elf64_x86_64(batched),
+                        write_elf64_x86_64(&single),
+                        "ELF64 mismatch on GPU for job #{idx}"
+                    );
+                }
+            }
+        }
     }
 }

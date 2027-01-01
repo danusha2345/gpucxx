@@ -7,8 +7,12 @@
 //! common LLVM intrinsics) with per-function graceful skipping.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gpucxx_ir::{DataSymbol, IrFuncHeader, IrInst, IrModule, IrOp, SymbolLinkage};
+
+/// Minimum number of functions required to fan out per-function parsing/lowering across CPU cores.
+const PARALLEL_FUNC_THRESHOLD: usize = 8;
 
 /// Codegen limits shared with `gpucxx-codegen` and CUDA kernels.
 const MAX_LABELS: usize = 256;
@@ -22,7 +26,7 @@ const MAX_VEC_LANES: usize = 32;
 const MAX_DATA_SYMBOL_BYTES: usize = 65536;
 
 /// Summary report produced by [`parse_llvm_ir_with_report`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LlvmImportReport {
     pub total_fns: usize,
     pub imported_fns: usize,
@@ -32,9 +36,93 @@ pub struct LlvmImportReport {
 
 /// Parse textual LLVM IR (`.ll`) into a flat [`IrModule`], returning a
 /// per-function import/skip report.
+///
+/// When a module contains at least [`PARALLEL_FUNC_THRESHOLD`] functions,
+/// per-function textual parsing and IR lowering execute in parallel across CPU
+/// cores using `std::thread::scope` and lock-free `AtomicUsize` work-stealing,
+/// then merge in exact source order for bit-exact determinism.
 pub fn parse_llvm_ir_with_report(ll: &str) -> Result<(IrModule, LlvmImportReport), String> {
-    let parsed_mod = parse_module(ll);
-    lower_module(&parsed_mod)
+    parse_llvm_ir_with_report_impl(ll, true)
+}
+
+/// Single-threaded equivalent of [`parse_llvm_ir_with_report`].
+pub fn parse_llvm_ir_with_report_sequential(
+    ll: &str,
+) -> Result<(IrModule, LlvmImportReport), String> {
+    parse_llvm_ir_with_report_impl(ll, false)
+}
+
+fn parse_llvm_ir_with_report_impl(
+    ll: &str,
+    parallel: bool,
+) -> Result<(IrModule, LlvmImportReport), String> {
+    let parsed_mod = parse_module(ll, parallel);
+    lower_module(&parsed_mod, parallel)
+}
+
+/// Execute `f` over `items` in parallel via `std::thread::scope` with lock-free
+/// `AtomicUsize` work-stealing when `parallel && items.len() >= PARALLEL_FUNC_THRESHOLD`,
+/// returning results in exact original index order `0..items.len()`.
+fn par_map_indexed<T, R, F>(items: &[T], parallel: bool, f: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+{
+    let n = items.len();
+    if !parallel || n < PARALLEL_FUNC_THRESHOLD {
+        return items.iter().map(&f).collect();
+    }
+    let threads = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(1)
+        .min(n);
+    if threads <= 1 {
+        return items.iter().map(&f).collect();
+    }
+
+    let next_idx = AtomicUsize::new(0);
+    let f_ref = &f;
+    let next_ref = &next_idx;
+    let mut slots: Vec<Option<R>> = (0..n).map(|_| None).collect();
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads - 1);
+        for _ in 1..threads {
+            handles.push(scope.spawn(move || {
+                let mut local: Vec<(usize, R)> = Vec::new();
+                loop {
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= n {
+                        break;
+                    }
+                    local.push((idx, f_ref(&items[idx])));
+                }
+                local
+            }));
+        }
+
+        // Calling thread participates in work-stealing until all indices are claimed.
+        loop {
+            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+            if idx >= n {
+                break;
+            }
+            slots[idx] = Some(f_ref(&items[idx]));
+        }
+
+        for h in handles {
+            let local = h.join().expect("gpucxx-llvm worker thread panicked");
+            for (idx, res) in local {
+                slots[idx] = Some(res);
+            }
+        }
+    });
+
+    slots
+        .into_iter()
+        .map(|s| s.expect("missing parallel slot result"))
+        .collect()
 }
 
 /// Parse textual LLVM IR (`.ll`) into a flat [`IrModule`].
@@ -1995,11 +2083,12 @@ fn brace_delta(s: &str) -> i32 {
 }
 
 /// Parse an entire textual `.ll` module into [`ParsedModule`].
-fn parse_module(ll: &str) -> ParsedModule {
+fn parse_module(ll: &str, parallel: bool) -> ParsedModule {
     let mut module = ParsedModule::default();
     let lines: Vec<&str> = ll.lines().collect();
     let mut idx = 0usize;
     let mut raw_globals: Vec<String> = Vec::new();
+    let mut raw_funcs: Vec<(String, Vec<String>)> = Vec::new();
 
     while idx < lines.len() {
         let raw = strip_comment(lines[idx]).trim();
@@ -2097,10 +2186,7 @@ fn parse_module(ll: &str) -> ParsedModule {
                 body_lines.push(acc);
             }
 
-            let func = parse_function(&header, &body_lines);
-            if !func.is_available_externally {
-                module.funcs.push(func);
-            }
+            raw_funcs.push((header, body_lines));
             continue;
         }
 
@@ -2114,6 +2200,16 @@ fn parse_module(ll: &str) -> ParsedModule {
                 module.data_global_order.push(ds.name.clone());
             }
             module.data_globals.insert(ds.name.clone(), ds);
+        }
+    }
+
+    // Parse function bodies in parallel across CPU cores, preserving exact source order.
+    let parsed_funcs = par_map_indexed(&raw_funcs, parallel, |(header, body_lines)| {
+        parse_function(header, body_lines)
+    });
+    for func in parsed_funcs {
+        if !func.is_available_externally {
+            module.funcs.push(func);
         }
     }
 
@@ -5207,7 +5303,10 @@ struct LoweredFuncDraft {
     extern_sym_refs: Vec<(usize, String)>,
 }
 
-fn lower_module(parsed: &ParsedModule) -> Result<(IrModule, LlvmImportReport), String> {
+fn lower_module(
+    parsed: &ParsedModule,
+    parallel: bool,
+) -> Result<(IrModule, LlvmImportReport), String> {
     let mut report = LlvmImportReport {
         total_fns: parsed.funcs.len(),
         imported_fns: 0,
@@ -5226,10 +5325,13 @@ fn lower_module(parsed: &ParsedModule) -> Result<(IrModule, LlvmImportReport), S
         .map(|f| (f.name.clone(), f.linkage))
         .collect();
 
-    let mut drafts: Vec<LoweredFuncDraft> = Vec::new();
+    let lowered_results = par_map_indexed(&parsed.funcs, parallel, |f| {
+        lower_single_function(f, &parsed.structs, &func_map, &func_linkages)
+    });
 
-    for f in &parsed.funcs {
-        match lower_single_function(f, &parsed.structs, &func_map, &func_linkages) {
+    let mut drafts: Vec<LoweredFuncDraft> = Vec::with_capacity(parsed.funcs.len());
+    for (f, res) in parsed.funcs.iter().zip(lowered_results) {
+        match res {
             Ok(draft) => drafts.push(draft),
             Err(reason) => {
                 report.skipped_fns += 1;
@@ -12691,5 +12793,168 @@ entry:
             let got = gpucxx_codegen::jit_exec_i64(&res, "entry_main", &[25]).unwrap();
             assert_eq!(got, 100 + 125 + 84);
         }
+    }
+
+    #[test]
+    fn wave7_parallel_lowering_matches_sequential_bit_exact() {
+        let ll = r#"
+@g_counter = internal global i64 10, align 8
+@g_exported_tbl = dso_local constant [4 x i64] [i64 1, i64 2, i64 3, i64 4], align 8
+@g_weak_state = linkonce_odr global i64 0, comdat, align 8
+@g_str = private unnamed_addr constant [6 x i8] c"wave7\00", align 1
+
+declare dso_local i64 @ext_sink(i64, ptr)
+declare dso_local i64 @ext_mix(i64, i64)
+
+define available_externally dso_local i64 @avail_ext_ignored(i64 %x) {
+entry:
+  %r = add i64 %x, 1
+  ret i64 %r
+}
+
+define internal i64 @int_leaf_0(i64 %a) {
+entry:
+  %v = atomicrmw add ptr @g_counter, i64 %a seq_cst, align 8
+  ret i64 %v
+}
+
+define internal i64 @int_leaf_1(i64 %a, i64 %b) {
+entry:
+  %s = add i64 %a, %b
+  %t = mul i64 %s, 3
+  ret i64 %t
+}
+
+define linkonce_odr dso_local ptr @weak_get_state() comdat {
+entry:
+  ret ptr @g_weak_state
+}
+
+define linkonce_odr dso_local i64 @weak_bump(i64 %d) comdat {
+entry:
+  %p = call ptr @weak_get_state()
+  %old = atomicrmw add ptr %p, i64 %d acq_rel, align 8
+  ret i64 %old
+}
+
+define dso_local i64 @skipped_ext_va(i64 %x, ...) {
+entry:
+  ret i64 %x
+}
+
+define internal i64 @skipped_int_va(i64 %x, ...) {
+entry:
+  ret i64 %x
+}
+
+define dso_local i64 @caller_of_skipped_int(i64 %x) {
+entry:
+  %r = call i64 (i64, ...) @skipped_int_va(i64 %x)
+  ret i64 %r
+}
+
+define dso_local i64 @caller_of_skipped_ext(i64 %x) {
+entry:
+  %r = call i64 (i64, ...) @skipped_ext_va(i64 %x)
+  ret i64 %r
+}
+
+define dso_local i64 @worker_01(i64 %x) {
+entry:
+  %a = call i64 @int_leaf_0(i64 %x)
+  %b = call i64 @ext_sink(i64 %a, ptr @g_str)
+  ret i64 %b
+}
+
+define dso_local i64 @worker_02(i64 %x) {
+entry:
+  %a = call i64 @int_leaf_1(i64 %x, i64 7)
+  %b = call i64 @weak_bump(i64 %a)
+  ret i64 %b
+}
+
+define dso_local i64 @worker_03(i64 %x) {
+entry:
+  %v = load i64, ptr @g_exported_tbl, align 8
+  %r = add i64 %x, %v
+  ret i64 %r
+}
+
+define dso_local i64 @worker_04(i64 %x) {
+entry:
+  %a = call i64 @worker_01(i64 %x)
+  %b = call i64 @worker_03(i64 %a)
+  ret i64 %b
+}
+
+define dso_local i64 @worker_05(i64 %x) {
+entry:
+  %a = call i64 @ext_mix(i64 %x, i64 42)
+  %b = call i64 @avail_ext_ignored(i64 %a)
+  ret i64 %b
+}
+
+define dso_local i64 @worker_06(i64 %x) {
+entry:
+  %old = cmpxchg ptr @g_counter, i64 %x, i64 99 seq_cst monotonic, align 8
+  %val = extractvalue { i64, i1 } %old, 0
+  ret i64 %val
+}
+
+define dso_local i64 @worker_07(i64 %x) {
+entry:
+  %s = xor i64 %x, 12345
+  %r = call i64 @int_leaf_1(i64 %s, i64 %x)
+  ret i64 %r
+}
+
+define dso_local i64 @worker_08(i64 %x) {
+entry:
+  %p = call ptr @weak_get_state()
+  %v = load i64, ptr %p, align 8
+  %r = sub i64 %v, %x
+  ret i64 %r
+}
+
+define dso_local i64 @worker_09(i64 %x) {
+entry:
+  %r = call i64 @caller_of_skipped_ext(i64 %x)
+  %s = add i64 %r, 9
+  ret i64 %s
+}
+
+define dso_local i64 @worker_10(i64 %x) {
+entry:
+  %a = call i64 @worker_02(i64 %x)
+  %b = call i64 @worker_04(i64 %a)
+  %c = call i64 @worker_06(i64 %b)
+  ret i64 %c
+}
+
+define dso_local i64 @worker_11(i64 %x) {
+entry:
+  %a = call i64 @worker_05(i64 %x)
+  %b = call i64 @worker_07(i64 %a)
+  %c = call i64 @worker_08(i64 %b)
+  ret i64 %c
+}
+
+define dso_local i64 @worker_12(i64 %x) {
+entry:
+  %a = call i64 @worker_09(i64 %x)
+  %b = call i64 @worker_10(i64 %a)
+  %c = call i64 @worker_11(i64 %b)
+  ret i64 %c
+}
+"#;
+        let (seq_mod, seq_report) =
+            parse_llvm_ir_with_report_sequential(ll).expect("sequential parse");
+        let (par_mod, par_report) = parse_llvm_ir_with_report(ll).expect("parallel parse");
+
+        assert!(seq_report.total_fns >= 16);
+        assert!(seq_report.skipped_fns >= 3);
+        assert_eq!(par_report.imported_fns, seq_report.imported_fns);
+        assert_eq!(par_report, seq_report);
+        assert_eq!(par_mod, seq_mod);
     }
 }
