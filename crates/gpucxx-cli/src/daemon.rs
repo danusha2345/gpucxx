@@ -27,6 +27,14 @@
 //!     -> on `status = 1`:
 //!     `[1u8][err_len: u32 LE][err_utf8]`
 
+//!   - `op = 4` (`CACHE_GET`):
+//!     `[key: 16B u128 LE]` ->
+//!     `[status: u8 (0=OK)][found: u8 (0/1)]` + if `found == 1`:
+//!     `[obj_len: u32 LE][obj_bytes][dep_len: u32 LE][dep_bytes][meta_len: u32 LE][meta_bytes]`
+//!   - `op = 5` (`CACHE_PUT`):
+//!     `[key: 16B u128 LE][obj_len: u32 LE][obj_bytes][dep_len: u32 LE][dep_bytes][meta_len: u32 LE][meta_bytes]`
+//!     -> `[status: u8 (0=OK)][0u32 LE]`
+
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -58,6 +66,8 @@ const V08_DATA_RELOCS_MAGIC: [u8; 4] = *b"GCV8";
 const OP_STATUS: u8 = 1;
 const OP_STOP: u8 = 2;
 const OP_COMPILE_IR: u8 = 3;
+const OP_CACHE_GET: u8 = 4;
+const OP_CACHE_PUT: u8 = 5;
 
 const STATUS_OK: u8 = 0;
 const STATUS_ERR: u8 = 1;
@@ -65,8 +75,12 @@ const STATUS_ERR: u8 = 1;
 /// Upper bound on single frame payload (256 MiB) to guard against corrupt frames.
 const MAX_PAYLOAD_LEN: usize = 256 * 1024 * 1024;
 /// Bounded in-memory content-addressed `.obj`/`.o` cache limits.
-const MAX_CACHE_ENTRIES: usize = 512;
-const MAX_CACHE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_CACHE_ENTRIES: usize = 65_536;
+const MIN_ADAPTIVE_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_ADAPTIVE_CACHE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const FALLBACK_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+const MIN_ENV_CACHE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ENV_CACHE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// GPU micro-batch coalescing limits per worker launch.
 const MAX_BATCH_JOBS: usize = 32;
 const MAX_BATCH_INSTS: usize = 200_000;
@@ -78,6 +92,95 @@ const SERVER_IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default `127.0.0.1:45901` address string.
 pub fn default_addr() -> String {
     format!("127.0.0.1:{DEFAULT_PORT}")
+}
+
+/// Detect currently available physical RAM in bytes from the host OS
+/// (zero external crate dependencies).
+#[cfg(windows)]
+pub fn detect_available_ram_bytes() -> Option<u64> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+
+    let mut ms = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    let ok = unsafe { GlobalMemoryStatusEx(&mut ms as *mut MemoryStatusEx) };
+    if ok != 0 {
+        Some(ms.ull_avail_phys)
+    } else {
+        None
+    }
+}
+
+/// Detect currently available physical RAM in bytes from `/proc/meminfo` on Linux.
+#[cfg(target_os = "linux")]
+pub fn detect_available_ram_bytes() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
+
+/// Fallback available-RAM detector on other platforms.
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn detect_available_ram_bytes() -> Option<u64> {
+    None
+}
+
+fn compute_adaptive_cache_budget_bytes_from(
+    env_mb: Option<&str>,
+    avail_ram: Option<u64>,
+) -> usize {
+    if let Some(raw) = env_mb {
+        if let Ok(mb) = raw.trim().parse::<u64>() {
+            let bytes = mb
+                .saturating_mul(1024 * 1024)
+                .clamp(MIN_ENV_CACHE_BYTES, MAX_ENV_CACHE_BYTES);
+            return usize::try_from(bytes).unwrap_or(usize::MAX);
+        }
+    }
+    let bytes = match avail_ram {
+        Some(avail) => (avail / 4).clamp(MIN_ADAPTIVE_CACHE_BYTES, MAX_ADAPTIVE_CACHE_BYTES),
+        None => FALLBACK_CACHE_BYTES,
+    };
+    usize::try_from(bytes).unwrap_or(usize::MAX)
+}
+
+/// Compute the adaptive in-memory object cache byte budget:
+/// - If `GPUCXX_DAEMON_CACHE_MB` is set and parses as `u64` (in MiB), clamps
+///   `mb * 1024 * 1024` to `[16 MiB, 16 GiB]`.
+/// - Otherwise takes 25% of `detect_available_ram_bytes()`, clamped to
+///   `[128 MiB, 8 GiB]` (falling back to `256 MiB` if OS query fails).
+pub fn compute_adaptive_cache_budget_bytes() -> usize {
+    let env_mb = std::env::var("GPUCXX_DAEMON_CACHE_MB").ok();
+    compute_adaptive_cache_budget_bytes_from(env_mb.as_deref(), detect_available_ram_bytes())
 }
 
 /// Resolve the `GPUCXX_DAEMON` environment variable into a `host:port` address.
@@ -139,7 +242,14 @@ impl DaemonStats {
         }
     }
 
-    fn status_json(&self, backend: &str, device: &str, gpus: usize) -> String {
+    fn status_json(
+        &self,
+        backend: &str,
+        device: &str,
+        gpus: usize,
+        cache_budget_mb: u64,
+        cache_used_bytes: u64,
+    ) -> String {
         let uptime_s = self.started_at.elapsed().as_secs_f64();
         let requests = self.requests.load(Ordering::Relaxed);
         let funcs_compiled = self.funcs_compiled.load(Ordering::Relaxed);
@@ -147,7 +257,7 @@ impl DaemonStats {
         let cache_hits = self.cache_hits.load(Ordering::Relaxed);
         let batches_coalesced = self.batches_coalesced.load(Ordering::Relaxed);
         format!(
-            "{{\"version\":\"{}\",\"backend\":\"{}\",\"device\":\"{}\",\"gpus\":{},\"uptime_s\":{:.3},\"requests\":{},\"funcs_compiled\":{},\"text_bytes\":{},\"cache_hits\":{},\"batches_coalesced\":{}}}",
+            "{{\"version\":\"{}\",\"backend\":\"{}\",\"device\":\"{}\",\"gpus\":{},\"uptime_s\":{:.3},\"requests\":{},\"funcs_compiled\":{},\"text_bytes\":{},\"cache_hits\":{},\"batches_coalesced\":{},\"cache_budget_mb\":{},\"cache_used_bytes\":{}}}",
             json_escape(env!("CARGO_PKG_VERSION")),
             json_escape(backend),
             json_escape(device),
@@ -157,7 +267,9 @@ impl DaemonStats {
             funcs_compiled,
             text_bytes,
             cache_hits,
-            batches_coalesced
+            batches_coalesced,
+            cache_budget_mb,
+            cache_used_bytes
         )
     }
 }
@@ -178,19 +290,21 @@ struct CachedObject {
 }
 
 /// Thread-safe bounded content-addressed `.obj`/`.o` cache (FIFO eviction,
-/// capped at `MAX_CACHE_ENTRIES` entries and `MAX_CACHE_BYTES` total bytes).
+/// capped at `MAX_CACHE_ENTRIES` entries and adaptive `max_bytes` total bytes).
 struct ObjCache {
     map: HashMap<CacheKey, CachedObject>,
     order: VecDeque<CacheKey>,
     total_bytes: usize,
+    max_bytes: usize,
 }
 
 impl ObjCache {
-    fn new() -> Self {
+    fn with_budget(max_bytes: usize) -> Self {
         Self {
             map: HashMap::new(),
             order: VecDeque::new(),
             total_bytes: 0,
+            max_bytes,
         }
     }
 
@@ -200,14 +314,14 @@ impl ObjCache {
 
     fn insert(&mut self, key: CacheKey, value: CachedObject) {
         let entry_bytes = value.obj_bytes.len();
-        if entry_bytes > MAX_CACHE_BYTES {
+        if entry_bytes > self.max_bytes {
             return;
         }
         if self.map.contains_key(&key) {
             return;
         }
         while self.map.len() >= MAX_CACHE_ENTRIES
-            || self.total_bytes.saturating_add(entry_bytes) > MAX_CACHE_BYTES
+            || self.total_bytes.saturating_add(entry_bytes) > self.max_bytes
         {
             let Some(evict_key) = self.order.pop_front() else {
                 break;
@@ -218,6 +332,69 @@ impl ObjCache {
         }
         self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
         self.map.insert(key, value);
+        self.order.push_back(key);
+    }
+}
+
+#[derive(Clone)]
+struct RawCacheEntry {
+    obj_bytes: Vec<u8>,
+    dep_bytes: Vec<u8>,
+    meta_bytes: Vec<u8>,
+}
+
+impl RawCacheEntry {
+    fn byte_len(&self) -> usize {
+        self.obj_bytes.len() + self.dep_bytes.len() + self.meta_bytes.len()
+    }
+}
+
+/// Thread-safe bounded RAM-first object cache for `OP_CACHE_GET` / `OP_CACHE_PUT`
+/// (FIFO eviction, capped at `MAX_CACHE_ENTRIES` entries and adaptive `max_bytes`).
+struct RawObjCache {
+    map: HashMap<u128, RawCacheEntry>,
+    order: VecDeque<u128>,
+    total_bytes: usize,
+    max_bytes: usize,
+}
+
+impl RawObjCache {
+    fn with_budget(max_bytes: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            total_bytes: 0,
+            max_bytes,
+        }
+    }
+
+    fn get(&self, key: u128) -> Option<RawCacheEntry> {
+        self.map.get(&key).cloned()
+    }
+
+    fn insert(&mut self, key: u128, entry: RawCacheEntry) {
+        let entry_bytes = entry.byte_len();
+        if entry_bytes > self.max_bytes {
+            return;
+        }
+        if let Some(prev) = self.map.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.byte_len());
+            if let Some(pos) = self.order.iter().position(|&k| k == key) {
+                self.order.remove(pos);
+            }
+        }
+        while self.map.len() >= MAX_CACHE_ENTRIES
+            || self.total_bytes.saturating_add(entry_bytes) > self.max_bytes
+        {
+            let Some(evict_key) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.map.remove(&evict_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.byte_len());
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+        self.map.insert(key, entry);
         self.order.push_back(key);
     }
 }
@@ -369,16 +546,30 @@ fn split_codegen_batch(
             combined
                 .relocs
                 .iter()
-                .filter(|r| {
-                    r.code_offset >= min_off
-                        && r.code_offset < max_end
-                        && r.symbol_idx >= slice.extern_base
-                        && r.symbol_idx < extern_end
-                })
-                .map(|r| CodeReloc {
-                    code_offset: r.code_offset - base_off,
-                    symbol_idx: r.symbol_idx - slice.extern_base,
-                    kind: r.kind,
+                .filter_map(|r| {
+                    if r.code_offset < min_off || r.code_offset >= max_end {
+                        return None;
+                    }
+                    if combined.abi == TargetAbi::ArmThumb2M && (r.symbol_idx & 0x8000_0000) != 0 {
+                        let target_func = (r.symbol_idx & 0x7FFF_FFFF) as usize;
+                        if target_func >= f_start && target_func < f_end {
+                            return Some(CodeReloc {
+                                code_offset: r.code_offset - base_off,
+                                symbol_idx: 0x8000_0000 | ((target_func - f_start) as u32),
+                                kind: r.kind,
+                            });
+                        }
+                        return None;
+                    }
+                    if r.symbol_idx >= slice.extern_base && r.symbol_idx < extern_end {
+                        Some(CodeReloc {
+                            code_offset: r.code_offset - base_off,
+                            symbol_idx: r.symbol_idx - slice.extern_base,
+                            kind: r.kind,
+                        })
+                    } else {
+                        None
+                    }
                 })
                 .collect()
         } else {
@@ -415,7 +606,9 @@ struct DaemonState {
     backend_label: String,
     wake_addr: SocketAddr,
     stats: Arc<DaemonStats>,
+    cache_budget_bytes: usize,
     obj_cache: Mutex<ObjCache>,
+    raw_cache: Mutex<RawObjCache>,
     in_flight: (Mutex<usize>, Condvar),
 }
 
@@ -712,6 +905,7 @@ fn serve_loop(
         ("cpu".to_string(), "cpu".to_string(), "cpu".to_string())
     };
 
+    let cache_budget_bytes = compute_adaptive_cache_budget_bytes();
     let state = Arc::new(DaemonState {
         workers,
         next_worker: AtomicUsize::new(0),
@@ -721,7 +915,9 @@ fn serve_loop(
         backend_label: backend_label.clone(),
         wake_addr,
         stats,
-        obj_cache: Mutex::new(ObjCache::new()),
+        cache_budget_bytes,
+        obj_cache: Mutex::new(ObjCache::with_budget(cache_budget_bytes)),
+        raw_cache: Mutex::new(RawObjCache::with_budget(cache_budget_bytes)),
         in_flight: (Mutex::new(0), Condvar::new()),
     });
 
@@ -840,10 +1036,25 @@ fn handle_connection(stream: &mut TcpStream, state: &DaemonState) -> Result<(), 
 
     match op {
         OP_STATUS => {
-            let json =
-                state
-                    .stats
-                    .status_json(&state.backend_kind, &state.device_name, state.num_gpus);
+            let obj_used = state
+                .obj_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .total_bytes;
+            let raw_used = state
+                .raw_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .total_bytes;
+            let cache_budget_mb = (state.cache_budget_bytes as u64) / (1024 * 1024);
+            let cache_used_bytes = (obj_used.saturating_add(raw_used)) as u64;
+            let json = state.stats.status_json(
+                &state.backend_kind,
+                &state.device_name,
+                state.num_gpus,
+                cache_budget_mb,
+                cache_used_bytes,
+            );
             let json_bytes = json.as_bytes();
             let mut resp = Vec::with_capacity(5 + json_bytes.len());
             resp.push(STATUS_OK);
@@ -970,6 +1181,122 @@ fn handle_connection(stream: &mut TcpStream, state: &DaemonState) -> Result<(), 
                 .write_all(&resp)
                 .and_then(|_| stream.flush())
                 .map_err(|e| format!("failed to write COMPILE_IR response: {e}"))?;
+            Ok(())
+        }
+        OP_CACHE_GET => {
+            if payload.len() != 16 {
+                let msg = format!(
+                    "invalid CACHE_GET payload length {} (expected 16)",
+                    payload.len()
+                );
+                let _ = write_error_response(stream, &msg);
+                return Err(msg);
+            }
+            let key = u128::from_le_bytes(payload[0..16].try_into().unwrap());
+            let hit = {
+                let cache = state.raw_cache.lock().unwrap_or_else(|e| e.into_inner());
+                cache.get(key)
+            };
+            match hit {
+                Some(entry) => {
+                    state.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
+                    let obj_len = u32::try_from(entry.obj_bytes.len())
+                        .map_err(|_| "cached obj_bytes exceeds u32::MAX".to_string())?;
+                    let dep_len = u32::try_from(entry.dep_bytes.len())
+                        .map_err(|_| "cached dep_bytes exceeds u32::MAX".to_string())?;
+                    let meta_len = u32::try_from(entry.meta_bytes.len())
+                        .map_err(|_| "cached meta_bytes exceeds u32::MAX".to_string())?;
+                    let mut resp = Vec::with_capacity(
+                        2 + 12
+                            + entry.obj_bytes.len()
+                            + entry.dep_bytes.len()
+                            + entry.meta_bytes.len(),
+                    );
+                    resp.push(STATUS_OK);
+                    resp.push(1u8);
+                    resp.extend_from_slice(&obj_len.to_le_bytes());
+                    resp.extend_from_slice(&entry.obj_bytes);
+                    resp.extend_from_slice(&dep_len.to_le_bytes());
+                    resp.extend_from_slice(&entry.dep_bytes);
+                    resp.extend_from_slice(&meta_len.to_le_bytes());
+                    resp.extend_from_slice(&entry.meta_bytes);
+                    stream
+                        .write_all(&resp)
+                        .and_then(|_| stream.flush())
+                        .map_err(|e| format!("failed to write CACHE_GET hit response: {e}"))?;
+                }
+                None => {
+                    let resp = [STATUS_OK, 0u8];
+                    stream
+                        .write_all(&resp)
+                        .and_then(|_| stream.flush())
+                        .map_err(|e| format!("failed to write CACHE_GET miss response: {e}"))?;
+                }
+            }
+            Ok(())
+        }
+        OP_CACHE_PUT => {
+            if payload.len() < 16 + 12 {
+                let msg = format!("truncated CACHE_PUT payload ({} bytes)", payload.len());
+                let _ = write_error_response(stream, &msg);
+                return Err(msg);
+            }
+            let key = u128::from_le_bytes(payload[0..16].try_into().unwrap());
+            let mut pos = 16usize;
+
+            let read_slice = |pos: &mut usize, label: &str| -> Result<Vec<u8>, String> {
+                if *pos + 4 > payload.len() {
+                    return Err(format!("truncated CACHE_PUT {label} length"));
+                }
+                let len = u32::from_le_bytes(payload[*pos..*pos + 4].try_into().unwrap()) as usize;
+                *pos += 4;
+                if *pos + len > payload.len() {
+                    return Err(format!("truncated CACHE_PUT {label} bytes ({len} B)"));
+                }
+                let data = payload[*pos..*pos + len].to_vec();
+                *pos += len;
+                Ok(data)
+            };
+
+            let obj_bytes = match read_slice(&mut pos, "obj") {
+                Ok(b) => b,
+                Err(err) => {
+                    let _ = write_error_response(stream, &err);
+                    return Err(err);
+                }
+            };
+            let dep_bytes = match read_slice(&mut pos, "dep") {
+                Ok(b) => b,
+                Err(err) => {
+                    let _ = write_error_response(stream, &err);
+                    return Err(err);
+                }
+            };
+            let meta_bytes = match read_slice(&mut pos, "meta") {
+                Ok(b) => b,
+                Err(err) => {
+                    let _ = write_error_response(stream, &err);
+                    return Err(err);
+                }
+            };
+
+            {
+                let mut cache = state.raw_cache.lock().unwrap_or_else(|e| e.into_inner());
+                cache.insert(
+                    key,
+                    RawCacheEntry {
+                        obj_bytes,
+                        dep_bytes,
+                        meta_bytes,
+                    },
+                );
+            }
+
+            let resp = [STATUS_OK, 0, 0, 0, 0];
+            stream
+                .write_all(&resp)
+                .and_then(|_| stream.flush())
+                .map_err(|e| format!("failed to write CACHE_PUT response: {e}"))?;
             Ok(())
         }
         other => {
@@ -1615,6 +1942,105 @@ pub fn daemon_compile_ir(
     })
 }
 
+/// Fetch a cached `(obj_bytes, dep_bytes, meta_bytes)` tuple from the daemon's
+/// RAM-first object cache by 128-bit content key. Returns `Ok(None)` on miss.
+pub fn daemon_cache_get(
+    addr: &str,
+    key: u128,
+) -> Result<Option<(Vec<u8>, Vec<u8>, Vec<u8>)>, String> {
+    let mut stream = connect_daemon(addr)?;
+    write_request_frame(&mut stream, OP_CACHE_GET, &key.to_le_bytes())?;
+
+    let mut status_buf = [0u8; 1];
+    stream
+        .read_exact(&mut status_buf)
+        .map_err(|e| format!("failed to read CACHE_GET status: {e}"))?;
+    if status_buf[0] != STATUS_OK {
+        return Err(format!("daemon CACHE_GET error: {}", read_error_body(&mut stream)));
+    }
+
+    let mut found_buf = [0u8; 1];
+    stream
+        .read_exact(&mut found_buf)
+        .map_err(|e| format!("failed to read CACHE_GET found flag: {e}"))?;
+    if found_buf[0] == 0 {
+        return Ok(None);
+    }
+
+    let mut read_vec = |label: &str| -> Result<Vec<u8>, String> {
+        let mut len_buf = [0u8; 4];
+        stream
+            .read_exact(&mut len_buf)
+            .map_err(|e| format!("failed to read CACHE_GET {label} length: {e}"))?;
+        let len = u32::from_le_bytes(len_buf) as usize;
+        if len > MAX_PAYLOAD_LEN {
+            return Err(format!("CACHE_GET {label} too large: {len} bytes"));
+        }
+        let mut buf = vec![0u8; len];
+        if len > 0 {
+            stream
+                .read_exact(&mut buf)
+                .map_err(|e| format!("failed to read CACHE_GET {label} bytes ({len} B): {e}"))?;
+        }
+        Ok(buf)
+    };
+
+    let obj_bytes = read_vec("obj")?;
+    let dep_bytes = read_vec("dep")?;
+    let meta_bytes = read_vec("meta")?;
+    Ok(Some((obj_bytes, dep_bytes, meta_bytes)))
+}
+
+/// Store a compiled `(obj, dep, meta)` tuple into the daemon's RAM-first object cache.
+pub fn daemon_cache_put(
+    addr: &str,
+    key: u128,
+    obj: &[u8],
+    dep: &[u8],
+    meta: &[u8],
+) -> Result<(), String> {
+    let obj_len = u32::try_from(obj.len())
+        .map_err(|_| "CACHE_PUT obj exceeds u32::MAX".to_string())?;
+    let dep_len = u32::try_from(dep.len())
+        .map_err(|_| "CACHE_PUT dep exceeds u32::MAX".to_string())?;
+    let meta_len = u32::try_from(meta.len())
+        .map_err(|_| "CACHE_PUT meta exceeds u32::MAX".to_string())?;
+
+    let total_len = 16 + 4 + obj.len() + 4 + dep.len() + 4 + meta.len();
+    if total_len > MAX_PAYLOAD_LEN {
+        return Err(format!("CACHE_PUT payload too large: {total_len} bytes"));
+    }
+
+    let mut payload = Vec::with_capacity(total_len);
+    payload.extend_from_slice(&key.to_le_bytes());
+    payload.extend_from_slice(&obj_len.to_le_bytes());
+    payload.extend_from_slice(obj);
+    payload.extend_from_slice(&dep_len.to_le_bytes());
+    payload.extend_from_slice(dep);
+    payload.extend_from_slice(&meta_len.to_le_bytes());
+    payload.extend_from_slice(meta);
+
+    let mut stream = connect_daemon(addr)?;
+    write_request_frame(&mut stream, OP_CACHE_PUT, &payload)?;
+
+    let mut hdr = [0u8; 5];
+    stream
+        .read_exact(&mut hdr)
+        .map_err(|e| format!("failed to read CACHE_PUT response header: {e}"))?;
+    if hdr[0] != STATUS_OK {
+        let len = u32::from_le_bytes(hdr[1..5].try_into().unwrap()) as usize;
+        let mut body = vec![0u8; len.min(64 * 1024)];
+        if !body.is_empty() {
+            let _ = stream.read_exact(&mut body);
+        }
+        return Err(format!(
+            "daemon CACHE_PUT error: {}",
+            String::from_utf8_lossy(&body)
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2167,6 +2593,118 @@ mod tests {
             "expected EM_ARM (40)"
         );
         assert!(arm_reply.text_bytes > 0);
+
+        daemon_stop(&addr).expect("daemon_stop");
+        server.join().expect("daemon exited cleanly");
+    }
+
+    #[test]
+    fn adaptive_ram_budget_and_ram_cache_rpc_roundtrip() {
+        // 1. OS RAM detection & adaptive budget clamping logic
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            let avail = detect_available_ram_bytes()
+                .expect("detect_available_ram_bytes should succeed on Windows/Linux");
+            assert!(avail > 0, "available RAM should be > 0 bytes");
+        }
+        let budget = compute_adaptive_cache_budget_bytes();
+        assert!(
+            budget >= MIN_ENV_CACHE_BYTES as usize && budget <= MAX_ENV_CACHE_BYTES as usize,
+            "budget {budget} out of expected range"
+        );
+
+        // Verify env override clamping [16 MiB, 16 GiB] and adaptive 25% clamping [128 MiB, 8 GiB]
+        assert_eq!(
+            compute_adaptive_cache_budget_bytes_from(Some("1"), Some(64 * 1024 * 1024 * 1024)),
+            16 * 1024 * 1024
+        );
+        assert_eq!(
+            compute_adaptive_cache_budget_bytes_from(Some("512"), Some(64 * 1024 * 1024 * 1024)),
+            512 * 1024 * 1024
+        );
+        assert_eq!(
+            compute_adaptive_cache_budget_bytes_from(Some("999999"), Some(0)),
+            16 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            compute_adaptive_cache_budget_bytes_from(None, Some(256 * 1024 * 1024)),
+            128 * 1024 * 1024
+        );
+        assert_eq!(
+            compute_adaptive_cache_budget_bytes_from(None, Some(4 * 1024 * 1024 * 1024)),
+            1024 * 1024 * 1024
+        );
+        assert_eq!(
+            compute_adaptive_cache_budget_bytes_from(None, Some(128 * 1024 * 1024 * 1024)),
+            8 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            compute_adaptive_cache_budget_bytes_from(None, None),
+            256 * 1024 * 1024
+        );
+
+        // 2. Live daemon RAM cache RPC roundtrip (miss -> put -> hit + STATUS telemetry)
+        let server = DaemonServer::bind("127.0.0.1:0").expect("bind ephemeral daemon");
+        let addr = server.addr().to_string();
+
+        let status0 = daemon_status(&addr).expect("initial status");
+        assert!(
+            status0.contains("\"cache_budget_mb\":"),
+            "missing cache_budget_mb in status JSON: {status0}"
+        );
+        assert!(
+            status0.contains("\"cache_used_bytes\":"),
+            "missing cache_used_bytes in status JSON: {status0}"
+        );
+        assert!(extract_json_u64(&status0, "cache_budget_mb") >= 16);
+        assert_eq!(extract_json_u64(&status0, "cache_used_bytes"), 0);
+
+        let key: u128 = 0xdead_beef_cafe_babe_0123_4567_89ab_cdef;
+        assert_eq!(
+            daemon_cache_get(&addr, key).expect("initial miss"),
+            None
+        );
+
+        let obj_payload = b"\x64\x86\x01\x00gpucxx-ram-obj-bytes".to_vec();
+        let dep_payload = b"out.obj: src.cpp hdr.h\n".to_vec();
+        let meta_payload = b"42\t1700000000\thdr.h\n".to_vec();
+        let expected_used = (obj_payload.len() + dep_payload.len() + meta_payload.len()) as u64;
+
+        daemon_cache_put(&addr, key, &obj_payload, &dep_payload, &meta_payload)
+            .expect("daemon_cache_put");
+
+        let hit = daemon_cache_get(&addr, key)
+            .expect("daemon_cache_get hit")
+            .expect("expected cached entry");
+        assert_eq!(hit.0, obj_payload);
+        assert_eq!(hit.1, dep_payload);
+        assert_eq!(hit.2, meta_payload);
+
+        let status1 = daemon_status(&addr).expect("post-put status");
+        assert_eq!(extract_json_u64(&status1, "cache_used_bytes"), expected_used);
+        assert_eq!(extract_json_u64(&status1, "cache_hits"), 1);
+
+        // 3. Eviction under tight RawObjCache budget
+        let mut tiny = RawObjCache::with_budget(32);
+        tiny.insert(
+            1,
+            RawCacheEntry {
+                obj_bytes: vec![1u8; 20],
+                dep_bytes: Vec::new(),
+                meta_bytes: Vec::new(),
+            },
+        );
+        tiny.insert(
+            2,
+            RawCacheEntry {
+                obj_bytes: vec![2u8; 20],
+                dep_bytes: Vec::new(),
+                meta_bytes: Vec::new(),
+            },
+        );
+        assert!(tiny.get(1).is_none(), "oldest entry should be evicted");
+        assert!(tiny.get(2).is_some(), "newest entry should remain");
+        assert_eq!(tiny.total_bytes, 20);
 
         daemon_stop(&addr).expect("daemon_stop");
         server.join().expect("daemon exited cleanly");

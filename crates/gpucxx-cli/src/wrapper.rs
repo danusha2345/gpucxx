@@ -25,7 +25,8 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, UNIX_EPOCH};
 
 use gpucxx_codegen::{
     codegen_module_cpu, optimize_ir_module, write_coff_x64, write_elf32_arm_thumb2,
@@ -805,7 +806,7 @@ fn build_emit_llvm_args_inner(
             if a == "-target" || a == "--target" || a.starts_with("--target=") || a.starts_with("-target=") {
                 has_target_flag = true;
             }
-            // Strip GCC-only ARM flags that clang rejects when emitting LLVM IR.
+            // Strip GCC-only ARM flags & -Werror that clang rejects or warns on when emitting LLVM IR.
             if matches!(
                 a,
                 "-fsingle-precision-constant"
@@ -814,10 +815,21 @@ fn build_emit_llvm_args_inner(
                     | "-fipa-pta"
                     | "-fprefetch-loop-arrays"
                     | "-fno-tree-loop-distribute-patterns"
+                    | "-fno-printf-return-value"
                     | "-mthumb-interwork"
                     | "-mfix-cortex-m3-ldrd"
+                    | "-fuse-linker-plugin"
+                    | "-Werror"
             ) || a.starts_with("-specs=")
                 || a.starts_with("--specs=")
+                || a.starts_with("-Werror=")
+                || a.starts_with("-Wunsafe-loop-optimizations")
+                || a.starts_with("-Wlogical-op")
+                || a.starts_with("-Wduplicated-")
+                || a.starts_with("-Wformat-overflow")
+                || a.starts_with("-Wformat-truncation")
+                || a.starts_with("-Wstringop-")
+                || a.starts_with("-falign-")
             {
                 i += 1;
                 continue;
@@ -903,8 +915,39 @@ fn build_emit_llvm_args_inner(
         i += 1;
     }
 
-    if arm_thumb2 && !has_target_flag {
-        out.push("--target=thumbv7em-none-eabihf".to_string());
+    if arm_thumb2 {
+        if !has_target_flag {
+            out.push("--target=thumbv7em-none-eabihf".to_string());
+        }
+        out.push("-Wno-unknown-warning-option".to_string());
+        out.push("-Wno-error".to_string());
+        // Auto-discover newlib & GCC internal headers adjacent to `arm-none-eabi-gcc`.
+        let comp_path = Path::new(compiler);
+        let resolved_comp = if comp_path.is_file() {
+            Some(comp_path.to_path_buf())
+        } else {
+            find_in_path(compiler)
+        };
+        if let Some(bin_dir) = resolved_comp.as_deref().and_then(|p| p.parent()) {
+            if let Some(sdk_root) = bin_dir.parent() {
+                let newlib_inc = sdk_root.join("arm-none-eabi").join("include");
+                if newlib_inc.is_dir() {
+                    out.push("-isystem".to_string());
+                    out.push(newlib_inc.to_string_lossy().into_owned());
+                }
+                let gcc_lib = sdk_root.join("lib").join("gcc").join("arm-none-eabi");
+                if let Ok(entries) = std::fs::read_dir(&gcc_lib) {
+                    for ent in entries.flatten() {
+                        let inc = ent.path().join("include");
+                        if inc.is_dir() {
+                            out.push("-isystem".to_string());
+                            out.push(inc.to_string_lossy().into_owned());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
     out.push("-S".to_string());
     out.push("-emit-llvm".to_string());
@@ -1614,6 +1657,26 @@ fn codegen_ir_module(
     Ok((res, "CPU".to_string(), ms))
 }
 
+/// Discover `clang` (for `.c` sources) or `clang++` (for C++ sources) for sidecar IR emission.
+fn discover_clang_for_source(args: &[String]) -> Option<PathBuf> {
+    let clangxx = discover_clangxx()?;
+    let is_c_src = extract_source_file(args)
+        .and_then(|s| Path::new(&s).extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("c")))
+        .unwrap_or(false);
+    if is_c_src {
+        if let Some(parent) = clangxx.parent() {
+            #[cfg(windows)]
+            let c_bin = parent.join("clang.exe");
+            #[cfg(not(windows))]
+            let c_bin = parent.join("clang");
+            if c_bin.is_file() {
+                return Some(c_bin);
+            }
+        }
+    }
+    Some(clangxx)
+}
+
 /// Run the sidecar `clang++ -S -emit-llvm` + `gpucxx_llvm` lowering + IR opt +
 /// GPU/CPU x86-64 codegen, writing `<obj_stem>.gpucxx.{obj,o}` and
 /// `<obj_stem>.gpucxx.json`. Never fails the host CMake/Ninja/Make build.
@@ -1628,12 +1691,12 @@ fn try_offload_llvm(compiler: &str, args: &[String]) {
     let emit_compiler: PathBuf = if is_direct_clang(compiler) {
         PathBuf::from(compiler)
     } else {
-        match discover_clangxx() {
+        match discover_clang_for_source(args) {
             Some(p) => p,
             None => {
                 if wrapper_verbose_enabled() {
                     eprintln!(
-                        "[gpucxx-wrapper] unit={unit_stem} skipped: `clang++` not found for sidecar `-S -emit-llvm`"
+                        "[gpucxx-wrapper] unit={unit_stem} skipped: `clang`/`clang++` not found for sidecar `-S -emit-llvm`"
                     );
                 }
                 return;
@@ -1848,6 +1911,891 @@ fn try_offload_llvm(compiler: &str, args: &[String]) {
     }
 }
 
+/// Build minimal codegen-only flags for single-pass `clang -x ir -c - -o <target_obj>`.
+///
+/// Preserves target, optimization, code-model, PIC/PIE, section, visibility, math,
+/// `-m*`, and `-Xclang <arg>` flags while stripping preprocessor (`-I`, `-isystem`,
+/// `-D`, `-U`), language-standard (`-std=*`), warning (`-W*`), depfile (`-MD`/`-MF`/etc.),
+/// `-c`, `-o`, and source-path arguments.
+pub fn build_ir_fallback_args(args: &[String], target_obj: &Path) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len() + 6);
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+
+        // Preserve two-token codegen flags.
+        if matches!(a, "-target" | "--target" | "-Xclang" | "-mllvm") && i + 1 < args.len() {
+            out.push(args[i].clone());
+            out.push(args[i + 1].clone());
+            i += 2;
+            continue;
+        }
+
+        // Skip all other flags that consume a separate following value
+        // (e.g. -o, -I, -isystem, -D, -U, -MF, -MT, -MQ, -x, -include, etc.).
+        if flag_takes_separate_value(a) {
+            i += 2;
+            continue;
+        }
+
+        // Preserve single-token codegen flags.
+        if a.starts_with("-O")
+            || a.starts_with("-m")
+            || a.starts_with("-target=")
+            || a.starts_with("--target=")
+            || matches!(
+                a,
+                "-fPIC"
+                    | "-fpic"
+                    | "-fPIE"
+                    | "-fpie"
+                    | "-fno-pic"
+                    | "-fno-pie"
+                    | "-fno-exceptions"
+                    | "-fexceptions"
+                    | "-fno-rtti"
+                    | "-frtti"
+                    | "-ffunction-sections"
+                    | "-fdata-sections"
+                    | "-ffast-math"
+                    | "-fno-fast-math"
+                    | "-fomit-frame-pointer"
+                    | "-fno-omit-frame-pointer"
+                    | "-fstrict-aliasing"
+                    | "-fno-strict-aliasing"
+                    | "-fwrapv"
+            )
+            || a.starts_with("-fvisibility")
+            || a.starts_with("-fms-runtime-lib=")
+        {
+            out.push(args[i].clone());
+        }
+
+        i += 1;
+    }
+
+    out.push("-x".to_string());
+    out.push("ir".to_string());
+    out.push("-c".to_string());
+    out.push("-".to_string());
+    out.push("-o".to_string());
+    out.push(target_obj.to_string_lossy().into_owned());
+    out
+}
+
+/// Universal single-pass IR fallback: compiles already-emitted textual LLVM IR
+/// directly via `clang -x ir -c - -o <target_obj>` over stdin pipe without
+/// re-parsing C/C++ headers or templates.
+///
+/// Returns `Some(0)` if `clang -x ir` succeeded and produced `target_obj`, or
+/// `None` on any error so `run_wrapper` can fall back cleanly to the native compiler.
+pub fn compile_ir_fallback_with_clang(
+    compiler: &str,
+    args: &[String],
+    ll_text: &str,
+    target_obj: &Path,
+) -> Option<i32> {
+    if let Some(parent) = target_obj.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+
+    let ir_args = build_ir_fallback_args(args, target_obj);
+    let t0 = Instant::now();
+    let mut child = Command::new(compiler)
+        .args(&ir_args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let write_ok = if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(ll_text.as_bytes()).is_ok()
+    } else {
+        false
+    };
+
+    let status = child.wait().ok()?;
+    if !write_ok || !status.success() || !target_obj.is_file() {
+        return None;
+    }
+
+    let cg_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let obj_bytes = std::fs::metadata(target_obj)
+        .map(|m| m.len() as usize)
+        .unwrap_or(0);
+    let unit_stem = extract_unit_stem(args);
+    let compiler_tag = compiler
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(compiler)
+        .to_string();
+    let obj_path_str = target_obj.to_string_lossy().into_owned();
+
+    record_unit_summary(&UnitSummaryRecord {
+        unit: &unit_stem,
+        compiler: &compiler_tag,
+        backend: "clang-ir-fallback",
+        total_funcs: 0,
+        offloaded_funcs: 0,
+        text_bytes: 0,
+        obj_bytes,
+        ll_parse_ms: 0.0,
+        codegen_ms: cg_ms,
+        obj_path: &obj_path_str,
+    });
+
+    Some(0)
+}
+
+// ============================================================================
+// Universal Persistent Disk Content-Addressed Object Cache
+// (`GPUCXX_CACHE=1|auto` / `GPUCXX_CACHE_DIR=<dir>`)
+// ============================================================================
+
+const FNV1A_128_OFFSET: u128 = 0x6c62272e07bb014262b821756295c58d;
+const FNV1A_128_PRIME: u128 = 0x0000000001000000000000000000013b;
+static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn fnv1a_128_update(mut hash: u128, bytes: &[u8]) -> u128 {
+    for &b in bytes {
+        hash ^= b as u128;
+        hash = hash.wrapping_mul(FNV1A_128_PRIME);
+    }
+    hash
+}
+
+fn cache_explicitly_disabled() -> bool {
+    if let Ok(val) = env::var("GPUCXX_CACHE") {
+        let v = val.trim();
+        return v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no");
+    }
+    false
+}
+
+/// Resolve the active daemon address for RAM-first object caching when
+/// `GPUCXX_DAEMON` is active and caching is not explicitly disabled (`GPUCXX_CACHE != "0"`).
+fn active_daemon_cache_addr() -> Option<String> {
+    if cache_explicitly_disabled() {
+        return None;
+    }
+    env::var("GPUCXX_DAEMON")
+        .ok()
+        .and_then(|v| crate::daemon::resolve_daemon_addr(Some(&v)))
+}
+
+/// Resolve the persistent disk cache directory from `GPUCXX_CACHE` / `GPUCXX_CACHE_DIR`.
+///
+/// Enabled when:
+/// - `GPUCXX_CACHE_DIR` is set and non-empty (unless `GPUCXX_CACHE` is explicitly `0`/`false`/`no`), OR
+/// - `GPUCXX_CACHE` is `1`, `true`, `yes`, or `auto` (defaulting to `<temp_dir>/gpucxx_cache`).
+pub fn cache_dir_from_env() -> Option<PathBuf> {
+    if cache_explicitly_disabled() {
+        return None;
+    }
+    if let Ok(dir) = env::var("GPUCXX_CACHE_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(val) = env::var("GPUCXX_CACHE") {
+        let v = val.trim();
+        if v == "1"
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+            || v.eq_ignore_ascii_case("auto")
+        {
+            return Some(env::temp_dir().join("gpucxx_cache"));
+        }
+    }
+    None
+}
+
+fn file_len_and_mtime_nanos(path: &Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((meta.len(), mtime))
+}
+
+fn count_source_files(args: &[String]) -> usize {
+    let mut count = 0usize;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if flag_takes_separate_value(a) {
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = a.strip_prefix("/Tp").or_else(|| a.strip_prefix("/Tc")) {
+            if is_cxx_source_arg(rest) {
+                count += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if is_cxx_source_arg(a) {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
+struct DepfileInfo {
+    path: Option<PathBuf>,
+    target_prefix: String,
+    wants_depfile: bool,
+}
+
+fn extract_depfile_info(args: &[String], target_obj: &Path) -> DepfileInfo {
+    let mut wants_depfile = false;
+    let mut mf_path: Option<PathBuf> = None;
+    let mut mt_target: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "-MD" || a == "-MMD" {
+            wants_depfile = true;
+            i += 1;
+            continue;
+        }
+        if a == "-MF" && i + 1 < args.len() {
+            mf_path = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = a.strip_prefix("-MF") {
+            if !rest.is_empty() {
+                mf_path = Some(PathBuf::from(rest));
+            }
+            i += 1;
+            continue;
+        }
+        if (a == "-MT" || a == "-MQ") && i + 1 < args.len() {
+            mt_target = Some(args[i + 1].clone());
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = a.strip_prefix("-MT").or_else(|| a.strip_prefix("-MQ")) {
+            if !rest.is_empty() {
+                mt_target = Some(rest.to_string());
+            }
+            i += 1;
+            continue;
+        }
+        if flag_takes_separate_value(a) {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    let path = if mf_path.is_some() {
+        wants_depfile = true;
+        mf_path
+    } else if wants_depfile {
+        Some(target_obj.with_extension("d"))
+    } else {
+        None
+    };
+
+    let target_prefix = mt_target.unwrap_or_else(|| {
+        target_obj
+            .to_string_lossy()
+            .replace(' ', "\\ ")
+    });
+
+    DepfileInfo {
+        path,
+        target_prefix,
+        wants_depfile,
+    }
+}
+
+/// Find the byte index of the Make rule target separator `:` in a single logical line
+/// (ignoring Windows drive letters like `C:\...` and escaped `\:` colons).
+fn find_dep_rule_colon(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b':' {
+            let escaped = i > 0 && bytes[i - 1] == b'\\';
+            if escaped {
+                continue;
+            }
+            let next_is_ws_or_eof = i + 1 >= bytes.len()
+                || matches!(bytes[i + 1], b' ' | b'\t' | b'\r' | b'\n');
+            if next_is_ws_or_eof {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// Parse all dependency file paths from a Make `.d` depfile (handling `\` line
+/// continuations, escaped spaces `\ `, Windows drive letters, and `-MP` phony rules).
+pub fn parse_depfile_paths(dep_text: &str) -> Vec<String> {
+    // Join `\` + newline line continuations into a single space.
+    let mut joined = String::with_capacity(dep_text.len());
+    let bytes = dep_text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                joined.push(' ');
+                i += 2;
+                continue;
+            }
+            if i + 2 < bytes.len() && bytes[i + 1] == b'\r' && bytes[i + 2] == b'\n' {
+                joined.push(' ');
+                i += 3;
+                continue;
+            }
+        }
+        let ch = dep_text[i..].chars().next().unwrap_or(' ');
+        joined.push(ch);
+        i += ch.len_utf8();
+    }
+
+    let mut deps = Vec::new();
+    let mut seen = HashSet::new();
+
+    for line in joined.lines() {
+        let Some(colon_idx) = find_dep_rule_colon(line) else {
+            continue;
+        };
+        let rhs = &line[colon_idx + 1..];
+        let mut cur = String::new();
+        let mut chars = rhs.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(&next) = chars.peek() {
+                    if next == ' ' || next == '#' || next == ':' {
+                        cur.push(next);
+                        chars.next();
+                        continue;
+                    }
+                }
+                cur.push('\\');
+            } else if c.is_ascii_whitespace() {
+                if !cur.is_empty() {
+                    if seen.insert(cur.clone()) {
+                        deps.push(std::mem::take(&mut cur));
+                    } else {
+                        cur.clear();
+                    }
+                }
+            } else {
+                cur.push(c);
+            }
+        }
+        if !cur.is_empty() && seen.insert(cur.clone()) {
+            deps.push(cur);
+        }
+    }
+
+    deps
+}
+
+fn rewrite_depfile_target_prefix(dep_bytes: &[u8], new_target: &str) -> Vec<u8> {
+    let text = String::from_utf8_lossy(dep_bytes);
+    if let Some(colon_idx) = find_dep_rule_colon(&text) {
+        let mut out = String::with_capacity(new_target.len() + text.len() - colon_idx);
+        out.push_str(new_target);
+        out.push_str(&text[colon_idx..]);
+        out.into_bytes()
+    } else {
+        dep_bytes.to_vec()
+    }
+}
+
+fn extract_include_dirs(args: &[String]) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if matches!(a, "-I" | "-isystem" | "-iquote" | "/I") && i + 1 < args.len() {
+            dirs.push(PathBuf::from(&args[i + 1]));
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = a
+            .strip_prefix("-I")
+            .or_else(|| a.strip_prefix("/I"))
+            .or_else(|| a.strip_prefix("-isystem"))
+        {
+            if !rest.is_empty() {
+                dirs.push(PathBuf::from(rest));
+            }
+            i += 1;
+            continue;
+        }
+        if flag_takes_separate_value(a) {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    dirs
+}
+
+/// Fallback local `#include "..."` header scanner used when a build invocation
+/// did not request a `.d` depfile (`-MD`/`-MMD`), ensuring local header edits
+/// still invalidate cached object files.
+fn scan_local_quote_includes(src_path: &Path, include_dirs: &[PathBuf]) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut visited = HashSet::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(src_path.to_path_buf(), 0)];
+
+    while let Some((cur_file, depth)) = stack.pop() {
+        if depth > 8 {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&cur_file) else {
+            continue;
+        };
+        let parent_dir = cur_file.parent().unwrap_or_else(|| Path::new("."));
+        for raw_line in content.lines() {
+            let trimmed = raw_line.trim_start();
+            let Some(after_hash) = trimmed.strip_prefix('#') else {
+                continue;
+            };
+            let after_inc = after_hash.trim_start();
+            let Some(rest) = after_inc.strip_prefix("include") else {
+                continue;
+            };
+            let rest = rest.trim_start();
+            let Some(quoted) = rest.strip_prefix('"') else {
+                continue;
+            };
+            let Some(end_q) = quoted.find('"') else {
+                continue;
+            };
+            let inc_rel = &quoted[..end_q];
+            if inc_rel.is_empty() {
+                continue;
+            }
+
+            let mut resolved: Option<PathBuf> = None;
+            let cand_local = parent_dir.join(inc_rel);
+            if cand_local.is_file() {
+                resolved = Some(cand_local);
+            } else {
+                for dir in include_dirs {
+                    let cand = dir.join(inc_rel);
+                    if cand.is_file() {
+                        resolved = Some(cand);
+                        break;
+                    }
+                }
+            }
+
+            if let Some(p) = resolved {
+                let s = p.to_string_lossy().into_owned();
+                if visited.insert(s.clone()) {
+                    found.push(s);
+                    stack.push((p, depth + 1));
+                }
+            }
+        }
+    }
+
+    found
+}
+
+/// Compute the 128-bit FNV-1a content-addressed cache key (`u128`)
+/// from compiler identity (canonical path + len + mtime), normalized CLI args
+/// (excluding `-o`/`/Fo`/`-MF`/`-MT`/`-MQ`), and exact source file bytes.
+pub fn compute_compile_cache_key_u128(compiler: &str, args: &[String]) -> Option<u128> {
+    if !should_offload_cxx(args) || count_source_files(args) != 1 {
+        return None;
+    }
+    let target_obj = extract_output_obj(args)?;
+    if target_obj == Path::new("-") {
+        return None;
+    }
+    let src_path = extract_source_file(args)?;
+    let src_bytes = std::fs::read(&src_path).ok()?;
+
+    let mut hash = FNV1A_128_OFFSET;
+    hash = fnv1a_128_update(hash, b"gpucxx-cache-v1\0");
+
+    // 1. Compiler identity: canonical path + file len + mtime_nanos (or raw string).
+    let comp_path = Path::new(compiler);
+    let resolved_comp = if comp_path.is_file() {
+        Some(comp_path.to_path_buf())
+    } else {
+        find_in_path(compiler)
+    };
+    if let Some(p) = resolved_comp {
+        let canon = std::fs::canonicalize(&p).unwrap_or(p);
+        hash = fnv1a_128_update(hash, canon.to_string_lossy().as_bytes());
+        hash = fnv1a_128_update(hash, b"\0");
+        if let Some((len, mtime)) = file_len_and_mtime_nanos(&canon) {
+            hash = fnv1a_128_update(hash, &len.to_le_bytes());
+            hash = fnv1a_128_update(hash, &mtime.to_le_bytes());
+        }
+    } else {
+        hash = fnv1a_128_update(hash, compiler.as_bytes());
+    }
+    hash = fnv1a_128_update(hash, b"\0ARGS\0");
+
+    // 2. Normalized args (excluding -o / /Fo / -MF / -MT / -MQ target paths).
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if matches!(a, "-o" | "/Fo" | "-MF" | "-MT" | "-MQ") {
+            i += 2;
+            continue;
+        }
+        if (a.starts_with("-o") && a.len() > 2)
+            || a.starts_with("/Fo")
+            || a.starts_with("-Fo")
+            || (a.starts_with("-MF") && a.len() > 3)
+            || (a.starts_with("-MT") && a.len() > 3)
+            || (a.starts_with("-MQ") && a.len() > 3)
+        {
+            i += 1;
+            continue;
+        }
+        hash = fnv1a_128_update(hash, a.as_bytes());
+        hash = fnv1a_128_update(hash, b"\0");
+        i += 1;
+    }
+
+    // 3. Exact source file bytes.
+    hash = fnv1a_128_update(hash, b"SRC\0");
+    hash = fnv1a_128_update(hash, &(src_bytes.len() as u64).to_le_bytes());
+    hash = fnv1a_128_update(hash, &src_bytes);
+
+    Some(hash)
+}
+
+/// Compute the 128-bit FNV-1a content-addressed cache key (32 lowercase hex chars)
+/// from compiler identity (canonical path + len + mtime), normalized CLI args
+/// (excluding `-o`/`/Fo`/`-MF`/`-MT`/`-MQ`), and exact source file bytes.
+pub fn compute_compile_cache_key(compiler: &str, args: &[String]) -> Option<String> {
+    compute_compile_cache_key_u128(compiler, args).map(|hash| format!("{hash:032x}"))
+}
+
+fn atomic_write_file(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("entry");
+    let tmp_path = dest.with_file_name(format!(
+        "{file_name}.tmp.{}.{seq}",
+        std::process::id()
+    ));
+    std::fs::write(&tmp_path, bytes)?;
+    match std::fs::rename(&tmp_path, dest) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if dest.is_file() {
+                // Another parallel worker already populated this content-addressed entry.
+                let _ = std::fs::remove_file(&tmp_path);
+                Ok(())
+            } else {
+                let _ = std::fs::remove_file(&tmp_path);
+                Err(e)
+            }
+        }
+    }
+}
+
+fn verify_meta_deps(meta_text: &str) -> bool {
+    for raw_line in meta_text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(3, '\t');
+        let Some(expected_len) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+            return false;
+        };
+        let Some(expected_mtime) = parts.next().and_then(|s| s.parse::<u128>().ok()) else {
+            return false;
+        };
+        let Some(dep_path) = parts.next() else {
+            return false;
+        };
+        let Some((actual_len, actual_mtime)) = file_len_and_mtime_nanos(Path::new(dep_path)) else {
+            return false;
+        };
+        if actual_len != expected_len || actual_mtime != expected_mtime {
+            return false;
+        }
+    }
+    true
+}
+
+fn restore_cached_outputs(
+    compiler: &str,
+    args: &[String],
+    target_obj: &Path,
+    obj_bytes: &[u8],
+    cached_dep: Option<&[u8]>,
+    backend_tag: &str,
+    t0: Instant,
+) -> Option<i32> {
+    let dep_info = extract_depfile_info(args, target_obj);
+    if dep_info.wants_depfile {
+        let dep_target = dep_info.path.as_ref()?;
+        let dep_bytes = cached_dep.filter(|b| !b.is_empty())?;
+        let rewritten = rewrite_depfile_target_prefix(dep_bytes, &dep_info.target_prefix);
+        if let Some(parent) = dep_target.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        std::fs::write(dep_target, &rewritten).ok()?;
+    }
+
+    if let Some(parent) = target_obj.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    std::fs::write(target_obj, obj_bytes).ok()?;
+
+    let hit_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let unit_stem = extract_unit_stem(args);
+    let compiler_tag = compiler
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(compiler)
+        .to_string();
+    let obj_path_str = target_obj.to_string_lossy().into_owned();
+
+    if wrapper_verbose_enabled() {
+        eprintln!(
+            "[gpucxx-wrapper] unit={unit_stem} compiler={compiler_tag} CACHE HIT [{backend_tag}] ({} B in {:.3} ms) -> {}",
+            obj_bytes.len(),
+            hit_ms,
+            target_obj.display()
+        );
+    }
+
+    record_unit_summary(&UnitSummaryRecord {
+        unit: &unit_stem,
+        compiler: &compiler_tag,
+        backend: backend_tag,
+        total_funcs: 0,
+        offloaded_funcs: 0,
+        text_bytes: 0,
+        obj_bytes: obj_bytes.len(),
+        ll_parse_ms: 0.0,
+        codegen_ms: hit_ms,
+        obj_path: &obj_path_str,
+    });
+
+    Some(0)
+}
+
+/// Adaptive RAM-first cache lookup: checks the running daemon's in-memory RAM cache
+/// (`daemon_cache_get`) FIRST (verifying every header `(len, mtime_nanos)` in `meta`
+/// against disk so stale headers NEVER hit), falling back to persistent disk cache.
+pub fn try_cache_hit(
+    daemon_addr: Option<&str>,
+    cache_dir: Option<&Path>,
+    compiler: &str,
+    args: &[String],
+) -> Option<i32> {
+    if let Some(addr) = daemon_addr {
+        let t0 = Instant::now();
+        let target_obj = extract_output_obj(args)?;
+        let key_u128 = compute_compile_cache_key_u128(compiler, args)?;
+        if let Ok(Some((obj_bytes, dep_bytes, meta_bytes))) =
+            crate::daemon::daemon_cache_get(addr, key_u128)
+        {
+            if let Ok(meta_text) = std::str::from_utf8(&meta_bytes) {
+                if verify_meta_deps(meta_text) {
+                    let dep_opt = if dep_bytes.is_empty() {
+                        None
+                    } else {
+                        Some(dep_bytes.as_slice())
+                    };
+                    if let Some(code) = restore_cached_outputs(
+                        compiler,
+                        args,
+                        &target_obj,
+                        &obj_bytes,
+                        dep_opt,
+                        "daemon-ram-cache-hit",
+                        t0,
+                    ) {
+                        return Some(code);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(dir) = cache_dir {
+        return try_cache_hit_in(dir, compiler, args);
+    }
+
+    None
+}
+
+/// Look up a cached object file in `cache_dir` and verify every tracked header
+/// dependency still matches its exact `(len, mtime_nanos)` on disk.
+///
+/// On a verified HIT, writes `.obj` to `<target_obj>` (and restores `.d` if
+/// requested, rewriting the target prefix) and returns `Some(0)`.
+pub fn try_cache_hit_in(cache_dir: &Path, compiler: &str, args: &[String]) -> Option<i32> {
+    let t0 = Instant::now();
+    let target_obj = extract_output_obj(args)?;
+    let key_hex = compute_compile_cache_key(compiler, args)?;
+    let bucket = cache_dir.join(&key_hex[..2]);
+    let meta_path = bucket.join(format!("{key_hex}.meta"));
+    let obj_cache_path = bucket.join(format!("{key_hex}.obj"));
+    let dep_cache_path = bucket.join(format!("{key_hex}.dep"));
+
+    let meta_text = std::fs::read_to_string(&meta_path).ok()?;
+    let obj_bytes = std::fs::read(&obj_cache_path).ok()?;
+
+    // Verify EVERY recorded header dependency still exists with identical (len, mtime_nanos).
+    if !verify_meta_deps(&meta_text) {
+        return None;
+    }
+
+    let dep_info = extract_depfile_info(args, &target_obj);
+    let cached_dep = if dep_info.wants_depfile {
+        Some(std::fs::read(&dep_cache_path).ok()?)
+    } else {
+        None
+    };
+
+    restore_cached_outputs(
+        compiler,
+        args,
+        &target_obj,
+        &obj_bytes,
+        cached_dep.as_deref(),
+        "cache-hit",
+        t0,
+    )
+}
+
+fn collect_cache_entry_payload(
+    compiler: &str,
+    args: &[String],
+) -> Option<(u128, Vec<u8>, Option<Vec<u8>>, String)> {
+    let target_obj = extract_output_obj(args)?;
+    if !target_obj.is_file() {
+        return None;
+    }
+    let key_u128 = compute_compile_cache_key_u128(compiler, args)?;
+    let obj_bytes = std::fs::read(&target_obj).ok()?;
+
+    let dep_info = extract_depfile_info(args, &target_obj);
+    let mut dep_bytes_opt: Option<Vec<u8>> = None;
+    let dep_paths: Vec<String> = if let Some(ref dep_path) = dep_info.path {
+        if let Ok(bytes) = std::fs::read(dep_path) {
+            let text = String::from_utf8_lossy(&bytes);
+            let parsed = parse_depfile_paths(&text);
+            dep_bytes_opt = Some(bytes);
+            parsed
+        } else {
+            let src = extract_source_file(args)?;
+            scan_local_quote_includes(Path::new(&src), &extract_include_dirs(args))
+        }
+    } else {
+        let src = extract_source_file(args)?;
+        scan_local_quote_includes(Path::new(&src), &extract_include_dirs(args))
+    };
+
+    let mut meta_buf = String::new();
+    for dep in &dep_paths {
+        let (len, mtime) = file_len_and_mtime_nanos(Path::new(dep))?;
+        meta_buf.push_str(&format!("{len}\t{mtime}\t{dep}\n"));
+    }
+
+    Some((key_u128, obj_bytes, dep_bytes_opt, meta_buf))
+}
+
+/// Adaptive RAM-first cache store: stores directly into the daemon's RAM cache
+/// (`daemon_cache_put`), skipping disk cache writes entirely when the daemon RAM
+/// store succeeds (zero NTFS cache file churn!), and falling back to persistent
+/// disk cache when no daemon is running and `GPUCXX_CACHE=1` / `GPUCXX_CACHE_DIR` is set.
+pub fn store_cache_entry(
+    daemon_addr: Option<&str>,
+    cache_dir: Option<&Path>,
+    compiler: &str,
+    args: &[String],
+) -> bool {
+    if daemon_addr.is_none() && cache_dir.is_none() {
+        return false;
+    }
+    let Some((key_u128, obj_bytes, dep_bytes_opt, meta_buf)) =
+        collect_cache_entry_payload(compiler, args)
+    else {
+        return false;
+    };
+
+    if let Some(addr) = daemon_addr {
+        let dep_slice = dep_bytes_opt.as_deref().unwrap_or(&[]);
+        if crate::daemon::daemon_cache_put(
+            addr,
+            key_u128,
+            &obj_bytes,
+            dep_slice,
+            meta_buf.as_bytes(),
+        )
+        .is_ok()
+        {
+            return true;
+        }
+    }
+
+    if let Some(dir) = cache_dir {
+        let key_hex = format!("{key_u128:032x}");
+        let bucket = dir.join(&key_hex[..2]);
+        let obj_cache_path = bucket.join(format!("{key_hex}.obj"));
+        let dep_cache_path = bucket.join(format!("{key_hex}.dep"));
+        let meta_path = bucket.join(format!("{key_hex}.meta"));
+
+        if atomic_write_file(&obj_cache_path, &obj_bytes).is_err() {
+            return false;
+        }
+        if let Some(ref dep_bytes) = dep_bytes_opt {
+            if atomic_write_file(&dep_cache_path, dep_bytes).is_err() {
+                return false;
+            }
+        }
+        return atomic_write_file(&meta_path, meta_buf.as_bytes()).is_ok();
+    }
+
+    false
+}
+
+/// Store a successfully compiled object file (plus optional `.d` depfile and
+/// verified header `(len, mtime_nanos)` manifest) atomically into `cache_dir`.
+#[cfg(test)]
+pub fn store_cache_entry_in(cache_dir: &Path, compiler: &str, args: &[String]) -> bool {
+    store_cache_entry(None, Some(cache_dir), compiler, args)
+}
+
 /// Attempt safe direct object replacement (`GPUCXX_DIRECT_REPLACE=1`):
 /// emits LLVM IR via in-memory RAM pipe (`-S -emit-llvm -o -`, preserving depfile
 /// flags for Ninja/Make), checks all CLI and IR safety guards, compiles the module
@@ -1871,7 +2819,7 @@ pub fn try_direct_replace(compiler: &str, args: &[String]) -> Option<i32> {
     let emit_compiler: PathBuf = if is_direct_clang(compiler) {
         PathBuf::from(compiler)
     } else {
-        discover_clangxx()?
+        discover_clang_for_source(args)?
     };
 
     // Emit textual LLVM IR once over stdout RAM pipe, preserving `-MD`/`-MF`/`-MT`
@@ -1891,9 +2839,26 @@ pub fn try_direct_replace(compiler: &str, args: &[String]) -> Option<i32> {
 
     let ll_text = String::from_utf8_lossy(&output.stdout);
     let t_parse = Instant::now();
-    let (mut module, report) = gpucxx_llvm::parse_llvm_ir_with_report(&ll_text).ok()?;
+    let (mut module, report) = match gpucxx_llvm::parse_llvm_ir_with_report(&ll_text) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            if is_direct_clang(compiler) {
+                return compile_ir_fallback_with_clang(compiler, args, &ll_text, &target_obj);
+            }
+            return None;
+        }
+    };
 
     if !direct_replace_ir_eligible(&ll_text, &module, &report) {
+        if is_direct_clang(compiler) {
+            if wrapper_verbose_enabled() {
+                eprintln!(
+                    "[gpucxx-wrapper] unit={unit_stem} direct-replace skipped by IR safety guard (imported={}/{}); using single-pass `clang -x ir` fallback",
+                    report.imported_fns, report.total_fns
+                );
+            }
+            return compile_ir_fallback_with_clang(compiler, args, &ll_text, &target_obj);
+        }
         if wrapper_verbose_enabled() {
             eprintln!(
                 "[gpucxx-wrapper] unit={unit_stem} direct-replace skipped by IR safety guard (imported={}/{}); falling back to native compiler",
@@ -1947,16 +2912,35 @@ pub fn try_direct_replace(compiler: &str, args: &[String]) -> Option<i32> {
             optimize_ir_module(&mut module);
             let ll_parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
             let (res, base_backend, cg_ms) =
-                codegen_ir_module(&module, &requested_backend, abi).ok()?;
+                match codegen_ir_module(&module, &requested_backend, abi) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        if is_direct_clang(compiler) {
+                            return compile_ir_fallback_with_clang(
+                                compiler,
+                                args,
+                                &ll_text,
+                                &target_obj,
+                            );
+                        }
+                        return None;
+                    }
+                };
 
             // Require 100% of functions to compile cleanly before replacing the target object.
             if res.metas.len() != module.funcs.len()
                 || res.metas.iter().any(|m| m.status != 0)
             {
+                if is_direct_clang(compiler) {
+                    return compile_ir_fallback_with_clang(compiler, args, &ll_text, &target_obj);
+                }
                 return None;
             }
             let text_bytes: usize = res.metas.iter().map(|m| m.code_len as usize).sum();
             if text_bytes == 0 {
+                if is_direct_clang(compiler) {
+                    return compile_ir_fallback_with_clang(compiler, args, &ll_text, &target_obj);
+                }
                 return None;
             }
             let obj_bytes = match abi {
@@ -2046,11 +3030,34 @@ pub fn try_direct_replace(compiler: &str, args: &[String]) -> Option<i32> {
 ///   compilation, runs sidecar LLVM IR offload to emit `.gpucxx.{obj,o}` and
 ///   `.gpucxx.json`.
 pub fn run_wrapper(compiler: &str, args: &[String]) -> i32 {
+    let daemon_cache_addr = active_daemon_cache_addr();
+    let cache_dir = cache_dir_from_env();
+    if daemon_cache_addr.is_some() || cache_dir.is_some() {
+        if let Some(code) = try_cache_hit(
+            daemon_cache_addr.as_deref(),
+            cache_dir.as_deref(),
+            compiler,
+            args,
+        ) {
+            return code;
+        }
+    }
+
     if direct_replace_enabled() && direct_replace_cli_eligible(args) {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             try_direct_replace(compiler, args)
         })) {
-            Ok(Some(code)) => return code,
+            Ok(Some(code)) => {
+                if code == 0 && (daemon_cache_addr.is_some() || cache_dir.is_some()) {
+                    let _ = store_cache_entry(
+                        daemon_cache_addr.as_deref(),
+                        cache_dir.as_deref(),
+                        compiler,
+                        args,
+                    );
+                }
+                return code;
+            }
             Ok(None) => {}
             Err(_) => {
                 if wrapper_verbose_enabled() {
@@ -2079,6 +3086,15 @@ pub fn run_wrapper(compiler: &str, args: &[String]) -> i32 {
     let code = status.code().unwrap_or(1);
     if code != 0 {
         return code;
+    }
+
+    if daemon_cache_addr.is_some() || cache_dir.is_some() {
+        let _ = store_cache_entry(
+            daemon_cache_addr.as_deref(),
+            cache_dir.as_deref(),
+            compiler,
+            args,
+        );
     }
 
     if llvm_offload_enabled() && should_offload_cxx(args) {
@@ -3330,6 +4346,324 @@ int main(void) {
             run_out.status.code()
         );
         assert_eq!(stdout.replace("\r\n", "\n"), "FNTBL_OK 15 50 5\n");
+
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
+
+    #[test]
+    fn single_pass_ir_fallback_compiles_via_clang_x_ir() {
+        let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let built = build_ir_fallback_args(
+            &s(&[
+                "-O2",
+                "-std=c++20",
+                "-Iinclude",
+                "-isystem",
+                "/usr/include",
+                "-DFOO=1",
+                "-UBAR",
+                "-Wall",
+                "-MD",
+                "-MF",
+                "unit.d",
+                "-MT",
+                "unit.obj",
+                "-fPIC",
+                "-fno-exceptions",
+                "-fno-rtti",
+                "-ffunction-sections",
+                "-fdata-sections",
+                "-ffast-math",
+                "-fvisibility=hidden",
+                "-march=native",
+                "-Xclang",
+                "-disable-llvm-optzns",
+                "-c",
+                "src/unit.cpp",
+                "-o",
+                "build/unit.obj",
+            ]),
+            Path::new("out/final.obj"),
+        );
+        assert!(built.contains(&"-O2".to_string()));
+        assert!(built.contains(&"-fPIC".to_string()));
+        assert!(built.contains(&"-fno-exceptions".to_string()));
+        assert!(built.contains(&"-fno-rtti".to_string()));
+        assert!(built.contains(&"-ffunction-sections".to_string()));
+        assert!(built.contains(&"-fdata-sections".to_string()));
+        assert!(built.contains(&"-ffast-math".to_string()));
+        assert!(built.contains(&"-fvisibility=hidden".to_string()));
+        assert!(built.contains(&"-march=native".to_string()));
+        assert!(built.contains(&"-Xclang".to_string()));
+        assert!(built.contains(&"-disable-llvm-optzns".to_string()));
+        assert!(!built.contains(&"-std=c++20".to_string()));
+        assert!(!built.contains(&"-Iinclude".to_string()));
+        assert!(!built.contains(&"-isystem".to_string()));
+        assert!(!built.contains(&"/usr/include".to_string()));
+        assert!(!built.contains(&"-DFOO=1".to_string()));
+        assert!(!built.contains(&"-UBAR".to_string()));
+        assert!(!built.contains(&"-Wall".to_string()));
+        assert!(!built.contains(&"-MD".to_string()));
+        assert!(!built.contains(&"-MF".to_string()));
+        assert!(!built.contains(&"unit.d".to_string()));
+        assert!(!built.contains(&"src/unit.cpp".to_string()));
+        assert_eq!(
+            &built[built.len() - 6..],
+            &["-x", "ir", "-c", "-", "-o", "out/final.obj"]
+        );
+
+        let Some(clangxx) = discover_clangxx() else {
+            eprintln!("skipping single_pass_ir_fallback_compiles_via_clang_x_ir (clang++ not found)");
+            return;
+        };
+        let clang_c = clangxx
+            .parent()
+            .map(|dir| {
+                let c = dir.join(if cfg!(windows) { "clang.exe" } else { "clang" });
+                if c.is_file() { c } else { clangxx.clone() }
+            })
+            .unwrap_or_else(|| clangxx.clone());
+
+        let work_dir = env::temp_dir().join(format!(
+            "gpucxx_ir_fallback_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&work_dir);
+        std::fs::create_dir_all(&work_dir).expect("create ir fallback temp dir");
+
+        let src_path = work_dir.join("fallback_unit.c");
+        std::fs::write(
+            &src_path,
+            r#"#include <stdio.h>
+int main(void) {
+    printf("IR_FALLBACK_OK 777\n");
+    return 0;
+}
+"#,
+        )
+        .expect("write fallback_unit.c");
+
+        // Emit textual LLVM IR to stdout RAM pipe (just like try_direct_replace does).
+        let emit_out = Command::new(&clang_c)
+            .args(["-O2", "-S", "-emit-llvm", "-o", "-"])
+            .arg(&src_path)
+            .output()
+            .expect("emit LLVM IR");
+        assert!(
+            emit_out.status.success() && !emit_out.stdout.is_empty(),
+            "clang -S -emit-llvm failed: {}",
+            String::from_utf8_lossy(&emit_out.stderr)
+        );
+        let ll_text = String::from_utf8_lossy(&emit_out.stdout);
+
+        let obj_ext = if cfg!(windows) { "obj" } else { "o" };
+        let obj_path = work_dir.join(format!("fallback_unit.{obj_ext}"));
+        let orig_args = vec![
+            "-O2".to_string(),
+            "-Wall".to_string(),
+            "-I.".to_string(),
+            "-DFOO=1".to_string(),
+            "-c".to_string(),
+            src_path.to_string_lossy().into_owned(),
+            "-o".to_string(),
+            obj_path.to_string_lossy().into_owned(),
+        ];
+
+        let rc = compile_ir_fallback_with_clang(
+            &clang_c.to_string_lossy(),
+            &orig_args,
+            &ll_text,
+            &obj_path,
+        );
+        assert_eq!(rc, Some(0), "compile_ir_fallback_with_clang should succeed");
+        assert!(obj_path.is_file(), "expected object file at {}", obj_path.display());
+
+        // Link and execute the object produced by `clang -x ir -c -`.
+        let exe_path = work_dir.join(if cfg!(windows) {
+            "fallback_app.exe"
+        } else {
+            "fallback_app"
+        });
+        let link_out = Command::new(&clang_c)
+            .arg(&obj_path)
+            .arg("-o")
+            .arg(&exe_path)
+            .output()
+            .expect("link fallback object");
+        assert!(
+            link_out.status.success() && exe_path.is_file(),
+            "failed to link fallback object: {}",
+            String::from_utf8_lossy(&link_out.stderr)
+        );
+        let run_out = Command::new(&exe_path).output().expect("run fallback_app");
+        assert!(run_out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&run_out.stdout).replace("\r\n", "\n"),
+            "IR_FALLBACK_OK 777\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
+
+    #[test]
+    fn universal_disk_cache_hits_and_invalidates_on_header_change() {
+        let Some(clangxx) = discover_clangxx() else {
+            eprintln!(
+                "skipping universal_disk_cache_hits_and_invalidates_on_header_change (clang++ not found)"
+            );
+            return;
+        };
+        let clang_c = clangxx
+            .parent()
+            .map(|dir| {
+                let c = dir.join(if cfg!(windows) { "clang.exe" } else { "clang" });
+                if c.is_file() { c } else { clangxx.clone() }
+            })
+            .unwrap_or_else(|| clangxx.clone());
+
+        let work_dir = env::temp_dir().join(format!(
+            "gpucxx_disk_cache_test_{}",
+            std::process::id()
+        ));
+        let cache_dir = work_dir.join("cache");
+        let _ = std::fs::remove_dir_all(&work_dir);
+        std::fs::create_dir_all(&work_dir).expect("create disk cache test dir");
+
+        let header_path = work_dir.join("val.h");
+        let src_path = work_dir.join("main.c");
+        std::fs::write(&header_path, "#define MAGIC_VAL 42\n").expect("write val.h v1");
+        std::fs::write(
+            &src_path,
+            r#"#include <stdio.h>
+#include "val.h"
+
+int main(void) {
+    printf("CACHE_VAL=%d\n", MAGIC_VAL);
+    return 0;
+}
+"#,
+        )
+        .expect("write main.c");
+
+        let obj_ext = if cfg!(windows) { "obj" } else { "o" };
+        let obj1 = work_dir.join(format!("main_1.{obj_ext}"));
+        let dep1 = work_dir.join("main_1.d");
+        let compiler_str = clang_c.to_string_lossy().into_owned();
+        let args1 = vec![
+            "-O2".to_string(),
+            "-MD".to_string(),
+            "-MF".to_string(),
+            dep1.to_string_lossy().into_owned(),
+            "-c".to_string(),
+            src_path.to_string_lossy().into_owned(),
+            "-o".to_string(),
+            obj1.to_string_lossy().into_owned(),
+        ];
+
+        // 1st run: cold cache -> MISS.
+        assert_eq!(
+            try_cache_hit_in(&cache_dir, &compiler_str, &args1),
+            None,
+            "cold cache must be a MISS"
+        );
+        let status = Command::new(&clang_c)
+            .args(&args1)
+            .status()
+            .expect("compile main.c v1");
+        assert!(status.success() && obj1.is_file() && dep1.is_file());
+        assert!(
+            store_cache_entry_in(&cache_dir, &compiler_str, &args1),
+            "store_cache_entry_in must succeed"
+        );
+
+        // 2nd run: remove object/dep and compile to a DIFFERENT output path -> HIT without invoking compiler!
+        let _ = std::fs::remove_file(&obj1);
+        let _ = std::fs::remove_file(&dep1);
+        let obj2 = work_dir.join(format!("main_2.{obj_ext}"));
+        let dep2 = work_dir.join("main_2.d");
+        let args2 = vec![
+            "-O2".to_string(),
+            "-MD".to_string(),
+            "-MF".to_string(),
+            dep2.to_string_lossy().into_owned(),
+            "-c".to_string(),
+            src_path.to_string_lossy().into_owned(),
+            "-o".to_string(),
+            obj2.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(
+            try_cache_hit_in(&cache_dir, &compiler_str, &args2),
+            Some(0),
+            "warm cache with unchanged header must be a HIT"
+        );
+        assert!(obj2.is_file(), "cache hit must restore target object");
+        assert!(dep2.is_file(), "cache hit must restore target depfile");
+        let dep2_text = std::fs::read_to_string(&dep2).expect("read restored dep2");
+        assert!(
+            dep2_text.contains("main_2."),
+            "restored depfile must rewrite target prefix to main_2: {dep2_text}"
+        );
+
+        // Link & execute the cache-hit object -> verifies value 42.
+        let exe1 = work_dir.join(if cfg!(windows) { "app1.exe" } else { "app1" });
+        let link1 = Command::new(&clang_c)
+            .arg(&obj2)
+            .arg("-o")
+            .arg(&exe1)
+            .output()
+            .expect("link cached obj");
+        assert!(
+            link1.status.success(),
+            "link cached obj failed: {}",
+            String::from_utf8_lossy(&link1.stderr)
+        );
+        let out1 = Command::new(&exe1).output().expect("run app1");
+        assert!(out1.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out1.stdout).replace("\r\n", "\n"),
+            "CACHE_VAL=42\n"
+        );
+
+        // 3rd run: modify local header `val.h` -> cache MUST invalidate (MISS)!
+        std::fs::write(&header_path, "#define MAGIC_VAL 98765\n").expect("write val.h v2");
+        let _ = std::fs::remove_file(&obj2);
+        let _ = std::fs::remove_file(&dep2);
+        assert_eq!(
+            try_cache_hit_in(&cache_dir, &compiler_str, &args2),
+            None,
+            "modifying val.h must invalidate the cache (MISS)"
+        );
+
+        // Recompile after MISS and verify new value 98765!
+        let status2 = Command::new(&clang_c)
+            .args(&args2)
+            .status()
+            .expect("recompile main.c v2");
+        assert!(status2.success() && obj2.is_file());
+        assert!(store_cache_entry_in(&cache_dir, &compiler_str, &args2));
+
+        let exe2 = work_dir.join(if cfg!(windows) { "app2.exe" } else { "app2" });
+        let link2 = Command::new(&clang_c)
+            .arg(&obj2)
+            .arg("-o")
+            .arg(&exe2)
+            .output()
+            .expect("link recompiled obj");
+        assert!(link2.status.success());
+        let out2 = Command::new(&exe2).output().expect("run app2");
+        assert!(out2.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out2.stdout).replace("\r\n", "\n"),
+            "CACHE_VAL=98765\n"
+        );
+
+        // Verify the refreshed cache entry now HITS again with the updated header!
+        let _ = std::fs::remove_file(&obj2);
+        assert_eq!(
+            try_cache_hit_in(&cache_dir, &compiler_str, &args2),
+            Some(0),
+            "refreshed cache entry must HIT"
+        );
 
         let _ = std::fs::remove_dir_all(&work_dir);
     }

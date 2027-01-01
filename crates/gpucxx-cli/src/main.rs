@@ -319,6 +319,21 @@ fn normalize_relocs_for_parity(
                 r.code_offset
             ));
         };
+        if res.abi == TargetAbi::ArmThumb2M && (r.symbol_idx & 0x8000_0000) != 0 {
+            let target_func = (r.symbol_idx & 0x7FFF_FFFF) as usize;
+            if target_func >= res.metas.len() {
+                return Err(format!(
+                    "codegen verify: {side} intra-module Thumb-2 reloc #{ri} target func #{target_func} out of bounds (metas len={})",
+                    res.metas.len()
+                ));
+            }
+        } else if (r.symbol_idx as usize) >= res.extern_symbols.len() {
+            return Err(format!(
+                "codegen verify: {side} reloc #{ri} symbol_idx={} out of bounds (extern_symbols len={})",
+                r.symbol_idx,
+                res.extern_symbols.len()
+            ));
+        }
         out.push((
             func_idx,
             r.code_offset - meta.code_offset,

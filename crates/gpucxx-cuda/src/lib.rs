@@ -991,7 +991,8 @@ impl GpuCompilerContext {
             }
             let sorted_funcs: Vec<IrFuncHeader> =
                 perm.iter().map(|&old_i| module.funcs[old_i]).collect();
-            let has_intra_call = module.insts.iter().any(|inst| inst.op == IrOp::Call as u16);
+            let has_intra_call = !is_thumb2
+                && module.insts.iter().any(|inst| inst.op == IrOp::Call as u16);
             let remapped_insts = if has_intra_call {
                 let mut cloned = module.insts.clone();
                 for inst in &mut cloned {
@@ -1025,7 +1026,10 @@ impl GpuCompilerContext {
                 .min(dispatch_insts.len());
             let mut branches = 0usize;
             for inst in &dispatch_insts[start..end] {
-                if inst.op == IrOp::CallExtern as u16 || inst.op == IrOp::GlobalAddr as u16 {
+                if inst.op == IrOp::CallExtern as u16
+                    || inst.op == IrOp::GlobalAddr as u16
+                    || (is_thumb2 && inst.op == IrOp::Call as u16)
+                {
                     total_relocs += 1;
                 }
                 if use_small_kernel {
@@ -3625,12 +3629,23 @@ constexpr long long f_ops(int64_t a, int64_t b) {
             );
         }
 
-        // Verify relocations match (function-relative offset, symbol_idx, kind)
+        // Verify relocations match (function-relative offset, symbol_idx, kind):
+        //   2 intra-module Call relocs in fib_rec (0x8000_0001) + 2 relocs in mcu_full (GlobalAddr + CallExtern)
         assert_eq!(gpu_res.relocs.len(), cpu_res.relocs.len());
-        let cm2 = cpu_res.metas[2];
-        let gm2 = gpu_res.metas[2];
+        assert_eq!(cpu_res.relocs.len(), 4);
+        let rel_fn_offset = |res: &CodegenResult, abs_off: u32| -> (usize, u32) {
+            for (fi, m) in res.metas.iter().enumerate() {
+                if abs_off >= m.code_offset && abs_off < m.code_offset + m.code_len {
+                    return (fi, abs_off - m.code_offset);
+                }
+            }
+            panic!("reloc offset {abs_off} outside all function ranges");
+        };
         for (gr, cr) in gpu_res.relocs.iter().zip(cpu_res.relocs.iter()) {
-            assert_eq!(gr.code_offset - gm2.code_offset, cr.code_offset - cm2.code_offset);
+            assert_eq!(
+                rel_fn_offset(&gpu_res, gr.code_offset),
+                rel_fn_offset(&cpu_res, cr.code_offset)
+            );
             assert_eq!(gr.symbol_idx, cr.symbol_idx);
             assert_eq!(gr.kind, cr.kind);
         }
