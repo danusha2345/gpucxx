@@ -1,5 +1,7 @@
+mod auto_pch;
 mod daemon;
 mod doctor;
+mod make_fast;
 mod wrapper;
 
 use std::collections::HashMap;
@@ -2380,6 +2382,11 @@ fn cmd_daemon(args: &[String]) -> Result<(), String> {
 
     let mut port: u16 = daemon::DEFAULT_PORT;
     let mut gpus_arg: Option<GpuSelection> = None;
+    let mut idle_timeout_secs: u64 = env::var("GPUCXX_DAEMON_IDLE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let mut l2_dir_override: Option<Option<PathBuf>> = None;
     let mut i = 1;
     while i < args.len() {
         let a = &args[i];
@@ -2404,6 +2411,27 @@ fn cmd_daemon(args: &[String]) -> Result<(), String> {
                     .ok_or_else(|| "missing value after `--gpus`".to_string())?;
                 gpus_arg = Some(GpuSelection::parse(v)?);
             }
+            "--idle-timeout" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing seconds after `--idle-timeout`".to_string())?;
+                idle_timeout_secs = v
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid `--idle-timeout` value `{v}`: {e}"))?;
+            }
+            "--l2-dir" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing path after `--l2-dir`".to_string())?;
+                let trimmed = v.trim();
+                l2_dir_override = Some(if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") || trimmed == "0" {
+                    None
+                } else {
+                    Some(PathBuf::from(trimmed))
+                });
+            }
             _ if a.starts_with("--port=") => {
                 let v = &a["--port=".len()..];
                 port = v
@@ -2412,6 +2440,20 @@ fn cmd_daemon(args: &[String]) -> Result<(), String> {
             }
             _ if a.starts_with("--gpus=") => {
                 gpus_arg = Some(GpuSelection::parse(&a["--gpus=".len()..])?);
+            }
+            _ if a.starts_with("--idle-timeout=") => {
+                let v = &a["--idle-timeout=".len()..];
+                idle_timeout_secs = v
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid `--idle-timeout` value `{v}`: {e}"))?;
+            }
+            _ if a.starts_with("--l2-dir=") => {
+                let v = a["--l2-dir=".len()..].trim();
+                l2_dir_override = Some(if v.is_empty() || v.eq_ignore_ascii_case("none") || v == "0" {
+                    None
+                } else {
+                    Some(PathBuf::from(v))
+                });
             }
             other => {
                 return Err(format!(
@@ -2429,10 +2471,16 @@ fn cmd_daemon(args: &[String]) -> Result<(), String> {
                 Some(sel) => sel,
                 None => GpuSelection::from_env_or_auto()?,
             };
-            match gpus_sel.as_daemon_max_gpus() {
-                Some(n) => daemon::run_daemon_with_gpus(&addr, Some(n)),
-                None => daemon::run_daemon(&addr),
-            }
+            let l2_dir = match l2_dir_override {
+                Some(explicit) => explicit,
+                None => daemon::resolve_l2_cache_dir(),
+            };
+            daemon::run_daemon_with_options(
+                &addr,
+                gpus_sel.as_daemon_max_gpus(),
+                idle_timeout_secs,
+                l2_dir,
+            )
         }
         "status" => {
             let status_json = daemon::daemon_status(&addr)?;
@@ -2452,7 +2500,7 @@ fn cmd_daemon(args: &[String]) -> Result<(), String> {
 
 fn print_daemon_help() {
     println!(
-        "USAGE:\n  gpucxx daemon <start|status|stop> [--port {}] [--gpus auto|all|N]",
+        "USAGE:\n  gpucxx daemon <start|status|stop> [--port {}] [--gpus auto|all|N] [--idle-timeout <secs>] [--l2-dir <path|none>]",
         daemon::DEFAULT_PORT
     );
 }
@@ -2466,7 +2514,8 @@ fn print_usage() {
          \x20 gpucxx ll-compile  <file.ll> [--fn <name> --arg <i64> ...] [-o <out.obj>] [--emit auto|coff|elf|arm-elf] [--backend auto|gpu|cpu|verify]\n\
          \x20 gpucxx bench       [--funcs 20000] [--backend auto|gpu|cpu|verify] [--gpus auto|all|N] [--compare-cxx] [--no-opt]\n\
          \x20 gpucxx corpus      <dir> [--backend auto|gpu|cpu|verify] [--gpus auto|all|N]\n\
-         \x20 gpucxx daemon      <start|status|stop> [--port 45901] [--gpus auto|all|N]\n\
+         \x20 gpucxx daemon      <start|status|stop> [--port 45901] [--gpus auto|all|N] [--idle-timeout <secs>] [--l2-dir <path|none>]\n\
+         \x20 gpucxx make-fast   [-j N] [--make <path>] [--dry-run] [--verbose] [--keep-going] [--] <make-args...>\n\
          \x20 gpucxx cmake-stats <summary.ndjson>\n\
          \x20 gpucxx wrap        <clang++|g++|cl.exe> <args...>   (or CMAKE_CXX_COMPILER_LAUNCHER=gpucxx)\n\
          \x20 gpucxx doctor\n",
@@ -2517,6 +2566,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         "bench" => cmd_bench(rest),
         "corpus" => cmd_corpus(rest),
         "daemon" => cmd_daemon(rest),
+        "make-fast" => make_fast::cmd_make_fast(rest),
         "cmake-stats" => {
             let p = rest.first().ok_or("missing path to NDJSON summary log")?;
             wrapper::print_summary_log_report(Path::new(p))

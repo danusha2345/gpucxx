@@ -36,9 +36,12 @@
 //!     -> `[status: u8 (0=OK)][0u32 LE]`
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{Read, Write};
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -61,6 +64,7 @@ use crate::wrapper::json_escape;
 pub const DEFAULT_PORT: u16 = 45901;
 
 const FRAME_MAGIC: [u8; 4] = *b"GCXD";
+const L2_ENTRY_MAGIC: [u8; 4] = *b"GCL2";
 const V06_LINKAGE_MAGIC: [u8; 4] = *b"GCV6";
 const V08_DATA_RELOCS_MAGIC: [u8; 4] = *b"GCV8";
 const OP_STATUS: u8 = 1;
@@ -74,6 +78,23 @@ const STATUS_ERR: u8 = 1;
 
 /// Upper bound on single frame payload (256 MiB) to guard against corrupt frames.
 const MAX_PAYLOAD_LEN: usize = 256 * 1024 * 1024;
+/// Bounded L2 background persistence channel capacity.
+const L2_CHANNEL_CAPACITY: usize = 4096;
+/// Fast TCP probe timeout for `ensure_daemon_running`.
+#[allow(dead_code)]
+const AUTOSTART_PROBE_TIMEOUT: Duration = Duration::from_millis(40);
+/// Maximum wait for a newly spawned daemon to begin accepting connections.
+#[allow(dead_code)]
+const AUTOSTART_WAIT_TIMEOUT: Duration = Duration::from_millis(800);
+/// Poll interval while waiting for a newly spawned daemon to come up.
+#[allow(dead_code)]
+const AUTOSTART_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// Stale lockfile age threshold for `ensure_daemon_running`.
+#[allow(dead_code)]
+const AUTOSTART_STALE_LOCK_AGE: Duration = Duration::from_secs(10);
+/// Default idle timeout passed when auto-starting a background daemon.
+#[allow(dead_code)]
+const AUTOSTART_IDLE_TIMEOUT_SECS: u64 = 1800;
 /// Bounded in-memory content-addressed `.obj`/`.o` cache limits.
 const MAX_CACHE_ENTRIES: usize = 65_536;
 const MIN_ADAPTIVE_CACHE_BYTES: u64 = 128 * 1024 * 1024;
@@ -92,6 +113,248 @@ const SERVER_IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default `127.0.0.1:45901` address string.
 pub fn default_addr() -> String {
     format!("127.0.0.1:{DEFAULT_PORT}")
+}
+
+fn resolve_l2_cache_dir_from(
+    enabled_env: Option<&str>,
+    l2_dir_env: Option<&str>,
+    cache_dir_env: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(raw) = enabled_env {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "no" | "off" => return None,
+            _ => {}
+        }
+    }
+    if let Some(dir) = l2_dir_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    if let Some(dir) = cache_dir_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    Some(std::env::temp_dir().join("gpucxx_l2_cache"))
+}
+
+/// Resolve the persistent L2 disk cache directory for `gpucxx` daemon:
+/// - Disabled (`None`) if `GPUCXX_DAEMON_L2` is `"0"`, `"false"`, `"no"`, or `"off"`.
+/// - Uses `GPUCXX_DAEMON_L2_DIR` or `GPUCXX_CACHE_DIR` if set and non-empty.
+/// - Otherwise defaults to `<temp_dir>/gpucxx_l2_cache`.
+pub fn resolve_l2_cache_dir() -> Option<PathBuf> {
+    let enabled = std::env::var("GPUCXX_DAEMON_L2").ok();
+    let l2_dir = std::env::var("GPUCXX_DAEMON_L2_DIR").ok();
+    let cache_dir = std::env::var("GPUCXX_CACHE_DIR").ok();
+    resolve_l2_cache_dir_from(enabled.as_deref(), l2_dir.as_deref(), cache_dir.as_deref())
+}
+
+/// Ensure a `gpucxx` daemon is listening on `addr`, spawning one in the background
+/// if unreachable. Uses a non-blocking cross-process lockfile so parallel build
+/// workers do not race to spawn duplicate daemons.
+#[allow(dead_code)]
+pub fn ensure_daemon_running(addr: &str) -> bool {
+    let Some(sock_addr) = addr.to_socket_addrs().ok().and_then(|mut it| it.next()) else {
+        return false;
+    };
+
+    if TcpStream::connect_timeout(&sock_addr, AUTOSTART_PROBE_TIMEOUT).is_ok() {
+        return true;
+    }
+
+    let port = sock_addr.port();
+    let lock_path = std::env::temp_dir().join(format!("gpucxx_daemon_{port}.lock"));
+
+    let mut is_lock_owner = false;
+    let open_lock = || {
+        OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&lock_path)
+    };
+
+    let lock_file = match open_lock() {
+        Ok(f) => Some(f),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            let stale = std::fs::metadata(&lock_path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > AUTOSTART_STALE_LOCK_AGE);
+            if stale {
+                let _ = std::fs::remove_file(&lock_path);
+                open_lock().ok()
+            } else {
+                None
+            }
+        }
+        Err(_) => None,
+    };
+
+    if let Some(mut f) = lock_file {
+        is_lock_owner = true;
+        let _ = writeln!(f, "{}", std::process::id());
+        drop(f);
+
+        if let Ok(exe) = std::env::current_exe() {
+            spawn_detached_daemon(&exe, port, AUTOSTART_IDLE_TIMEOUT_SECS);
+        }
+    }
+
+    let deadline = Instant::now() + AUTOSTART_WAIT_TIMEOUT;
+    let mut reachable = false;
+    while Instant::now() < deadline {
+        if TcpStream::connect_timeout(&sock_addr, AUTOSTART_PROBE_TIMEOUT).is_ok() {
+            reachable = true;
+            break;
+        }
+        thread::sleep(AUTOSTART_POLL_INTERVAL);
+    }
+    if !reachable {
+        reachable = TcpStream::connect_timeout(&sock_addr, AUTOSTART_PROBE_TIMEOUT).is_ok();
+    }
+
+    if is_lock_owner {
+        let _ = std::fs::remove_file(&lock_path);
+    }
+
+    reachable
+}
+
+/// Spawn `gpucxx daemon start --port <port> --idle-timeout <secs>` as a fully
+/// detached background process that inherits ZERO parent handles (prevents
+/// Ninja `.ninja_log` locks, PowerShell pipeline hangs, and SSH session hangs).
+#[cfg(windows)]
+fn spawn_detached_daemon(exe: &Path, port: u16, idle_timeout_secs: u64) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        lp_reserved: *mut u16,
+        lp_desktop: *mut u16,
+        lp_title: *mut u16,
+        dw_x: u32,
+        dw_y: u32,
+        dw_x_size: u32,
+        dw_y_size: u32,
+        dw_x_count_chars: u32,
+        dw_y_count_chars: u32,
+        dw_fill_attribute: u32,
+        dw_flags: u32,
+        w_show_window: u16,
+        cb_reserved2: u16,
+        lp_reserved2: *mut u8,
+        h_std_input: isize,
+        h_std_output: isize,
+        h_std_error: isize,
+    }
+
+    #[repr(C)]
+    struct ProcessInformation {
+        h_process: isize,
+        h_thread: isize,
+        dw_process_id: u32,
+        dw_thread_id: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateProcessW(
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *mut core::ffi::c_void,
+            lp_thread_attributes: *mut core::ffi::c_void,
+            b_inherit_handles: i32,
+            dw_creation_flags: u32,
+            lp_environment: *mut core::ffi::c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *const StartupInfoW,
+            lp_process_information: *mut ProcessInformation,
+        ) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let cmdline = format!(
+        "\"{}\" daemon start --port {} --idle-timeout {}",
+        exe.display(),
+        port,
+        idle_timeout_secs
+    );
+    let mut cmd_wide: Vec<u16> = OsStr::new(&cmdline).encode_wide().chain(Some(0)).collect();
+    let app_wide: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+
+    let si = StartupInfoW {
+        cb: std::mem::size_of::<StartupInfoW>() as u32,
+        lp_reserved: ptr::null_mut(),
+        lp_desktop: ptr::null_mut(),
+        lp_title: ptr::null_mut(),
+        dw_x: 0,
+        dw_y: 0,
+        dw_x_size: 0,
+        dw_y_size: 0,
+        dw_x_count_chars: 0,
+        dw_y_count_chars: 0,
+        dw_fill_attribute: 0,
+        dw_flags: 0,
+        w_show_window: 0,
+        cb_reserved2: 0,
+        lp_reserved2: ptr::null_mut(),
+        h_std_input: 0,
+        h_std_output: 0,
+        h_std_error: 0,
+    };
+    let mut pi = ProcessInformation {
+        h_process: 0,
+        h_thread: 0,
+        dw_process_id: 0,
+        dw_thread_id: 0,
+    };
+
+    let ok = unsafe {
+        CreateProcessW(
+            app_wide.as_ptr(),
+            cmd_wide.as_mut_ptr(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            0, // bInheritHandles = FALSE (CRITICAL: inherit ZERO parent handles!)
+            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
+            ptr::null_mut(),
+            ptr::null(),
+            &si,
+            &mut pi,
+        )
+    };
+    if ok != 0 {
+        unsafe {
+            if pi.h_thread != 0 {
+                CloseHandle(pi.h_thread);
+            }
+            if pi.h_process != 0 {
+                CloseHandle(pi.h_process);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn spawn_detached_daemon(exe: &Path, port: u16, idle_timeout_secs: u64) {
+    let _ = Command::new(exe)
+        .args([
+            "daemon",
+            "start",
+            "--port",
+            &port.to_string(),
+            "--idle-timeout",
+            &idle_timeout_secs.to_string(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
 }
 
 /// Detect currently available physical RAM in bytes from the host OS
@@ -221,10 +484,13 @@ pub struct DaemonCompileReply {
 
 struct DaemonStats {
     started_at: Instant,
+    last_activity_ms: AtomicU64,
     requests: AtomicU64,
     funcs_compiled: AtomicU64,
     text_bytes: AtomicU64,
     cache_hits: AtomicU64,
+    l2_hits: AtomicU64,
+    l2_writes: AtomicU64,
     batches_coalesced: AtomicU64,
     stopping: AtomicBool,
 }
@@ -233,13 +499,27 @@ impl DaemonStats {
     fn new() -> Self {
         Self {
             started_at: Instant::now(),
+            last_activity_ms: AtomicU64::new(0),
             requests: AtomicU64::new(0),
             funcs_compiled: AtomicU64::new(0),
             text_bytes: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0),
+            l2_hits: AtomicU64::new(0),
+            l2_writes: AtomicU64::new(0),
             batches_coalesced: AtomicU64::new(0),
             stopping: AtomicBool::new(false),
         }
+    }
+
+    fn touch_activity(&self) {
+        let elapsed_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_activity_ms.store(elapsed_ms, Ordering::Relaxed);
+    }
+
+    fn idle_elapsed_ms(&self) -> u64 {
+        let now_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let last_ms = self.last_activity_ms.load(Ordering::Relaxed);
+        now_ms.saturating_sub(last_ms)
     }
 
     fn status_json(
@@ -249,15 +529,18 @@ impl DaemonStats {
         gpus: usize,
         cache_budget_mb: u64,
         cache_used_bytes: u64,
+        idle_timeout_s: u64,
     ) -> String {
         let uptime_s = self.started_at.elapsed().as_secs_f64();
         let requests = self.requests.load(Ordering::Relaxed);
         let funcs_compiled = self.funcs_compiled.load(Ordering::Relaxed);
         let text_bytes = self.text_bytes.load(Ordering::Relaxed);
         let cache_hits = self.cache_hits.load(Ordering::Relaxed);
+        let l2_hits = self.l2_hits.load(Ordering::Relaxed);
+        let l2_writes = self.l2_writes.load(Ordering::Relaxed);
         let batches_coalesced = self.batches_coalesced.load(Ordering::Relaxed);
         format!(
-            "{{\"version\":\"{}\",\"backend\":\"{}\",\"device\":\"{}\",\"gpus\":{},\"uptime_s\":{:.3},\"requests\":{},\"funcs_compiled\":{},\"text_bytes\":{},\"cache_hits\":{},\"batches_coalesced\":{},\"cache_budget_mb\":{},\"cache_used_bytes\":{}}}",
+            "{{\"version\":\"{}\",\"backend\":\"{}\",\"device\":\"{}\",\"gpus\":{},\"uptime_s\":{:.3},\"requests\":{},\"funcs_compiled\":{},\"text_bytes\":{},\"cache_hits\":{},\"batches_coalesced\":{},\"cache_budget_mb\":{},\"cache_used_bytes\":{},\"l2_hits\":{},\"l2_writes\":{},\"idle_timeout_s\":{}}}",
             json_escape(env!("CARGO_PKG_VERSION")),
             json_escape(backend),
             json_escape(device),
@@ -269,7 +552,10 @@ impl DaemonStats {
             cache_hits,
             batches_coalesced,
             cache_budget_mb,
-            cache_used_bytes
+            cache_used_bytes,
+            l2_hits,
+            l2_writes,
+            idle_timeout_s
         )
     }
 }
@@ -336,7 +622,7 @@ impl ObjCache {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct RawCacheEntry {
     obj_bytes: Vec<u8>,
     dep_bytes: Vec<u8>,
@@ -347,6 +633,106 @@ impl RawCacheEntry {
     fn byte_len(&self) -> usize {
         self.obj_bytes.len() + self.dep_bytes.len() + self.meta_bytes.len()
     }
+}
+
+static L2_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn l2_entry_path(l2_dir: &Path, key: u128) -> (PathBuf, PathBuf) {
+    let key_hex = format!("{key:032x}");
+    let shard_dir = l2_dir.join(&key_hex[..2]);
+    let file_path = shard_dir.join(format!("{key_hex}.gcl2"));
+    (shard_dir, file_path)
+}
+
+fn encode_l2_entry(entry: &RawCacheEntry) -> Result<Vec<u8>, String> {
+    let obj_len = u32::try_from(entry.obj_bytes.len())
+        .map_err(|_| "L2 entry obj_bytes exceeds u32::MAX".to_string())?;
+    let dep_len = u32::try_from(entry.dep_bytes.len())
+        .map_err(|_| "L2 entry dep_bytes exceeds u32::MAX".to_string())?;
+    let meta_len = u32::try_from(entry.meta_bytes.len())
+        .map_err(|_| "L2 entry meta_bytes exceeds u32::MAX".to_string())?;
+
+    let total_len = 16usize
+        .saturating_add(entry.obj_bytes.len())
+        .saturating_add(entry.dep_bytes.len())
+        .saturating_add(entry.meta_bytes.len());
+    let mut buf = Vec::with_capacity(total_len);
+    buf.extend_from_slice(&L2_ENTRY_MAGIC);
+    buf.extend_from_slice(&obj_len.to_le_bytes());
+    buf.extend_from_slice(&dep_len.to_le_bytes());
+    buf.extend_from_slice(&meta_len.to_le_bytes());
+    buf.extend_from_slice(&entry.obj_bytes);
+    buf.extend_from_slice(&entry.dep_bytes);
+    buf.extend_from_slice(&entry.meta_bytes);
+    Ok(buf)
+}
+
+fn decode_l2_entry(data: &[u8]) -> Result<RawCacheEntry, String> {
+    if data.len() < 16 {
+        return Err(format!(
+            "truncated L2 entry ({} bytes, expected >= 16)",
+            data.len()
+        ));
+    }
+    if data[0..4] != L2_ENTRY_MAGIC {
+        return Err("invalid L2 entry magic (expected GCL2)".to_string());
+    }
+    let obj_len = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+    let dep_len = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+    let meta_len = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
+
+    let expected_len = 16usize
+        .checked_add(obj_len)
+        .and_then(|v| v.checked_add(dep_len))
+        .and_then(|v| v.checked_add(meta_len))
+        .ok_or_else(|| "L2 entry length overflow".to_string())?;
+    if expected_len != data.len() {
+        return Err(format!(
+            "L2 entry length mismatch: expected {expected_len} bytes, got {}",
+            data.len()
+        ));
+    }
+
+    let obj_start = 16;
+    let dep_start = obj_start + obj_len;
+    let meta_start = dep_start + dep_len;
+    Ok(RawCacheEntry {
+        obj_bytes: data[obj_start..dep_start].to_vec(),
+        dep_bytes: data[dep_start..meta_start].to_vec(),
+        meta_bytes: data[meta_start..expected_len].to_vec(),
+    })
+}
+
+fn write_l2_entry_atomic(l2_dir: &Path, key: u128, entry: &RawCacheEntry) -> Result<(), String> {
+    let (shard_dir, final_path) = l2_entry_path(l2_dir, key);
+    std::fs::create_dir_all(&shard_dir)
+        .map_err(|e| format!("failed to create L2 shard dir `{}`: {e}", shard_dir.display()))?;
+    let encoded = encode_l2_entry(entry)?;
+
+    let seq = L2_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = shard_dir.join(format!("{key:032x}.{}.{seq}.tmp", std::process::id()));
+    let write_res = std::fs::File::create(&tmp_path).and_then(|mut f| {
+        f.write_all(&encoded)?;
+        f.flush()
+    });
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("failed to write L2 temp file `{}`: {e}", tmp_path.display()));
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to rename L2 temp file to `{}`: {e}",
+            final_path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn read_l2_entry(l2_dir: &Path, key: u128) -> Option<RawCacheEntry> {
+    let (_, path) = l2_entry_path(l2_dir, key);
+    let data = std::fs::read(&path).ok()?;
+    decode_l2_entry(&data).ok()
 }
 
 /// Thread-safe bounded RAM-first object cache for `OP_CACHE_GET` / `OP_CACHE_PUT`
@@ -605,6 +991,9 @@ struct DaemonState {
     device_name: String,
     backend_label: String,
     wake_addr: SocketAddr,
+    idle_timeout_secs: u64,
+    l2_dir: Option<PathBuf>,
+    l2_tx: Option<Mutex<mpsc::SyncSender<(u128, RawCacheEntry)>>>,
     stats: Arc<DaemonStats>,
     cache_budget_bytes: usize,
     obj_cache: Mutex<ObjCache>,
@@ -649,14 +1038,27 @@ impl DaemonServer {
     /// Bind `bind_addr`, initialize persistent CUDA contexts on all detected GPUs
     /// (falling back cleanly to CPU if no CUDA GPU or kernel binary is present),
     /// and begin serving requests.
+    #[allow(dead_code)]
     pub fn bind(bind_addr: &str) -> Result<Self, String> {
-        Self::bind_with_gpus(bind_addr, None)
+        Self::bind_with_options(bind_addr, None, 0, resolve_l2_cache_dir())
     }
 
     /// Bind `bind_addr` with an optional cap (`max_gpus`) on the number of CUDA GPU
     /// worker threads to initialize. When `max_gpus` is `None`, all detected CUDA
     /// devices are used.
+    #[allow(dead_code)]
     pub fn bind_with_gpus(bind_addr: &str, max_gpus: Option<usize>) -> Result<Self, String> {
+        Self::bind_with_options(bind_addr, max_gpus, 0, resolve_l2_cache_dir())
+    }
+
+    /// Bind `bind_addr` with explicit GPU cap, idle auto-shutdown timeout
+    /// (`0` = never auto-shutdown), and optional persistent L2 disk cache directory.
+    pub fn bind_with_options(
+        bind_addr: &str,
+        max_gpus: Option<usize>,
+        idle_timeout_secs: u64,
+        l2_dir: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let listener = TcpListener::bind(bind_addr)
             .map_err(|e| format!("failed to bind daemon on `{bind_addr}`: {e}"))?;
         let addr = listener
@@ -666,7 +1068,7 @@ impl DaemonServer {
         let (ready_tx, ready_rx) = mpsc::channel::<String>();
         let handle = thread::Builder::new()
             .name("gpucxxd".to_string())
-            .spawn(move || serve_loop(listener, max_gpus, ready_tx))
+            .spawn(move || serve_loop(listener, max_gpus, idle_timeout_secs, l2_dir, ready_tx))
             .map_err(|e| format!("failed to spawn daemon thread: {e}"))?;
 
         let backend_label = ready_rx
@@ -700,17 +1102,28 @@ impl DaemonServer {
 }
 
 /// Start the persistent hot-VRAM compilation daemon in the foreground on `bind_addr`.
+#[allow(dead_code)]
 pub fn run_daemon(bind_addr: &str) -> Result<(), String> {
     run_daemon_with_gpus(bind_addr, None)
 }
 
 /// Start the persistent hot-VRAM compilation daemon in the foreground on `bind_addr`
 /// using up to `max_gpus` CUDA devices (`None` = all detected GPUs).
+#[allow(dead_code)]
 pub fn run_daemon_with_gpus(bind_addr: &str, max_gpus: Option<usize>) -> Result<(), String> {
-    let server = match max_gpus {
-        Some(n) => DaemonServer::bind_with_gpus(bind_addr, Some(n))?,
-        None => DaemonServer::bind(bind_addr)?,
-    };
+    run_daemon_with_options(bind_addr, max_gpus, 0, resolve_l2_cache_dir())
+}
+
+/// Start the persistent hot-VRAM compilation daemon in the foreground on `addr`
+/// with explicit GPU cap, idle auto-shutdown timeout (`0` = never auto-shutdown),
+/// and optional persistent L2 disk cache directory.
+pub fn run_daemon_with_options(
+    addr: &str,
+    max_gpus: Option<usize>,
+    idle_timeout_secs: u64,
+    l2_dir: Option<PathBuf>,
+) -> Result<(), String> {
+    let server = DaemonServer::bind_with_options(addr, max_gpus, idle_timeout_secs, l2_dir)?;
     println!(
         "gpucxx daemon v{} listening on {} | backend={}",
         env!("CARGO_PKG_VERSION"),
@@ -864,12 +1277,20 @@ fn compute_wake_addr(local_addr: SocketAddr) -> SocketAddr {
 fn serve_loop(
     listener: TcpListener,
     max_gpus: Option<usize>,
+    idle_timeout_secs: u64,
+    l2_dir: Option<PathBuf>,
     ready_tx: mpsc::Sender<String>,
 ) -> Result<(), String> {
     let local_addr = listener
         .local_addr()
         .map_err(|e| format!("failed to query daemon local_addr: {e}"))?;
     let wake_addr = compute_wake_addr(local_addr);
+
+    if idle_timeout_secs > 0 {
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("failed to set daemon listener nonblocking: {e}"))?;
+    }
 
     let stats = Arc::new(DaemonStats::new());
 
@@ -893,6 +1314,29 @@ fn serve_loop(
         None => (Vec::new(), Vec::new(), Vec::new()),
     };
 
+    let (l2_tx, l2_handle) = if let Some(ref dir) = l2_dir {
+        let (tx, rx) = mpsc::sync_channel::<(u128, RawCacheEntry)>(L2_CHANNEL_CAPACITY);
+        let dir_clone = dir.clone();
+        let stats_clone = Arc::clone(&stats);
+        let handle = thread::Builder::new()
+            .name("gpucxxd-l2".to_string())
+            .spawn(move || {
+                while let Ok((key, entry)) = rx.recv() {
+                    if write_l2_entry_atomic(&dir_clone, key, &entry).is_ok() {
+                        stats_clone.l2_writes.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            })
+            .ok();
+        if handle.is_some() {
+            (Some(Mutex::new(tx)), handle)
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+
     let num_gpus = workers.len();
     let (backend_kind, device_name, backend_label) = if num_gpus > 0 {
         let dev_label = format_gpu_device_label(&device_names);
@@ -914,6 +1358,9 @@ fn serve_loop(
         device_name,
         backend_label: backend_label.clone(),
         wake_addr,
+        idle_timeout_secs,
+        l2_dir,
+        l2_tx,
         stats,
         cache_budget_bytes,
         obj_cache: Mutex::new(ObjCache::with_budget(cache_budget_bytes)),
@@ -921,47 +1368,60 @@ fn serve_loop(
         in_flight: (Mutex::new(0), Condvar::new()),
     });
 
+    state.stats.touch_activity();
     let _ = ready_tx.send(backend_label);
 
-    for incoming in listener.incoming() {
+    let idle_timeout_ms = idle_timeout_secs.saturating_mul(1000);
+    loop {
         if state.stats.stopping.load(Ordering::Acquire) {
             break;
         }
-        let mut stream = match incoming {
-            Ok(s) => s,
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                if state.stats.stopping.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_nodelay(true);
+                let _ = stream.set_read_timeout(Some(SERVER_IO_TIMEOUT));
+                let _ = stream.set_write_timeout(Some(SERVER_IO_TIMEOUT));
+
+                let guard = InFlightGuard::acquire(Arc::clone(&state));
+                let st_clone = Arc::clone(&state);
+                if let Err(e) = thread::Builder::new()
+                    .name("gpucxxd-conn".to_string())
+                    .spawn(move || {
+                        let _guard = guard;
+                        if let Err(err) = handle_connection(&mut stream, &st_clone) {
+                            eprintln!("[gpucxxd] request error: {err}");
+                        }
+                    })
+                {
+                    eprintln!("[gpucxxd] failed to spawn connection handler thread: {e}");
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                if idle_timeout_secs > 0 && state.stats.idle_elapsed_ms() >= idle_timeout_ms {
+                    let (lock, _) = &state.in_flight;
+                    let active = *lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if active == 0 {
+                        state.stats.stopping.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
             Err(e) => {
                 if state.stats.stopping.load(Ordering::Acquire) {
                     break;
                 }
                 eprintln!("[gpucxxd] accept error: {e}");
-                continue;
+                thread::sleep(Duration::from_millis(10));
             }
-        };
-
-        if state.stats.stopping.load(Ordering::Acquire) {
-            break;
-        }
-
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(SERVER_IO_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(SERVER_IO_TIMEOUT));
-
-        let guard = InFlightGuard::acquire(Arc::clone(&state));
-        let st_clone = Arc::clone(&state);
-        if let Err(e) = thread::Builder::new()
-            .name("gpucxxd-conn".to_string())
-            .spawn(move || {
-                let _guard = guard;
-                if let Err(err) = handle_connection(&mut stream, &st_clone) {
-                    eprintln!("[gpucxxd] request error: {err}");
-                }
-            })
-        {
-            eprintln!("[gpucxxd] failed to spawn connection handler thread: {e}");
         }
     }
 
-    // Wait for all in-flight client handlers to finish before shutting down GPU workers.
+    // Wait for all in-flight client handlers to finish before shutting down workers.
     {
         let (lock, cvar) = &state.in_flight;
         let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -970,8 +1430,11 @@ fn serve_loop(
         }
     }
 
-    // Drop state (and all worker mpsc::Senders) so every GPU worker thread exits cleanly.
+    // Drop state (and all worker/L2 senders) so GPU workers and the L2 writer flush and exit cleanly.
     drop(state);
+    if let Some(h) = l2_handle {
+        let _ = h.join();
+    }
     for h in worker_handles {
         let _ = h.join();
     }
@@ -1036,6 +1499,7 @@ fn handle_connection(stream: &mut TcpStream, state: &DaemonState) -> Result<(), 
 
     match op {
         OP_STATUS => {
+            state.stats.touch_activity();
             let obj_used = state
                 .obj_cache
                 .lock()
@@ -1054,6 +1518,7 @@ fn handle_connection(stream: &mut TcpStream, state: &DaemonState) -> Result<(), 
                 state.num_gpus,
                 cache_budget_mb,
                 cache_used_bytes,
+                state.idle_timeout_secs,
             );
             let json_bytes = json.as_bytes();
             let mut resp = Vec::with_capacity(5 + json_bytes.len());
@@ -1068,7 +1533,7 @@ fn handle_connection(stream: &mut TcpStream, state: &DaemonState) -> Result<(), 
         }
         OP_STOP => {
             state.stats.stopping.store(true, Ordering::Release);
-            // Unblock `listener.incoming()` so the accept loop wakes and drains cleanly.
+            // Unblock `listener.accept()` so the accept loop wakes and drains cleanly.
             let _ = TcpStream::connect_timeout(&state.wake_addr, Duration::from_millis(100));
             let resp = [STATUS_OK, 0, 0, 0, 0];
             stream
@@ -1078,6 +1543,7 @@ fn handle_connection(stream: &mut TcpStream, state: &DaemonState) -> Result<(), 
             Ok(())
         }
         OP_COMPILE_IR => {
+            state.stats.touch_activity();
             let cache_key = compute_payload_cache_key(&payload);
             let cached_hit = {
                 let cache = state.obj_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1162,6 +1628,7 @@ fn handle_connection(stream: &mut TcpStream, state: &DaemonState) -> Result<(), 
                     (state.backend_label.clone(), codegen_ms, text_bytes_u32, obj_bytes)
                 };
 
+            state.stats.touch_activity();
             let backend_bytes = resp_backend.as_bytes();
             let backend_len = u16::try_from(backend_bytes.len())
                 .map_err(|_| "backend label exceeds u16::MAX".to_string())?;
@@ -1184,6 +1651,7 @@ fn handle_connection(stream: &mut TcpStream, state: &DaemonState) -> Result<(), 
             Ok(())
         }
         OP_CACHE_GET => {
+            state.stats.touch_activity();
             if payload.len() != 16 {
                 let msg = format!(
                     "invalid CACHE_GET payload length {} (expected 16)",
@@ -1193,10 +1661,23 @@ fn handle_connection(stream: &mut TcpStream, state: &DaemonState) -> Result<(), 
                 return Err(msg);
             }
             let key = u128::from_le_bytes(payload[0..16].try_into().unwrap());
-            let hit = {
+            let mut hit = {
                 let cache = state.raw_cache.lock().unwrap_or_else(|e| e.into_inner());
                 cache.get(key)
             };
+            if hit.is_none() {
+                if let Some(ref l2_dir) = state.l2_dir {
+                    if let Some(l2_entry) = read_l2_entry(l2_dir, key) {
+                        state.stats.l2_hits.fetch_add(1, Ordering::Relaxed);
+                        {
+                            let mut cache =
+                                state.raw_cache.lock().unwrap_or_else(|e| e.into_inner());
+                            cache.insert(key, l2_entry.clone());
+                        }
+                        hit = Some(l2_entry);
+                    }
+                }
+            }
             match hit {
                 Some(entry) => {
                     state.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
@@ -1236,6 +1717,7 @@ fn handle_connection(stream: &mut TcpStream, state: &DaemonState) -> Result<(), 
             Ok(())
         }
         OP_CACHE_PUT => {
+            state.stats.touch_activity();
             if payload.len() < 16 + 12 {
                 let msg = format!("truncated CACHE_PUT payload ({} bytes)", payload.len());
                 let _ = write_error_response(stream, &msg);
@@ -1280,16 +1762,20 @@ fn handle_connection(stream: &mut TcpStream, state: &DaemonState) -> Result<(), 
                 }
             };
 
+            let entry = RawCacheEntry {
+                obj_bytes,
+                dep_bytes,
+                meta_bytes,
+            };
+
             {
                 let mut cache = state.raw_cache.lock().unwrap_or_else(|e| e.into_inner());
-                cache.insert(
-                    key,
-                    RawCacheEntry {
-                        obj_bytes,
-                        dep_bytes,
-                        meta_bytes,
-                    },
-                );
+                cache.insert(key, entry.clone());
+            }
+
+            if let Some(ref tx_mutex) = state.l2_tx {
+                let tx = tx_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = tx.try_send((key, entry));
             }
 
             let resp = [STATUS_OK, 0, 0, 0, 0];
@@ -2644,7 +3130,8 @@ mod tests {
         );
 
         // 2. Live daemon RAM cache RPC roundtrip (miss -> put -> hit + STATUS telemetry)
-        let server = DaemonServer::bind("127.0.0.1:0").expect("bind ephemeral daemon");
+        let server = DaemonServer::bind_with_options("127.0.0.1:0", None, 0, None)
+            .expect("bind ephemeral daemon");
         let addr = server.addr().to_string();
 
         let status0 = daemon_status(&addr).expect("initial status");
@@ -2708,5 +3195,165 @@ mod tests {
 
         daemon_stop(&addr).expect("daemon_stop");
         server.join().expect("daemon exited cleanly");
+    }
+
+    #[test]
+    fn l2_binary_entry_roundtrip_and_corrupt_rejection() {
+        let entry = RawCacheEntry {
+            obj_bytes: b"\x7fELF\x02\x01\x01\x00fake-object-payload".to_vec(),
+            dep_bytes: b"foo.o: foo.cpp bar.hpp\n".to_vec(),
+            meta_bytes: b"128\t1700000001\tbar.hpp\n".to_vec(),
+        };
+
+        let encoded = encode_l2_entry(&entry).expect("encode_l2_entry");
+        assert_eq!(&encoded[0..4], b"GCL2");
+        let decoded = decode_l2_entry(&encoded).expect("decode_l2_entry");
+        assert_eq!(decoded, entry);
+
+        // Corrupt magic must be rejected.
+        let mut bad_magic = encoded.clone();
+        bad_magic[0] = b'X';
+        assert!(decode_l2_entry(&bad_magic).is_err());
+
+        // Truncated header / payload and trailing garbage must be rejected.
+        assert!(decode_l2_entry(&encoded[..8]).is_err());
+        assert!(decode_l2_entry(&encoded[..encoded.len() - 1]).is_err());
+        let mut trailing = encoded.clone();
+        trailing.push(0xFF);
+        assert!(decode_l2_entry(&trailing).is_err());
+
+        // Verify resolve_l2_cache_dir_from env precedence and disable flags.
+        assert_eq!(resolve_l2_cache_dir_from(Some("0"), None, None), None);
+        assert_eq!(resolve_l2_cache_dir_from(Some("false"), Some("/tmp/x"), None), None);
+        assert_eq!(resolve_l2_cache_dir_from(Some("NO"), None, Some("/tmp/y")), None);
+        assert_eq!(resolve_l2_cache_dir_from(Some("off"), None, None), None);
+        assert_eq!(
+            resolve_l2_cache_dir_from(None, Some("/custom/l2"), Some("/custom/cache")),
+            Some(PathBuf::from("/custom/l2"))
+        );
+        assert_eq!(
+            resolve_l2_cache_dir_from(None, Some("   "), Some("/custom/cache")),
+            Some(PathBuf::from("/custom/cache"))
+        );
+        assert_eq!(
+            resolve_l2_cache_dir_from(None, None, None),
+            Some(std::env::temp_dir().join("gpucxx_l2_cache"))
+        );
+    }
+
+    #[test]
+    fn l2_persistent_cache_promotion_across_daemon_restart() {
+        let unique = format!(
+            "gpucxx_test_l2_{}_{}",
+            std::process::id(),
+            L2_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let l2_dir = std::env::temp_dir().join(unique);
+        let _ = std::fs::remove_dir_all(&l2_dir);
+
+        let key: u128 = 0x1122_3344_5566_7788_99aa_bbcc_ddee_ff01;
+        let obj_payload = b"\x64\x86\x01\x00l2-persisted-obj".to_vec();
+        let dep_payload = b"unit.obj: unit.cpp common.h\n".to_vec();
+        let meta_payload = b"99\t1700000123\tcommon.h\n".to_vec();
+
+        // Phase 1: Start daemon #1, put entry into L1 (queued async to L2), stop & join to flush L2.
+        {
+            let server1 = DaemonServer::bind_with_options(
+                "127.0.0.1:0",
+                None,
+                0,
+                Some(l2_dir.clone()),
+            )
+            .expect("bind daemon #1");
+            let addr1 = server1.addr().to_string();
+
+            assert_eq!(daemon_cache_get(&addr1, key).expect("cold miss"), None);
+            daemon_cache_put(&addr1, key, &obj_payload, &dep_payload, &meta_payload)
+                .expect("put into L1+L2");
+
+            // Immediate L1 hit before restart
+            let l1_hit = daemon_cache_get(&addr1, key)
+                .expect("L1 hit")
+                .expect("entry in L1");
+            assert_eq!(l1_hit, (obj_payload.clone(), dep_payload.clone(), meta_payload.clone()));
+
+            daemon_stop(&addr1).expect("stop daemon #1");
+            server1.join().expect("daemon #1 flushed L2 and exited cleanly");
+        }
+
+        // Verify .gcl2 shard file exists on disk after clean shutdown flush.
+        let (_, expected_file) = l2_entry_path(&l2_dir, key);
+        assert!(
+            expected_file.is_file(),
+            "expected flushed L2 file at {}",
+            expected_file.display()
+        );
+
+        // Phase 2: Start fresh daemon #2 (empty L1 RAM) pointing at the same L2 dir.
+        {
+            let server2 = DaemonServer::bind_with_options(
+                "127.0.0.1:0",
+                None,
+                0,
+                Some(l2_dir.clone()),
+            )
+            .expect("bind daemon #2");
+            let addr2 = server2.addr().to_string();
+
+            // First GET misses L1, hits L2, promotes to L1!
+            let promoted = daemon_cache_get(&addr2, key)
+                .expect("L2-promoted GET")
+                .expect("entry promoted from L2");
+            assert_eq!(
+                promoted,
+                (obj_payload.clone(), dep_payload.clone(), meta_payload.clone())
+            );
+
+            let status_after_l2 = daemon_status(&addr2).expect("status after L2 hit");
+            assert_eq!(extract_json_u64(&status_after_l2, "l2_hits"), 1);
+            assert_eq!(extract_json_u64(&status_after_l2, "cache_hits"), 1);
+            assert_eq!(extract_json_u64(&status_after_l2, "l2_writes"), 0);
+            assert_eq!(extract_json_u64(&status_after_l2, "idle_timeout_s"), 0);
+
+            // Second GET must be served directly from promoted L1 (l2_hits remains 1, cache_hits becomes 2).
+            let l1_again = daemon_cache_get(&addr2, key)
+                .expect("post-promotion L1 GET")
+                .expect("entry in promoted L1");
+            assert_eq!(l1_again, (obj_payload, dep_payload, meta_payload));
+
+            let status_after_l1 = daemon_status(&addr2).expect("status after L1 hit");
+            assert_eq!(extract_json_u64(&status_after_l1, "l2_hits"), 1);
+            assert_eq!(extract_json_u64(&status_after_l1, "cache_hits"), 2);
+
+            daemon_stop(&addr2).expect("stop daemon #2");
+            server2.join().expect("daemon #2 exited cleanly");
+        }
+
+        let _ = std::fs::remove_dir_all(&l2_dir);
+    }
+
+    #[test]
+    fn daemon_idle_timeout_auto_shutdown() {
+        let server = DaemonServer::bind_with_options("127.0.0.1:0", None, 1, None)
+            .expect("bind daemon with 1s idle timeout");
+        let addr = server.addr().to_string();
+
+        // Fast-path probe on already-running daemon must succeed immediately.
+        assert!(ensure_daemon_running(&addr));
+
+        // Verify STATUS reports idle_timeout_s=1 and resets activity timer.
+        let status = daemon_status(&addr).expect("status on idle-timeout daemon");
+        assert_eq!(extract_json_u64(&status, "idle_timeout_s"), 1);
+
+        // Wait for automatic idle shutdown without sending OP_STOP.
+        let started_wait = Instant::now();
+        server
+            .join()
+            .expect("daemon should auto-shutdown cleanly on idle timeout");
+        let elapsed = started_wait.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(900) && elapsed <= Duration::from_secs(4),
+            "expected idle shutdown in ~1-2s, took {elapsed:?}"
+        );
     }
 }

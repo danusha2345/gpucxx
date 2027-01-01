@@ -19,24 +19,25 @@ C++ builds are notoriously slow — large translation units spend seconds in lex
 
 ---
 
-## Verified `v0.9.0` Benchmarks (Adaptive RAM Cache · Single-Pass IR Fallback · Compact ARM Thumb-2 `--gc-sections` · Live 1× & 2× RTX 3090)
+## Verified `v0.10.0` Benchmarks (`make-fast` · L1 RAM / L2 Disk Auto-Daemon · Auto-PCH · Live 1× & 2× RTX 3090)
 
-> **Hardware & verification transparency:** GPU benchmarks were measured live on **`AMD EPYC 9J15 (32C/64T)` + `2× NVIDIA GeForce RTX 3090 (24 GB each / 48 GB VRAM)`**; host `clang++ 23.1.5`, `g++ 14.2.0`, `arm-none-eabi-gcc 13.3.1`, and Ninja build benchmarks were measured on **`AMD Ryzen 9 7950X (16C/32T)`**. **`v0.9.0`** delivers **universal, adaptive build acceleration** for any C/C++ project:
-> - **Adaptive RAM-First Daemon Object Cache (`OP_CACHE_GET`/`OP_CACHE_PUT`):** Auto-detects live free physical RAM (`GlobalMemoryStatusEx` / `/proc/meminfo`) and allocates `25%` (`128 MiB..8 GiB`, overridable via `GPUCXX_DAEMON_CACHE_MB`), serving verified header-checked `.obj`/`.o` + `.d` hits directly from RAM with zero disk cache churn (plus transparent disk fallback `GPUCXX_CACHE=1`).
-> - **Universal Single-Pass IR Fallback (`clang -x ir -c -`):** Under `GPUCXX_DIRECT_REPLACE=1`, fallback translation units compile the already-emitted LLVM IR directly over stdin pipe — eliminating double C/C++ frontend parsing and making **`facebook/zstd` (`libzstd_static`) `1.21×` faster even on a cold build (`2,081 ms → 1,715 ms`)** and **`11.5×` faster on warm adaptive RAM rebuild (`181 ms`)**; **`fmtlib/fmt`** drops **`1,414 ms → 190 ms` (`7.44×`)**.
-> - **Compact 7-Register ARM Thumb-2 Allocator + Per-Function `.text.<fn>` (`--gc-sections`):** Shrinks ARM Thumb-2 code `2.1×–5.0×` (`leaf_add`: `60 B → 12 B`), emits per-function `.text.<fn>` + `.rel.text.<fn>` (`R_ARM_THM_CALL`) in `ELF32 EM_ARM`, eliminates **all** `undefined reference` link errors on **Betaflight `STM32H743`** (`426/544` files / `89.2%` funcs, `277` directly replaced), cuts Betaflight `FLASH1` by **`1.06 MB`** (`3.33 MB → 2.27 MB`), and achieves **`545/545` (`100%`) bit-exact RAM cache hits** on full Betaflight `STM32H743` `.hex` builds (`1,861,502 B`).
+> **Hardware & verification transparency:** GPU benchmarks were measured live on **`AMD EPYC 9J15 (32C/64T)` + `2× NVIDIA GeForce RTX 3090 (24 GB each / 48 GB VRAM)`**; host `clang++ 23.1.5`, `g++ 14.2.0`, `arm-none-eabi-gcc 13.3.1`, and Windows Ninja/`make-fast` benchmarks were measured on **`AMD Ryzen 9 7950X (16C/32T)`**. **`v0.10.0`** delivers **zero-config, 100% native-binary-identical universal build acceleration** for any C/C++/embedded project:
+> - **`gpucxx make-fast` (Universal Parallel GNU Makefile Runner):** Parses `make -n` for any Makefile project, eliminates MSYS2/shell fork overhead, and executes all `-c` compiles in a native Rust thread pool directly in-process — cutting Windows **Betaflight `STM32H743`** (`547` units) from **`30.34 s` → `20.81 s` cold (`1.46×`) → `13.14 s` L1 RAM (`2.31×`, 547 compiles in `0.49 s`!) → `14.29 s` after daemon restart (`2.12×`, L2 → L1 in `0.61 s`)** with a **100% byte-identical `.hex` (`1,861,502 B`)**.
+> - **Zero-Config `GPUCXX_DAEMON=auto` + 2-Tier L1 RAM / L2 Disk Cache:** Automatically spawns a detached background daemon (`CreateProcessW(..., bInheritHandles=FALSE)` on Windows, `--idle-timeout 1800`), keeps hot objects in adaptive L1 RAM (`25%` of free RAM, `128 MiB..8 GiB`), and persists L2 entries asynchronously to disk (`GCL2`) so cache survives daemon/machine restarts (verified on **EPYC 9J15 + `2× RTX 3090`**: **`3.31 s` → `1.08 s` L1 RAM (`3.07×`) → `1.21 s` after full daemon stop + auto-restart (`2.73×`, `544` L2 → L1 hits)**).
+> - **Universal Auto-PCH (`GPUCXX_AUTO_PCH=1`):** Safely precompiles shared leading `#include` preambles for `clang`/`clang++` with atomic lockfile sharing and silent transparent fallback.
 >
 > See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for full logs and reproduction commands.
 
-### 0. Universal Real-Project Build Acceleration (`v0.9.0` Adaptive RAM Cache + Single-Pass IR Fallback)
+### 0. Universal Real-Project Build Acceleration (`v0.10.0` `make-fast` + L1 RAM / L2 Disk Auto-Daemon)
 
-| Upstream Project / Toolchain | Native Baseline | `gpucxx` Cold (`DIRECT_REPLACE` / Populate RAM) | **`gpucxx` Warm Adaptive RAM Cache** | Speedup / Verification |
-| --- | ---: | ---: | ---: | :--- |
-| **`facebook/zstd`** (`libzstd_static`, 30 C units, Windows Ninja + `clang`) | `2,081 ms` | **`1,715 ms` (`1.21×` faster cold!)** | **`181 ms`** | **`11.5×`** (`30/30` RAM hits, valid `zstd_static.lib`) |
-| **`betaflight/betaflight`** (`STM32H743`, 549 targets, **official Linux Docker `make`**, `LTO=no`) | `18.14 s` | `16.31 s` (`12.09 MiB` RAM) | **`1.95 s`** | **`9.30×`** (`545/545` RAM hits, valid `1.86 MB` `.hex`) |
-| **`fmtlib/fmt`** (`fmt.lib` + `fmt-c.lib`, C++20, Windows Ninja + `clang++`) | `1,414 ms` | `1,836 ms` | **`190 ms`** | **`7.44×`** (`100%` RAM hits) |
-| **`betaflight/betaflight`** (`STM32H743`, 549 targets, **EPYC 9J15 64T + `2× RTX 3090`**, Windows Ninja) | `3.31 s` | `3.11 s` (`12.18 MiB` RAM) | **`1.03 s`** | **`3.22×`** (`545/545` RAM hits, `8 GiB` auto-budget, valid `1.86 MB` `.hex`) |
-| **`betaflight/betaflight`** (`STM32H743`, 549 targets, **official Linux Docker `make`**, `LTO=yes` default) | `17.03 s` | `17.49 s` (`32.23 MiB` RAM) | **`5.98 s`** | **`2.85×`** (`~4.2 s` in `arm-none-eabi-ld` LTO link, valid `1.98 MB` `.hex`) |
+| Upstream Project / Toolchain | Native Baseline | `gpucxx` Cold | **`gpucxx` L1 RAM** | **`gpucxx` After Daemon Restart (L2 → L1)** | Output Verification |
+| --- | ---: | ---: | ---: | ---: | :--- |
+| **`facebook/zstd`** (`libzstd_static`, 30 C units, Windows Ninja + `clang`) | `2,081 ms` | **`1,715 ms` (`1.21×`)** | **`181 ms` (`11.5×`)** | — | `30/30` hits, valid `zstd_static.lib` |
+| **`betaflight/betaflight`** (`STM32H743`, 549 targets, **official Linux Docker `make`**, `LTO=no`) | `18.14 s` | `16.31 s` | **`1.95 s` (`9.30×`)** | — | `545/545` hits, identical `1,861,457 B` `.hex` |
+| **`fmtlib/fmt`** (`fmt.lib` + `fmt-c.lib`, C++20, Windows Ninja + `clang++`) | `1,414 ms` | `1,836 ms` | **`190 ms` (`7.44×`)** | — | `100%` hits |
+| **`betaflight/betaflight`** (`STM32H743`, 549 targets, **EPYC 9J15 64T + `2× RTX 3090`**, `GPUCXX_DAEMON=auto`) | `3.31 s` | `3.41 s` | **`1.08 s` (`3.07×`)** | **`1.21 s` (`2.73×`, `544` L2 hits)** | Identical `1,861,502 B` `.hex` (`8 GiB` RAM budget) |
+| **`betaflight/betaflight`** (`STM32H743`, 549 targets, **official Linux Docker `make`**, `LTO=yes` default) | `17.03 s` | `17.49 s` | **`5.98 s` (`2.85×`)** | — | `~4.2 s` in LTO link, identical `1,976,193 B` `.hex` |
+| **`betaflight/betaflight`** (`STM32H743`, 547 units, **Windows `gpucxx make-fast`** on Ryzen 9 7950X) | `30.34 s` | **`20.81 s` (`1.46×`)** | **`13.14 s` (`2.31×`, 547cc in `0.49 s`)** | **`14.29 s` (`2.12×`, `545` L2 hits in `0.61 s`)** | Identical `1,861,502 B` `.hex` (`FLASH1: 661 KB`) |
 
 ### 1. Head-to-Head Compilation Speed (100% VRAM E2E on 1× & 2× RTX 3090 vs CPU / `clang++` / `g++`)
 
@@ -90,7 +91,7 @@ End-to-end builds with `GPUCXX_LLVM_OFFLOAD=1` and zero modifications to upstrea
 - **Artifact:** `cuda/gpucxx_kernels.fatbin` (**`9.57 MiB`** / `10,038,176 B`)
 - **Targets:** `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_100`, `sm_120` + `compute_75` PTX fallback
 - **Kernels:** All **17 CUDA `__global__` kernels** (16 x86-64 + pipeline kernels + **`k_ir_to_thumb2`** with 7-register allocator & intra-module `R_ARM_THM_CALL` relocations) compile cleanly with **`0 B` register spills** (`0 bytes spill stores, 0 bytes spill loads`) across the entire pipeline.
-- **Cross-Platform Verified:** Windows x64 (`108/108` tests PASS, `0` warnings, Win64 COFF COMDAT + `.rdata`/`.data` `ADDR64` relocs + `ELF32 EM_ARM` `.text.<fn>` `--gc-sections` + JIT + `GPUCXX_DIRECT_REPLACE=1` + adaptive RAM daemon cache + live `2× RTX 3090` `gpucxx doctor` 100% GPU==CPU parity) & Linux x64 (`rust:1.85-slim` Docker, `97/97` tests PASS, `RUSTFLAGS="-D warnings"` `0` warnings, SysV ELF64 `STB_WEAK`/`STB_LOCAL` + `.rela.rodata`/`.rela.data` + `ELF32 EM_ARM`).
+- **Cross-Platform Verified:** Windows x64 (`128/128` tests PASS, `0` warnings, `gpucxx make-fast` + Win32 detached `GPUCXX_DAEMON=auto` L1/L2 + Auto-PCH + Win64 COFF COMDAT + `.rdata`/`.data` `ADDR64` relocs + `ELF32 EM_ARM` `.text.<fn>` `--gc-sections` + JIT + live `2× RTX 3090` `gpucxx doctor` 100% GPU==CPU parity) & Linux x64 (`rust:1.85-slim` Docker, `117/117` tests PASS, `RUSTFLAGS="-D warnings"` `0` warnings, SysV ELF64 `STB_WEAK`/`STB_LOCAL` + `.rela.rodata`/`.rela.data` + `ELF32 EM_ARM`).
 
 ---
 

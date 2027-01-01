@@ -2078,13 +2078,17 @@ fn cache_explicitly_disabled() -> bool {
 
 /// Resolve the active daemon address for RAM-first object caching when
 /// `GPUCXX_DAEMON` is active and caching is not explicitly disabled (`GPUCXX_CACHE != "0"`).
+/// When `GPUCXX_DAEMON=auto`, automatically ensures a background daemon is running.
 fn active_daemon_cache_addr() -> Option<String> {
     if cache_explicitly_disabled() {
         return None;
     }
-    env::var("GPUCXX_DAEMON")
-        .ok()
-        .and_then(|v| crate::daemon::resolve_daemon_addr(Some(&v)))
+    let raw = env::var("GPUCXX_DAEMON").ok()?;
+    let addr = crate::daemon::resolve_daemon_addr(Some(&raw))?;
+    if raw.trim().eq_ignore_ascii_case("auto") {
+        let _ = crate::daemon::ensure_daemon_running(&addr);
+    }
+    Some(addr)
 }
 
 /// Resolve the persistent disk cache directory from `GPUCXX_CACHE` / `GPUCXX_CACHE_DIR`.
@@ -3069,21 +3073,48 @@ pub fn run_wrapper(compiler: &str, args: &[String]) -> i32 {
         }
     }
 
-    let status = match Command::new(compiler)
-        .args(args)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-    {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("[gpucxx-wrapper] ERROR: failed to spawn '{compiler}': {e}");
-            return 1;
+    let pch_args = crate::auto_pch::maybe_prepare_pch_args(compiler, args);
+    let run_native = |invoke_args: &[String]| -> Option<i32> {
+        match Command::new(compiler)
+            .args(invoke_args)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+        {
+            Ok(s) => Some(s.code().unwrap_or(1)),
+            Err(e) => {
+                eprintln!("[gpucxx-wrapper] ERROR: failed to spawn '{compiler}': {e}");
+                None
+            }
         }
     };
 
-    let code = status.code().unwrap_or(1);
+    let code = if let Some(ref pa) = pch_args {
+        // Silence stderr on speculative Auto-PCH attempt; if it fails for any
+        // subtle header reason, transparently retry with original args and full stdio.
+        let pch_ok = Command::new(compiler)
+            .args(pa)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if pch_ok {
+            0
+        } else {
+            match run_native(args) {
+                Some(c) => c,
+                None => return 1,
+            }
+        }
+    } else {
+        match run_native(args) {
+            Some(c) => c,
+            None => return 1,
+        }
+    };
     if code != 0 {
         return code;
     }
