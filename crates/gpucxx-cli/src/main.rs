@@ -13,7 +13,8 @@ use std::thread;
 use std::time::Instant;
 
 use gpucxx_codegen::{
-    codegen_module_cpu, optimize_ir_module, write_coff_x64, write_elf64_x86_64,
+    codegen_module_cpu, optimize_ir_module, write_coff_x64, write_elf32_arm_thumb2,
+    write_elf64_x86_64,
 };
 use gpucxx_cuda::GpuCompilerContext;
 use gpucxx_frontend::Parser;
@@ -123,6 +124,7 @@ impl Backend {
 enum EmitFormat {
     Coff,
     Elf,
+    ArmElf,
 }
 
 impl EmitFormat {
@@ -130,14 +132,19 @@ impl EmitFormat {
         match TargetAbi::host_default() {
             TargetAbi::Win64 => Self::Coff,
             TargetAbi::SysV => Self::Elf,
+            TargetAbi::ArmThumb2M => Self::ArmElf,
         }
     }
 
-    fn parse(s: &str) -> Result<Self, String> {
+    fn parse_opt(s: &str) -> Result<Option<Self>, String> {
         match s.to_ascii_lowercase().as_str() {
-            "coff" | "obj" | "win64" => Ok(Self::Coff),
-            "elf" | "elf64" | "o" | "sysv" => Ok(Self::Elf),
-            other => Err(format!("invalid --emit `{other}` (expected: coff, elf)")),
+            "auto" => Ok(None),
+            "coff" | "obj" | "win64" => Ok(Some(Self::Coff)),
+            "elf" | "elf64" | "o" | "sysv" => Ok(Some(Self::Elf)),
+            "arm-elf" | "thumb2" | "arm" | "elf32" => Ok(Some(Self::ArmElf)),
+            other => Err(format!(
+                "invalid --emit `{other}` (expected: auto, coff, elf, arm-elf)"
+            )),
         }
     }
 
@@ -145,13 +152,14 @@ impl EmitFormat {
         match self {
             Self::Coff => TargetAbi::Win64,
             Self::Elf => TargetAbi::SysV,
+            Self::ArmElf => TargetAbi::ArmThumb2M,
         }
     }
 
     fn default_ext(self) -> &'static str {
         match self {
             Self::Coff => "obj",
-            Self::Elf => "o",
+            Self::Elf | Self::ArmElf => "o",
         }
     }
 
@@ -159,8 +167,41 @@ impl EmitFormat {
         match self {
             Self::Coff => "coff",
             Self::Elf => "elf",
+            Self::ArmElf => "arm-elf",
         }
     }
+}
+
+fn ll_text_is_arm_thumb2(ll_text: &str) -> bool {
+    for line in ll_text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("target triple") {
+            let rest = rest.trim_start();
+            if let Some(rest) = rest.strip_prefix('=') {
+                let triple = rest.trim().trim_matches('"').to_ascii_lowercase();
+                if triple.starts_with("thumb") || triple.starts_with("arm") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Decode a 32-bit Thumb-2 `bl rel24` instruction `(hw1, hw2)` into its signed byte offset.
+fn decode_thumb2_bl(hw1: u16, hw2: u16) -> Option<i32> {
+    if (hw1 & 0xF800) != 0xF000 || (hw2 & 0xD000) != 0xD000 {
+        return None;
+    }
+    let s = ((hw1 >> 10) & 1) as u32;
+    let j1 = ((hw2 >> 13) & 1) as u32;
+    let j2 = ((hw2 >> 11) & 1) as u32;
+    let i1 = (!(j1 ^ s)) & 1;
+    let i2 = (!(j2 ^ s)) & 1;
+    let imm10 = (hw1 & 0x3FF) as u32;
+    let imm11 = (hw2 & 0x7FF) as u32;
+    let u = (s << 24) | (i1 << 23) | (i2 << 22) | (imm10 << 12) | (imm11 << 1);
+    Some(((u as i32) << 7) >> 7)
 }
 
 pub(crate) struct CompileTimings {
@@ -367,45 +408,80 @@ pub(crate) fn verify_codegen_parity(
         let g_bytes = &gpu.code[g_start..g_end];
         let c_bytes = &cpu.code[c_start..c_end];
         if g_bytes != c_bytes {
-            // Compare byte-by-byte, allowing valid `call rel32` (0xE8 <i32>) displacement
-            // differences solely when GPU (strided layout) and CPU (16-byte packed layout)
-            // resolve to the EXACT same intra-module callee function index.
+            // Compare byte-by-byte, allowing valid intra-module direct call displacement
+            // differences (`call rel32` on x86-64, 4-byte `bl rel24` on ARM Thumb-2)
+            // solely when GPU (strided layout) and CPU (packed layout) resolve to the
+            // EXACT same intra-module callee function index.
             let mut j = 0usize;
             while j < g_bytes.len() {
                 if g_bytes[j] == c_bytes[j] {
                     j += 1;
                     continue;
                 }
-                // Check if byte `j` falls inside the 4-byte rel32 of an identical `0xE8` call
-                let call_op_idx = if j >= 1 && g_bytes[j - 1] == 0xE8 && c_bytes[j - 1] == 0xE8 {
-                    Some(j - 1)
-                } else if j >= 2 && g_bytes[j - 2] == 0xE8 && c_bytes[j - 2] == 0xE8 {
-                    Some(j - 2)
-                } else if j >= 3 && g_bytes[j - 3] == 0xE8 && c_bytes[j - 3] == 0xE8 {
-                    Some(j - 3)
-                } else if j >= 4 && g_bytes[j - 4] == 0xE8 && c_bytes[j - 4] == 0xE8 {
-                    Some(j - 4)
+                if gpu.abi == TargetAbi::ArmThumb2M {
+                    let mut matched_bl = false;
+                    let base_hw = j & !1;
+                    for cand in [base_hw, base_hw.saturating_sub(2)] {
+                        if j >= cand && j < cand + 4 && cand + 4 <= g_bytes.len() {
+                            let g_hw1 = u16::from_le_bytes([g_bytes[cand], g_bytes[cand + 1]]);
+                            let g_hw2 = u16::from_le_bytes([g_bytes[cand + 2], g_bytes[cand + 3]]);
+                            let c_hw1 = u16::from_le_bytes([c_bytes[cand], c_bytes[cand + 1]]);
+                            let c_hw2 = u16::from_le_bytes([c_bytes[cand + 2], c_bytes[cand + 3]]);
+                            if let (Some(g_rel), Some(c_rel)) =
+                                (decode_thumb2_bl(g_hw1, g_hw2), decode_thumb2_bl(c_hw1, c_hw2))
+                            {
+                                let g_target =
+                                    (gm.code_offset as i64) + (cand as i64) + 4 + (g_rel as i64);
+                                let c_target =
+                                    (cm.code_offset as i64) + (cand as i64) + 4 + (c_rel as i64);
+                                let same_callee =
+                                    gpu.metas.iter().zip(cpu.metas.iter()).any(|(gtm, ctm)| {
+                                        (gtm.code_offset as i64) == g_target
+                                            && (ctm.code_offset as i64) == c_target
+                                    });
+                                if same_callee {
+                                    j = cand + 4;
+                                    matched_bl = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if matched_bl {
+                        continue;
+                    }
                 } else {
-                    None
-                };
-                if let Some(op_i) = call_op_idx {
-                    let disp_i = op_i + 1;
-                    if disp_i + 4 <= g_bytes.len() {
-                        let g_rel = i32::from_le_bytes(g_bytes[disp_i..disp_i + 4].try_into().unwrap());
-                        let c_rel = i32::from_le_bytes(c_bytes[disp_i..disp_i + 4].try_into().unwrap());
-                        let g_target = (gm.code_offset as i64) + (disp_i as i64) + 4 + (g_rel as i64);
-                        let c_target = (cm.code_offset as i64) + (disp_i as i64) + 4 + (c_rel as i64);
-                        let same_callee = gpu
-                            .metas
-                            .iter()
-                            .zip(cpu.metas.iter())
-                            .any(|(gtm, ctm)| {
-                                (gtm.code_offset as i64) == g_target
-                                    && (ctm.code_offset as i64) == c_target
-                            });
-                        if same_callee {
-                            j = disp_i + 4;
-                            continue;
+                    // Check if byte `j` falls inside the 4-byte rel32 of an identical `0xE8` call
+                    let call_op_idx = if j >= 1 && g_bytes[j - 1] == 0xE8 && c_bytes[j - 1] == 0xE8 {
+                        Some(j - 1)
+                    } else if j >= 2 && g_bytes[j - 2] == 0xE8 && c_bytes[j - 2] == 0xE8 {
+                        Some(j - 2)
+                    } else if j >= 3 && g_bytes[j - 3] == 0xE8 && c_bytes[j - 3] == 0xE8 {
+                        Some(j - 3)
+                    } else if j >= 4 && g_bytes[j - 4] == 0xE8 && c_bytes[j - 4] == 0xE8 {
+                        Some(j - 4)
+                    } else {
+                        None
+                    };
+                    if let Some(op_i) = call_op_idx {
+                        let disp_i = op_i + 1;
+                        if disp_i + 4 <= g_bytes.len() {
+                            let g_rel = i32::from_le_bytes(g_bytes[disp_i..disp_i + 4].try_into().unwrap());
+                            let c_rel = i32::from_le_bytes(c_bytes[disp_i..disp_i + 4].try_into().unwrap());
+                            let g_target = (gm.code_offset as i64) + (disp_i as i64) + 4 + (g_rel as i64);
+                            let c_target = (cm.code_offset as i64) + (disp_i as i64) + 4 + (c_rel as i64);
+                            let same_callee = gpu
+                                .metas
+                                .iter()
+                                .zip(cpu.metas.iter())
+                                .any(|(gtm, ctm)| {
+                                    (gtm.code_offset as i64) == g_target
+                                        && (ctm.code_offset as i64) == c_target
+                                });
+                            if same_callee {
+                                j = disp_i + 4;
+                                continue;
+                            }
                         }
                     }
                 }
@@ -686,7 +762,7 @@ impl Drop for TempFileGuard {
 fn cmd_compile(args: &[String]) -> Result<(), String> {
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
-    let mut emit = EmitFormat::host_default();
+    let mut emit_opt: Option<EmitFormat> = None;
     let mut backend = Backend::Auto;
     let mut no_opt = false;
 
@@ -710,7 +786,7 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
                 let v = args
                     .get(i)
                     .ok_or_else(|| "missing value after `--emit`".to_string())?;
-                emit = EmitFormat::parse(v)?;
+                emit_opt = EmitFormat::parse_opt(v)?;
             }
             "--backend" => {
                 i += 1;
@@ -721,7 +797,7 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
             }
             "--no-opt" => no_opt = true,
             _ if a.starts_with("--emit=") => {
-                emit = EmitFormat::parse(&a["--emit=".len()..])?;
+                emit_opt = EmitFormat::parse_opt(&a["--emit=".len()..])?;
             }
             _ if a.starts_with("--backend=") => {
                 backend = Backend::parse(&a["--backend=".len()..])?;
@@ -742,6 +818,7 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
+    let emit = emit_opt.unwrap_or_else(EmitFormat::host_default);
     let input_path = input.ok_or_else(|| {
         "missing input C++ file: `gpucxx compile <file.cpp> -o <out.obj>`".to_string()
     })?;
@@ -770,6 +847,7 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
     let obj_bytes = match emit {
         EmitFormat::Coff => write_coff_x64(&pipe.codegen),
         EmitFormat::Elf => write_elf64_x86_64(&pipe.codegen),
+        EmitFormat::ArmElf => write_elf32_arm_thumb2(&pipe.codegen),
     };
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -999,10 +1077,17 @@ fn merge_codegen_results(
                 shard.abi, abi
             ));
         }
-        // Align shard base offset to 16 bytes so every function entry remains 16-byte aligned.
-        let pad = (16 - (code.len() % 16)) % 16;
-        if pad > 0 {
-            code.resize(code.len() + pad, 0x90);
+        // Align shard base offset (4B for ARM Thumb-2, 16B for x86-64).
+        if abi == TargetAbi::ArmThumb2M {
+            let pad = (4 - (code.len() % 4)) % 4;
+            if pad > 0 {
+                code.resize(code.len() + pad, 0x00);
+            }
+        } else {
+            let pad = (16 - (code.len() % 16)) % 16;
+            if pad > 0 {
+                code.resize(code.len() + pad, 0x90);
+            }
         }
         let base_offset = u32::try_from(code.len())
             .map_err(|_| "merged machine code size exceeds u32::MAX".to_string())?;
@@ -1041,9 +1126,10 @@ fn merge_codegen_results(
             if let Some(&existing_idx) = data_index.get(&ds.name) {
                 if data_symbols[existing_idx].bytes != ds.bytes
                     || data_symbols[existing_idx].writable != ds.writable
+                    || data_symbols[existing_idx].relocs != ds.relocs
                 {
                     return Err(format!(
-                        "cannot merge conflicting data_symbol `{}` with different bytes or mutability",
+                        "cannot merge conflicting data_symbol `{}` with different bytes, mutability, or relocs",
                         ds.name
                     ));
                 }
@@ -1594,6 +1680,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let obj_bytes = match emit {
         EmitFormat::Coff => write_coff_x64(&pipe.codegen),
         EmitFormat::Elf => write_elf64_x86_64(&pipe.codegen),
+        EmitFormat::ArmElf => write_elf32_arm_thumb2(&pipe.codegen),
     };
     let emit_ms = t_emit.elapsed().as_secs_f64() * 1000.0;
     let gpucxx_total_ms = pipe.timings.total_ms + emit_ms;
@@ -2098,13 +2185,13 @@ fn cmd_corpus(args: &[String]) -> Result<(), String> {
 fn cmd_ll_compile(args: &[String]) -> Result<(), String> {
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "USAGE:\n  gpucxx ll-compile <file.ll> [--fn <name> --arg <i64> ...] [-o <out.obj>] [--emit coff|elf] [--backend auto|gpu|cpu|verify] [--no-opt]"
+            "USAGE:\n  gpucxx ll-compile <file.ll> [--fn <name> --arg <i64> ...] [-o <out.obj>] [--emit auto|coff|elf|arm-elf] [--backend auto|gpu|cpu|verify] [--no-opt]"
         );
         return Ok(());
     }
     let mut input: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
-    let mut emit_fmt = EmitFormat::host_default();
+    let mut emit_opt: Option<EmitFormat> = None;
     let mut backend = Backend::Auto;
     let mut no_opt = false;
     let mut fn_name: Option<String> = None;
@@ -2119,7 +2206,8 @@ fn cmd_ll_compile(args: &[String]) -> Result<(), String> {
             }
             "--emit" => {
                 i += 1;
-                emit_fmt = EmitFormat::parse(args.get(i).ok_or("missing value after --emit")?)?;
+                emit_opt =
+                    EmitFormat::parse_opt(args.get(i).ok_or("missing value after --emit")?)?;
             }
             "--backend" => {
                 i += 1;
@@ -2139,6 +2227,12 @@ fn cmd_ll_compile(args: &[String]) -> Result<(), String> {
                 fn_args.push(v);
             }
             "--no-opt" => no_opt = true,
+            other if other.starts_with("--emit=") => {
+                emit_opt = EmitFormat::parse_opt(&other["--emit=".len()..])?;
+            }
+            other if other.starts_with("--backend=") => {
+                backend = Backend::parse(&other["--backend=".len()..])?;
+            }
             other if !other.starts_with('-') && input.is_none() => input = Some(PathBuf::from(other)),
             other => return Err(format!("unknown argument `{other}` in `ll-compile`")),
         }
@@ -2149,6 +2243,12 @@ fn cmd_ll_compile(args: &[String]) -> Result<(), String> {
     let ll_text = fs::read_to_string(&input)
         .map_err(|e| format!("failed to read `{}`: {e}", input.display()))?;
 
+    let emit_fmt = match emit_opt {
+        Some(fmt) => fmt,
+        None if ll_text_is_arm_thumb2(&ll_text) => EmitFormat::ArmElf,
+        None => EmitFormat::host_default(),
+    };
+
     let t_parse = Instant::now();
     let (mut module, report) = gpucxx_llvm::parse_llvm_ir_with_report(&ll_text)?;
     if !no_opt {
@@ -2156,11 +2256,7 @@ fn cmd_ll_compile(args: &[String]) -> Result<(), String> {
     }
     let parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
 
-    let abi = if out_path.is_some() {
-        emit_fmt.abi()
-    } else {
-        TargetAbi::host_default()
-    };
+    let abi = emit_fmt.abi();
     let gpu_ctx = try_init_gpu(backend)?;
 
     let t_cg = Instant::now();
@@ -2198,6 +2294,7 @@ fn cmd_ll_compile(args: &[String]) -> Result<(), String> {
         let obj = match emit_fmt {
             EmitFormat::Coff => write_coff_x64(&res),
             EmitFormat::Elf => write_elf64_x86_64(&res),
+            EmitFormat::ArmElf => write_elf32_arm_thumb2(&res),
         };
         fs::write(out_p, &obj)
             .map_err(|e| format!("failed to write `{}`: {e}", out_p.display()))?;
@@ -2349,9 +2446,9 @@ fn print_usage() {
     println!(
         "gpucxx {} — GPU-accelerated C++ compiler & CUDA x86-64 codegen backend\n\n\
          USAGE:\n\
-         \x20 gpucxx compile     <file.cpp> -o <out.obj> [--emit coff|elf] [--backend auto|gpu|cpu|verify] [--no-opt]\n\
+         \x20 gpucxx compile     <file.cpp> -o <out.obj> [--emit auto|coff|elf|arm-elf] [--backend auto|gpu|cpu|verify] [--no-opt]\n\
          \x20 gpucxx run         <file.cpp> --fn <name> [--arg <i64> ...] [--backend auto|gpu|cpu|verify] [--no-opt]\n\
-         \x20 gpucxx ll-compile  <file.ll> [--fn <name> --arg <i64> ...] [-o <out.obj>] [--emit coff|elf] [--backend auto|gpu|cpu|verify]\n\
+         \x20 gpucxx ll-compile  <file.ll> [--fn <name> --arg <i64> ...] [-o <out.obj>] [--emit auto|coff|elf|arm-elf] [--backend auto|gpu|cpu|verify]\n\
          \x20 gpucxx bench       [--funcs 20000] [--backend auto|gpu|cpu|verify] [--gpus auto|all|N] [--compare-cxx] [--no-opt]\n\
          \x20 gpucxx corpus      <dir> [--backend auto|gpu|cpu|verify] [--gpus auto|all|N]\n\
          \x20 gpucxx daemon      <start|status|stop> [--port 45901] [--gpus auto|all|N]\n\
@@ -2364,7 +2461,7 @@ fn print_usage() {
 
 fn print_compile_help() {
     println!(
-        "USAGE:\n  gpucxx compile <file.cpp> -o <out.obj> [--emit coff|elf] [--backend auto|gpu|cpu|verify] [--no-opt]"
+        "USAGE:\n  gpucxx compile <file.cpp> -o <out.obj> [--emit auto|coff|elf|arm-elf] [--backend auto|gpu|cpu|verify] [--no-opt]"
     );
 }
 
@@ -2622,6 +2719,7 @@ mod multi_gpu_tests {
             bytes: b"hello\0".to_vec(),
             writable: false,
             linkage: SymbolLinkage::Internal,
+            relocs: Vec::new(),
         }];
 
         let cpu = CodegenResult {
@@ -2700,6 +2798,7 @@ mod multi_gpu_tests {
                 bytes: b"A\0".to_vec(),
                 writable: false,
                 linkage: SymbolLinkage::Internal,
+                relocs: Vec::new(),
             }],
             relocs: vec![CodeReloc {
                 code_offset: 1,
@@ -2722,6 +2821,7 @@ mod multi_gpu_tests {
                     bytes: b"A\0".to_vec(),
                     writable: false,
                     linkage: SymbolLinkage::Internal,
+                    relocs: Vec::new(),
                 },
                 DataSymbol {
                     name: ".str.b".to_string(),
@@ -2729,6 +2829,11 @@ mod multi_gpu_tests {
                     bytes: b"B\0".to_vec(),
                     writable: true,
                     linkage: SymbolLinkage::WeakOdr,
+                    relocs: vec![gpucxx_ir::DataReloc {
+                        offset: 0,
+                        symbol: "shared_fn".to_string(),
+                        addend: 0,
+                    }],
                 },
             ],
             relocs: vec![

@@ -3735,4 +3735,633 @@ __global__ void k_compact_code_copy(
     metas[fid].code_offset = new_off;
 }
 
+// ============================================================================
+// Phase 3c: Massively Parallel Per-Function ARM Cortex-M Thumb-2 Codegen
+// (`ARMv7E-M` + FPv4-SP, 1 thread / fn, 0 B register spills).
+// Matches `gpucxx_codegen::codegen_func_thumb2` byte-for-byte across IrOp 0..=47.
+// ============================================================================
+static __device__ __forceinline__ void t2_emit_hw(
+    uint8_t *buf, uint32_t &pos, uint32_t cap, uint16_t hw, uint32_t &err
+) {
+    if (pos + 2u <= cap) {
+        buf[pos + 0u] = (uint8_t)(hw & 0xFFu);
+        buf[pos + 1u] = (uint8_t)(hw >> 8);
+        pos += 2u;
+    } else {
+        err = 2u;
+    }
+}
+
+static __device__ __forceinline__ void t2_emit_w(
+    uint8_t *buf, uint32_t &pos, uint32_t cap, uint16_t hw1, uint16_t hw2, uint32_t &err
+) {
+    if (pos + 4u <= cap) {
+        buf[pos + 0u] = (uint8_t)(hw1 & 0xFFu);
+        buf[pos + 1u] = (uint8_t)(hw1 >> 8);
+        buf[pos + 2u] = (uint8_t)(hw2 & 0xFFu);
+        buf[pos + 3u] = (uint8_t)(hw2 >> 8);
+        pos += 4u;
+    } else {
+        err = 2u;
+    }
+}
+
+static __device__ __forceinline__ void t2_movw(
+    uint8_t *buf, uint32_t &pos, uint32_t cap, uint8_t rd, uint16_t imm16, uint32_t &err
+) {
+    uint16_t imm4 = (imm16 >> 12) & 0xFu;
+    uint16_t i    = (imm16 >> 11) & 1u;
+    uint16_t imm3 = (imm16 >> 8) & 7u;
+    uint16_t imm8 = imm16 & 0xFFu;
+    uint16_t hw1  = (uint16_t)(0xF240u | (i << 10) | imm4);
+    uint16_t hw2  = (uint16_t)((imm3 << 12) | (((uint16_t)rd & 0xFu) << 8) | imm8);
+    t2_emit_w(buf, pos, cap, hw1, hw2, err);
+}
+
+static __device__ __forceinline__ void t2_movt(
+    uint8_t *buf, uint32_t &pos, uint32_t cap, uint8_t rd, uint16_t imm16, uint32_t &err
+) {
+    uint16_t imm4 = (imm16 >> 12) & 0xFu;
+    uint16_t i    = (imm16 >> 11) & 1u;
+    uint16_t imm3 = (imm16 >> 8) & 7u;
+    uint16_t imm8 = imm16 & 0xFFu;
+    uint16_t hw1  = (uint16_t)(0xF2C0u | (i << 10) | imm4);
+    uint16_t hw2  = (uint16_t)((imm3 << 12) | (((uint16_t)rd & 0xFu) << 8) | imm8);
+    t2_emit_w(buf, pos, cap, hw1, hw2, err);
+}
+
+static __device__ __forceinline__ void t2_mov_imm32(
+    uint8_t *buf, uint32_t &pos, uint32_t cap, uint8_t rd, uint32_t val, uint32_t &err
+) {
+    uint16_t lo = (uint16_t)(val & 0xFFFFu);
+    uint16_t hi = (uint16_t)((val >> 16) & 0xFFFFu);
+    t2_movw(buf, pos, cap, rd, lo, err);
+    if (hi != 0u) {
+        t2_movt(buf, pos, cap, rd, hi, err);
+    }
+}
+
+static __device__ __forceinline__ void t2_add_imm(
+    uint8_t *buf, uint32_t &pos, uint32_t cap, uint8_t rd, uint8_t rn, uint32_t imm, uint32_t &err
+) {
+    if (imm <= 4095u) {
+        uint16_t i    = (uint16_t)((imm >> 11) & 1u);
+        uint16_t imm3 = (uint16_t)((imm >> 8) & 7u);
+        uint16_t imm8 = (uint16_t)(imm & 0xFFu);
+        t2_emit_w(
+            buf, pos, cap,
+            (uint16_t)(0xF200u | (i << 10) | ((uint16_t)rn & 0xFu)),
+            (uint16_t)((imm3 << 12) | (((uint16_t)rd & 0xFu) << 8) | imm8),
+            err
+        );
+    } else {
+        t2_mov_imm32(buf, pos, cap, 12u, imm, err);
+        t2_emit_w(
+            buf, pos, cap,
+            (uint16_t)(0xEB00u | ((uint16_t)rn & 0xFu)),
+            (uint16_t)((((uint16_t)rd & 0xFu) << 8) | 12u),
+            err
+        );
+    }
+}
+
+static __device__ __forceinline__ void t2_sub_imm(
+    uint8_t *buf, uint32_t &pos, uint32_t cap, uint8_t rd, uint8_t rn, uint32_t imm, uint32_t &err
+) {
+    if (imm <= 4095u) {
+        uint16_t i    = (uint16_t)((imm >> 11) & 1u);
+        uint16_t imm3 = (uint16_t)((imm >> 8) & 7u);
+        uint16_t imm8 = (uint16_t)(imm & 0xFFu);
+        t2_emit_w(
+            buf, pos, cap,
+            (uint16_t)(0xF2A0u | (i << 10) | ((uint16_t)rn & 0xFu)),
+            (uint16_t)((imm3 << 12) | (((uint16_t)rd & 0xFu) << 8) | imm8),
+            err
+        );
+    } else {
+        t2_mov_imm32(buf, pos, cap, 12u, imm, err);
+        t2_emit_w(
+            buf, pos, cap,
+            (uint16_t)(0xEBA0u | ((uint16_t)rn & 0xFu)),
+            (uint16_t)((((uint16_t)rd & 0xFu) << 8) | 12u),
+            err
+        );
+    }
+}
+
+static __device__ __forceinline__ void t2_ldr_off(
+    uint8_t *buf, uint32_t &pos, uint32_t cap, uint8_t rt, uint8_t rn, uint32_t off, uint32_t &err
+) {
+    if (off <= 4095u) {
+        t2_emit_w(
+            buf, pos, cap,
+            (uint16_t)(0xF8D0u | ((uint16_t)rn & 0xFu)),
+            (uint16_t)((((uint16_t)rt & 0xFu) << 12) | ((uint16_t)off & 0xFFFu)),
+            err
+        );
+    } else {
+        t2_mov_imm32(buf, pos, cap, 12u, off, err);
+        t2_emit_w(buf, pos, cap, (uint16_t)(0xEB00u | ((uint16_t)rn & 0xFu)), (uint16_t)((12u << 8) | 12u), err);
+        t2_emit_w(buf, pos, cap, 0xF8DCu, (uint16_t)(((uint16_t)rt & 0xFu) << 12), err);
+    }
+}
+
+static __device__ __forceinline__ void t2_str_off(
+    uint8_t *buf, uint32_t &pos, uint32_t cap, uint8_t rt, uint8_t rn, uint32_t off, uint32_t &err
+) {
+    if (off <= 4095u) {
+        t2_emit_w(
+            buf, pos, cap,
+            (uint16_t)(0xF8C0u | ((uint16_t)rn & 0xFu)),
+            (uint16_t)((((uint16_t)rt & 0xFu) << 12) | ((uint16_t)off & 0xFFFu)),
+            err
+        );
+    } else {
+        t2_mov_imm32(buf, pos, cap, 12u, off, err);
+        t2_emit_w(buf, pos, cap, (uint16_t)(0xEB00u | ((uint16_t)rn & 0xFu)), (uint16_t)((12u << 8) | 12u), err);
+        t2_emit_w(buf, pos, cap, 0xF8CCu, (uint16_t)(((uint16_t)rt & 0xFu) << 12), err);
+    }
+}
+
+static __device__ __forceinline__ uint32_t t2_encode_b_w(int32_t offset) {
+    uint32_t u     = (uint32_t)offset;
+    uint32_t s     = (u >> 24) & 1u;
+    uint32_t i1    = (u >> 23) & 1u;
+    uint32_t i2    = (u >> 22) & 1u;
+    uint32_t j1    = (!(i1 ^ s)) & 1u;
+    uint32_t j2    = (!(i2 ^ s)) & 1u;
+    uint32_t imm10 = (u >> 12) & 0x3FFu;
+    uint32_t imm11 = (u >> 1) & 0x7FFu;
+    uint32_t hw1   = 0xF000u | (s << 10) | imm10;
+    uint32_t hw2   = 0x9000u | (j1 << 13) | (j2 << 11) | imm11;
+    return hw1 | (hw2 << 16);
+}
+
+static __device__ __forceinline__ uint32_t t2_encode_bl(int32_t offset) {
+    uint32_t u     = (uint32_t)offset;
+    uint32_t s     = (u >> 24) & 1u;
+    uint32_t i1    = (u >> 23) & 1u;
+    uint32_t i2    = (u >> 22) & 1u;
+    uint32_t j1    = (!(i1 ^ s)) & 1u;
+    uint32_t j2    = (!(i2 ^ s)) & 1u;
+    uint32_t imm10 = (u >> 12) & 0x3FFu;
+    uint32_t imm11 = (u >> 1) & 0x7FFu;
+    uint32_t hw1   = 0xF000u | (s << 10) | imm10;
+    uint32_t hw2   = 0xD000u | (j1 << 13) | (j2 << 11) | imm11;
+    return hw1 | (hw2 << 16);
+}
+
+static __device__ __forceinline__ uint32_t t2_encode_bcond_w(uint8_t cond, int32_t offset) {
+    uint32_t u     = (uint32_t)offset;
+    uint32_t s     = (u >> 20) & 1u;
+    uint32_t j2    = (u >> 19) & 1u;
+    uint32_t j1    = (u >> 18) & 1u;
+    uint32_t imm6  = (u >> 12) & 0x3Fu;
+    uint32_t imm11 = (u >> 1) & 0x7FFu;
+    uint32_t hw1   = 0xF000u | (s << 10) | (((uint32_t)cond & 0xFu) << 6) | imm6;
+    uint32_t hw2   = 0x8000u | (j1 << 13) | (j2 << 11) | imm11;
+    return hw1 | (hw2 << 16);
+}
+
+__global__ __launch_bounds__(64, 8) void k_ir_to_thumb2(
+    const GpuIrFunc *funcs,
+    const GpuIrInst *insts,
+    uint32_t num_funcs,
+    uint32_t /*abi*/,
+    uint32_t stride_bytes,
+    uint8_t *code_out,
+    GpuCodegenMeta *meta_out,
+    const uint32_t *fn_reloc_offsets,
+    GpuCodeReloc *relocs_out
+) {
+    uint32_t fid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (fid >= num_funcs) return;
+
+    GpuIrFunc fn = funcs[fid];
+    uint32_t base_off = fid * stride_bytes;
+    uint8_t *buf = code_out + (uint64_t)base_off;
+    uint32_t pos = 0u;
+    uint32_t err = 0u;
+    uint32_t reloc_base = (fn_reloc_offsets != nullptr) ? fn_reloc_offsets[fid] : 0u;
+    uint32_t n_relocs = 0u;
+
+    uint32_t max_call_args = 0u;
+    uint32_t local_alloca_bytes = 0u;
+    uint32_t max_reg = fn.reg_count;
+    for (uint32_t k = 0u; k < fn.inst_count; ++k) {
+        GpuIrInst in = insts[fn.inst_offset + k];
+        if (in.op == 25u) {
+            if (in.imm >= 0LL) {
+                uint32_t cnt = (uint32_t)(in.imm + 1LL);
+                if (cnt > 16u) cnt = 16u;
+                if (cnt > max_call_args) max_call_args = cnt;
+            }
+        } else if (in.op == 40u) {
+            if (in.imm >= 0LL) {
+                uint32_t sz = (in.lhs > 0u) ? (uint32_t)in.lhs : 1u;
+                uint32_t end = (uint32_t)in.imm + sz;
+                if (end > local_alloca_bytes) local_alloca_bytes = end;
+            }
+            if ((uint32_t)in.dst + 1u > max_reg) max_reg = (uint32_t)in.dst + 1u;
+        }
+    }
+
+    uint32_t out_arg_bytes = (max_call_args > 4u) ? (max_call_args - 4u) * 4u : 0u;
+    uint32_t param_save_base = out_arg_bytes;
+    uint32_t param_save_bytes = (fn.param_count > 0u) ? 16u : 0u;
+    uint32_t vreg_base = param_save_base + param_save_bytes;
+    uint32_t alloca_base = (vreg_base + max_reg * 4u + 3u) & ~3u;
+    uint32_t local_alloca_aligned = (local_alloca_bytes + 3u) & ~3u;
+    uint32_t raw_frame = alloca_base + local_alloca_aligned;
+    uint32_t frame = (raw_frame + 3u) & ~3u;
+    if (((20u + frame) & 7u) != 0u) frame += 4u;
+
+    uint32_t label_pos[256];
+    uint32_t fix_patch[512];
+    uint16_t fix_lbl[512];
+    uint8_t  fix_is_beq[512];
+    uint32_t n_fix = 0u;
+
+    // Prologue
+    t2_emit_w(buf, pos, stride_bytes, 0xE92Du, 0x40F0u, err); // push.w {r4..r7, lr}
+    t2_emit_hw(buf, pos, stride_bytes, 0x466Fu, err);         // mov r7, sp
+    if (frame > 0u) {
+        t2_sub_imm(buf, pos, stride_bytes, 13u, 13u, frame, err);
+    }
+    uint32_t save_regs = (fn.param_count < 4u) ? fn.param_count : 4u;
+    for (uint32_t p = 0u; p < save_regs; ++p) {
+        t2_str_off(buf, pos, stride_bytes, (uint8_t)p, 13u, param_save_base + p * 4u, err);
+    }
+
+    for (uint32_t k = 0u; k < fn.inst_count && !err; ++k) {
+        GpuIrInst in = insts[fn.inst_offset + k];
+        uint32_t dst_off = vreg_base + (uint32_t)in.dst * 4u;
+        uint32_t lhs_off = vreg_base + (uint32_t)in.lhs * 4u;
+        uint32_t rhs_off = vreg_base + (uint32_t)in.rhs * 4u;
+
+        switch (in.op) {
+        case 0u: break; // Nop
+        case 1u: // ConstI64 (low 32 bits)
+            t2_mov_imm32(buf, pos, stride_bytes, 0u, (uint32_t)in.imm, err);
+            t2_str_off(buf, pos, stride_bytes, 0u, 13u, dst_off, err);
+            break;
+        case 2u: // Copy
+            t2_ldr_off(buf, pos, stride_bytes, 0u, 13u, lhs_off, err);
+            t2_str_off(buf, pos, stride_bytes, 0u, 13u, dst_off, err);
+            break;
+        case 3u: // Add
+            t2_ldr_off(buf, pos, stride_bytes, 0u, 13u, lhs_off, err);
+            t2_ldr_off(buf, pos, stride_bytes, 1u, 13u, rhs_off, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xEB00u, 0x0001u, err);
+            t2_str_off(buf, pos, stride_bytes, 0u, 13u, dst_off, err);
+            break;
+        case 4u: // Sub
+            t2_ldr_off(buf, pos, stride_bytes, 0u, 13u, lhs_off, err);
+            t2_ldr_off(buf, pos, stride_bytes, 1u, 13u, rhs_off, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xEBA0u, 0x0001u, err);
+            t2_str_off(buf, pos, stride_bytes, 0u, 13u, dst_off, err);
+            break;
+        case 5u: // Mul
+            t2_ldr_off(buf, pos, stride_bytes, 0u, 13u, lhs_off, err);
+            t2_ldr_off(buf, pos, stride_bytes, 1u, 13u, rhs_off, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xFB00u, 0xF001u, err);
+            t2_str_off(buf, pos, stride_bytes, 0u, 13u, dst_off, err);
+            break;
+        case 6u: // Div (sdiv)
+            t2_ldr_off(buf, pos, stride_bytes, 0u, 13u, lhs_off, err);
+            t2_ldr_off(buf, pos, stride_bytes, 1u, 13u, rhs_off, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xFB90u, 0xF0F1u, err);
+            t2_str_off(buf, pos, stride_bytes, 0u, 13u, dst_off, err);
+            break;
+        case 7u: // Rem (sdiv + mls)
+            t2_ldr_off(buf, pos, stride_bytes, 0u, 13u, lhs_off, err);
+            t2_ldr_off(buf, pos, stride_bytes, 1u, 13u, rhs_off, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xFB90u, 0xF2F1u, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xFB02u, 0x0011u, err);
+            t2_str_off(buf, pos, stride_bytes, 0u, 13u, dst_off, err);
+            break;
+        case 8u: // BitAnd
+            t2_ldr_off(buf, pos, stride_bytes, 0u, 13u, lhs_off, err);
+            t2_ldr_off(buf, pos, stride_bytes, 1u, 13u, rhs_off, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xEA00u, 0x0001u, err);
+            t2_str_off(buf, pos, stride_bytes, 0u, 13u, dst_off, err);
+            break;
+        case 9u: // BitOr
+            t2_ldr_off(buf, pos, stride_bytes, 0u, 13u, lhs_off, err);
+            t2_ldr_off(buf, pos, stride_bytes, 1u, 13u, rhs_off, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xEA40u, 0x0001u, err);
+            t2_str_off(buf, pos, stride_bytes, 0u, 13u, dst_off, err);
+            break;
+        case 10u: // BitXor
+            t2_ldr_off(buf, pos, stride_bytes, 0u, 13u, lhs_off, err);
+            t2_ldr_off(buf, pos, stride_bytes, 1u, 13u, rhs_off, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xEA80u, 0x0001u, err);
+            t2_str_off(buf, pos, stride_bytes, 0u, 13u, dst_off, err);
+            break;
+        case 11u: // Shl
+            t2_ldr_off(buf, pos, stride_bytes, 0u, 13u, lhs_off, err);
+            t2_ldr_off(buf, pos, stride_bytes, 1u, 13u, rhs_off, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xFA00u, 0xF001u, err);
+            t2_str_off(buf, pos, stride_bytes, 0u, 13u, dst_off, err);
+            break;
+        case 12u: // Shr (asr)
+            t2_ldr_off(buf, pos, stride_bytes, 0u, 13u, lhs_off, err);
+            t2_ldr_off(buf, pos, stride_bytes, 1u, 13u, rhs_off, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xFA40u, 0xF001u, err);
+            t2_str_off(buf, pos, stride_bytes, 0u, 13u, dst_off, err);
+            break;
+        case 13u: // Neg
+            t2_ldr_off(buf, pos, stride_bytes, 0u, 13u, lhs_off, err);
+            t2_emit_hw(buf, pos, stride_bytes, 0x4240u, err);
+            t2_str_off(buf, pos, stride_bytes, 0u, 13u, dst_off, err);
+            break;
+        case 14u: case 15u: case 16u: case 17u: case 18u: case 19u: {
+            uint16_t it_hw = (in.op == 14u) ? 0xBF0Cu
+                : (in.op == 15u) ? 0xBF14u
+                : (in.op == 16u) ? 0xBFB4u
+                : (in.op == 17u) ? 0xBFD4u
+                : (in.op == 18u) ? 0xBFCCu
+                : 0xBFACu;
+            t2_ldr_off(buf, pos, stride_bytes, 0u, 13u, lhs_off, err);
+            t2_ldr_off(buf, pos, stride_bytes, 1u, 13u, rhs_off, err);
+            t2_emit_hw(buf, pos, stride_bytes, 0x4288u, err);
+            t2_emit_hw(buf, pos, stride_bytes, it_hw, err);
+            t2_emit_hw(buf, pos, stride_bytes, 0x2001u, err);
+            t2_emit_hw(buf, pos, stride_bytes, 0x2000u, err);
+            t2_str_off(buf, pos, stride_bytes, 0u, 13u, dst_off, err);
+            break;
+        }
+        case 20u: // Label
+            if (in.imm < 0LL || in.imm >= 256LL) { err = 3u; break; }
+            label_pos[(uint32_t)in.imm] = pos;
+            break;
+        case 21u: // Jmp
+            if (in.imm < 0LL || in.imm >= 256LL || n_fix >= 512u) { err = 4u; break; }
+            fix_patch[n_fix] = pos;
+            fix_lbl[n_fix] = (uint16_t)in.imm;
+            fix_is_beq[n_fix] = 0u;
+            n_fix++;
+            t2_emit_w(buf, pos, stride_bytes, 0xF000u, 0x9000u, err);
+            break;
+        case 22u: // BrIfZero
+            if (in.imm < 0LL || in.imm >= 256LL || n_fix >= 512u) { err = 4u; break; }
+            t2_ldr_off(buf, pos, stride_bytes, 0u, 13u, lhs_off, err);
+            t2_emit_hw(buf, pos, stride_bytes, 0x2800u, err);
+            fix_patch[n_fix] = pos;
+            fix_lbl[n_fix] = (uint16_t)in.imm;
+            fix_is_beq[n_fix] = 1u;
+            n_fix++;
+            t2_emit_w(buf, pos, stride_bytes, 0xF000u, 0x8000u, err);
+            break;
+        case 23u: // Ret
+            t2_ldr_off(buf, pos, stride_bytes, 0u, 13u, lhs_off, err);
+            t2_emit_hw(buf, pos, stride_bytes, 0x46BDu, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xE8BDu, 0x80F0u, err);
+            break;
+        case 24u: { // Param
+            if (in.imm < 0LL || in.imm >= 16LL) { err = 5u; break; }
+            uint32_t p = (uint32_t)in.imm;
+            if (p < 4u) {
+                t2_ldr_off(buf, pos, stride_bytes, 0u, 13u, param_save_base + p * 4u, err);
+            } else {
+                t2_ldr_off(buf, pos, stride_bytes, 0u, 7u, 20u + (p - 4u) * 4u, err);
+            }
+            t2_str_off(buf, pos, stride_bytes, 0u, 13u, dst_off, err);
+            break;
+        }
+        case 25u: { // Arg
+            if (in.imm < 0LL || in.imm >= 16LL) { err = 5u; break; }
+            uint32_t a = (uint32_t)in.imm;
+            if (a < 4u) {
+                t2_ldr_off(buf, pos, stride_bytes, (uint8_t)a, 13u, lhs_off, err);
+            } else {
+                t2_ldr_off(buf, pos, stride_bytes, 12u, 13u, lhs_off, err);
+                t2_str_off(buf, pos, stride_bytes, 12u, 13u, (a - 4u) * 4u, err);
+            }
+            break;
+        }
+        case 26u: { // Call (intra-module direct bl rel24)
+            if (in.imm < 0LL || (uint64_t)in.imm >= (uint64_t)num_funcs) { err = 7u; break; }
+            uint32_t target_off = (uint32_t)in.imm * stride_bytes;
+            int32_t rel = (int32_t)target_off - (int32_t)(base_off + pos + 4u);
+            uint32_t enc = t2_encode_bl(rel);
+            t2_emit_w(buf, pos, stride_bytes, (uint16_t)(enc & 0xFFFFu), (uint16_t)(enc >> 16), err);
+            t2_str_off(buf, pos, stride_bytes, 0u, 13u, dst_off, err);
+            break;
+        }
+        case 27u: // Load64
+            t2_ldr_off(buf, pos, stride_bytes, 0u, 13u, lhs_off, err);
+            t2_ldr_off(buf, pos, stride_bytes, 1u, 13u, rhs_off, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xEB00u, 0x00C1u, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xF8D0u, 0x0000u, err);
+            t2_str_off(buf, pos, stride_bytes, 0u, 13u, dst_off, err);
+            break;
+        case 28u: // Store64
+            t2_ldr_off(buf, pos, stride_bytes, 0u, 13u, lhs_off, err);
+            t2_ldr_off(buf, pos, stride_bytes, 1u, 13u, rhs_off, err);
+            t2_ldr_off(buf, pos, stride_bytes, 2u, 13u, dst_off, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xEB00u, 0x00C1u, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xF8C0u, 0x2000u, err);
+            break;
+        case 29u: // Load8
+            t2_ldr_off(buf, pos, stride_bytes, 0u, 13u, lhs_off, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xF890u, 0x0000u, err);
+            t2_str_off(buf, pos, stride_bytes, 0u, 13u, dst_off, err);
+            break;
+        case 30u: // Store8
+            t2_ldr_off(buf, pos, stride_bytes, 0u, 13u, lhs_off, err);
+            t2_ldr_off(buf, pos, stride_bytes, 1u, 13u, rhs_off, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xF880u, 0x1000u, err);
+            break;
+        case 31u: // Load32
+            t2_ldr_off(buf, pos, stride_bytes, 0u, 13u, lhs_off, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xF8D0u, 0x0000u, err);
+            t2_str_off(buf, pos, stride_bytes, 0u, 13u, dst_off, err);
+            break;
+        case 32u: // Store32
+            t2_ldr_off(buf, pos, stride_bytes, 0u, 13u, lhs_off, err);
+            t2_ldr_off(buf, pos, stride_bytes, 1u, 13u, rhs_off, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xF8C0u, 0x1000u, err);
+            break;
+        case 33u: case 34u: case 35u: case 36u: { // VFPv4-SP FAdd/FSub/FMul/FDiv
+            t2_ldr_off(buf, pos, stride_bytes, 0u, 13u, lhs_off, err);
+            t2_ldr_off(buf, pos, stride_bytes, 1u, 13u, rhs_off, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xEE00u, 0x0A10u, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xEE00u, 0x1A90u, err);
+            uint16_t fhw1 = (in.op == 35u) ? 0xEE20u : ((in.op == 36u) ? 0xEE80u : 0xEE30u);
+            uint16_t fhw2 = (in.op == 34u) ? 0x0A60u : 0x0A20u;
+            t2_emit_w(buf, pos, stride_bytes, fhw1, fhw2, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xEE10u, 0x0A10u, err);
+            t2_str_off(buf, pos, stride_bytes, 0u, 13u, dst_off, err);
+            break;
+        }
+        case 37u: // I64ToF64
+            t2_ldr_off(buf, pos, stride_bytes, 0u, 13u, lhs_off, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xEE00u, 0x0A10u, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xEEB8u, 0x0AC0u, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xEE10u, 0x0A10u, err);
+            t2_str_off(buf, pos, stride_bytes, 0u, 13u, dst_off, err);
+            break;
+        case 38u: // F64ToI64
+            t2_ldr_off(buf, pos, stride_bytes, 0u, 13u, lhs_off, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xEE00u, 0x0A10u, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xEEBDu, 0x0AC0u, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xEE10u, 0x0A10u, err);
+            t2_str_off(buf, pos, stride_bytes, 0u, 13u, dst_off, err);
+            break;
+        case 39u: // FCmpLt64
+            t2_ldr_off(buf, pos, stride_bytes, 0u, 13u, lhs_off, err);
+            t2_ldr_off(buf, pos, stride_bytes, 1u, 13u, rhs_off, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xEE00u, 0x0A10u, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xEE00u, 0x1A90u, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xEEB4u, 0x0A60u, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xEEF1u, 0xFA10u, err);
+            t2_emit_hw(buf, pos, stride_bytes, 0xBF4Cu, err);
+            t2_emit_hw(buf, pos, stride_bytes, 0x2001u, err);
+            t2_emit_hw(buf, pos, stride_bytes, 0x2000u, err);
+            t2_str_off(buf, pos, stride_bytes, 0u, 13u, dst_off, err);
+            break;
+        case 40u: { // StackAddr
+            uint32_t off = alloca_base + ((in.imm > 0LL) ? (uint32_t)in.imm : 0u);
+            t2_add_imm(buf, pos, stride_bytes, 0u, 13u, off, err);
+            t2_str_off(buf, pos, stride_bytes, 0u, 13u, dst_off, err);
+            break;
+        }
+        case 41u: { // CallExtern
+            uint32_t patch = pos;
+            t2_emit_w(buf, pos, stride_bytes, 0xF7FFu, 0xFFFEu, err);
+            if (relocs_out != nullptr && fn_reloc_offsets != nullptr) {
+                GpuCodeReloc gr = { base_off + patch, (uint32_t)in.imm, 1u };
+                relocs_out[reloc_base + n_relocs] = gr;
+            }
+            n_relocs++;
+            t2_str_off(buf, pos, stride_bytes, 0u, 13u, dst_off, err);
+            break;
+        }
+        case 42u: { // GlobalAddr
+            if ((pos & 3u) != 0u) {
+                t2_emit_hw(buf, pos, stride_bytes, 0xBF00u, err);
+            }
+            t2_emit_w(buf, pos, stride_bytes, 0xF8DFu, 0x0004u, err);
+            t2_emit_hw(buf, pos, stride_bytes, 0xE002u, err);
+            t2_emit_hw(buf, pos, stride_bytes, 0xBF00u, err);
+            uint32_t word_off = pos;
+            t2_emit_w(buf, pos, stride_bytes, 0u, 0u, err);
+            if (relocs_out != nullptr && fn_reloc_offsets != nullptr) {
+                GpuCodeReloc gr = { base_off + word_off, (uint32_t)in.imm, 2u };
+                relocs_out[reloc_base + n_relocs] = gr;
+            }
+            n_relocs++;
+            t2_str_off(buf, pos, stride_bytes, 0u, 13u, dst_off, err);
+            break;
+        }
+        case 43u: // CallIndirect
+            t2_ldr_off(buf, pos, stride_bytes, 12u, 13u, lhs_off, err);
+            t2_emit_hw(buf, pos, stride_bytes, 0x47E0u, err);
+            t2_str_off(buf, pos, stride_bytes, 0u, 13u, dst_off, err);
+            break;
+        case 44u: { // AtomicRmw
+            uint8_t width = (uint8_t)(in.imm & 0xFFLL);
+            uint8_t subop = (uint8_t)((in.imm >> 8) & 0xFFLL);
+            if (!(width == 1u || width == 4u || width == 8u) || subop > 5u) { err = 10u; break; }
+            t2_ldr_off(buf, pos, stride_bytes, 1u, 13u, lhs_off, err);
+            t2_ldr_off(buf, pos, stride_bytes, 2u, 13u, rhs_off, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xF3BFu, 0x8F5Fu, err);
+            uint32_t loop_pos = pos;
+            if (width == 1u) t2_emit_w(buf, pos, stride_bytes, 0xE8D1u, 0x0F4Fu, err);
+            else             t2_emit_w(buf, pos, stride_bytes, 0xE851u, 0x0F00u, err);
+            if      (subop == 0u) t2_emit_w(buf, pos, stride_bytes, 0xEB00u, 0x0302u, err);
+            else if (subop == 1u) t2_emit_w(buf, pos, stride_bytes, 0xEBA0u, 0x0302u, err);
+            else if (subop == 2u) t2_emit_hw(buf, pos, stride_bytes, 0x4613u, err);
+            else if (subop == 3u) t2_emit_w(buf, pos, stride_bytes, 0xEA00u, 0x0302u, err);
+            else if (subop == 4u) t2_emit_w(buf, pos, stride_bytes, 0xEA40u, 0x0302u, err);
+            else                  t2_emit_w(buf, pos, stride_bytes, 0xEA80u, 0x0302u, err);
+            if (width == 1u) t2_emit_w(buf, pos, stride_bytes, 0xE8C1u, 0x3F4Cu, err);
+            else             t2_emit_w(buf, pos, stride_bytes, 0xE841u, 0x3C00u, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xF1BCu, 0x0F00u, err);
+            uint32_t br_pos = pos;
+            uint32_t enc = t2_encode_bcond_w(1u, (int32_t)loop_pos - (int32_t)(br_pos + 4u));
+            t2_emit_w(buf, pos, stride_bytes, (uint16_t)(enc & 0xFFFFu), (uint16_t)(enc >> 16), err);
+            t2_emit_w(buf, pos, stride_bytes, 0xF3BFu, 0x8F5Fu, err);
+            t2_str_off(buf, pos, stride_bytes, 0u, 13u, dst_off, err);
+            break;
+        }
+        case 45u: { // AtomicCmpXchg
+            uint8_t width = (uint8_t)(in.imm & 0xFFLL);
+            bool want_flag = (((uint64_t)in.imm >> 8) & 1ull) != 0ull;
+            uint16_t desired = (uint16_t)(((uint64_t)in.imm >> 16) & 0xFFFFu);
+            if (!(width == 1u || width == 4u || width == 8u)) { err = 10u; break; }
+            t2_ldr_off(buf, pos, stride_bytes, 1u, 13u, lhs_off, err);
+            t2_ldr_off(buf, pos, stride_bytes, 2u, 13u, rhs_off, err);
+            t2_ldr_off(buf, pos, stride_bytes, 3u, 13u, vreg_base + (uint32_t)desired * 4u, err);
+            if (width == 1u) t2_emit_hw(buf, pos, stride_bytes, 0xB2D2u, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xF3BFu, 0x8F5Fu, err);
+            uint32_t loop_pos = pos;
+            if (width == 1u) t2_emit_w(buf, pos, stride_bytes, 0xE8D1u, 0x0F4Fu, err);
+            else             t2_emit_w(buf, pos, stride_bytes, 0xE851u, 0x0F00u, err);
+            t2_emit_hw(buf, pos, stride_bytes, 0x4290u, err);
+            uint32_t fail_br_pos = pos;
+            t2_emit_w(buf, pos, stride_bytes, 0xF000u, 0x8000u, err);
+            if (width == 1u) t2_emit_w(buf, pos, stride_bytes, 0xE8C1u, 0x3F4Cu, err);
+            else             t2_emit_w(buf, pos, stride_bytes, 0xE841u, 0x3C00u, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xF1BCu, 0x0F00u, err);
+            uint32_t retry_br_pos = pos;
+            uint32_t renc = t2_encode_bcond_w(1u, (int32_t)loop_pos - (int32_t)(retry_br_pos + 4u));
+            t2_emit_w(buf, pos, stride_bytes, (uint16_t)(renc & 0xFFFFu), (uint16_t)(renc >> 16), err);
+            if (want_flag) {
+                t2_emit_hw(buf, pos, stride_bytes, 0x2001u, err);
+                t2_emit_hw(buf, pos, stride_bytes, 0xE000u, err);
+            }
+            uint32_t fail_pos = pos;
+            uint32_t fenc = t2_encode_bcond_w(1u, (int32_t)fail_pos - (int32_t)(fail_br_pos + 4u));
+            if (fail_br_pos + 4u <= stride_bytes) {
+                buf[fail_br_pos + 0u] = (uint8_t)(fenc & 0xFFu);
+                buf[fail_br_pos + 1u] = (uint8_t)((fenc >> 8) & 0xFFu);
+                buf[fail_br_pos + 2u] = (uint8_t)((fenc >> 16) & 0xFFu);
+                buf[fail_br_pos + 3u] = (uint8_t)((fenc >> 24) & 0xFFu);
+            }
+            if (want_flag) {
+                t2_emit_hw(buf, pos, stride_bytes, 0x2000u, err);
+            }
+            t2_emit_w(buf, pos, stride_bytes, 0xF3BFu, 0x8F5Fu, err);
+            t2_str_off(buf, pos, stride_bytes, 0u, 13u, dst_off, err);
+            break;
+        }
+        case 46u: // Fence
+            t2_emit_w(buf, pos, stride_bytes, 0xF3BFu, 0x8F5Fu, err);
+            break;
+        case 47u: // FSqrt64
+            t2_ldr_off(buf, pos, stride_bytes, 0u, 13u, lhs_off, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xEE00u, 0x0A10u, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xEEB1u, 0x0AC0u, err);
+            t2_emit_w(buf, pos, stride_bytes, 0xEE10u, 0x0A10u, err);
+            t2_str_off(buf, pos, stride_bytes, 0u, 13u, dst_off, err);
+            break;
+        default:
+            err = 6u;
+            break;
+        }
+    }
+
+    if (!err) {
+        for (uint32_t f = 0u; f < n_fix; ++f) {
+            uint32_t p = fix_patch[f];
+            int32_t rel = (int32_t)label_pos[fix_lbl[f]] - (int32_t)(p + 4u);
+            uint32_t enc = fix_is_beq[f] ? t2_encode_bcond_w(0u, rel) : t2_encode_b_w(rel);
+            buf[p + 0u] = (uint8_t)(enc & 0xFFu);
+            buf[p + 1u] = (uint8_t)((enc >> 8) & 0xFFu);
+            buf[p + 2u] = (uint8_t)((enc >> 16) & 0xFFu);
+            buf[p + 3u] = (uint8_t)((enc >> 24) & 0xFFu);
+        }
+        if ((pos & 3u) != 0u) {
+            t2_emit_hw(buf, pos, stride_bytes, 0xBF00u, err);
+        }
+    }
+
+    meta_out[fid].code_offset = base_off;
+    meta_out[fid].code_len = pos;
+    meta_out[fid].status = err;
+    meta_out[fid].reserved = 0u;
+}
+
 } // extern "C"

@@ -380,6 +380,12 @@ impl<'a> Parser<'a> {
                 continue;
             }
 
+            // `enum Name { ... };` or `enum class Name { ... };`
+            if k == TokenKind::Ident as u16 && self.str_at(self.pos) == "enum" {
+                self.scan_enum(limit, ns_stack, extern_c, ctx)?;
+                continue;
+            }
+
             // `struct Name { ... };` or `class Name { ... };`
             if k == TokenKind::KwStruct as u16 || k == TokenKind::KwClass as u16 {
                 // Distinguish `struct Name { ... };` from `struct Name f(...)` (C-style return type)
@@ -467,6 +473,111 @@ impl<'a> Parser<'a> {
             }
         }
         self.skip_to_semi(limit);
+        Ok(())
+    }
+
+    fn scan_enum(
+        &mut self,
+        limit: usize,
+        ns_stack: &[String],
+        extern_c: bool,
+        ctx: &mut SharedContext,
+    ) -> Result<(), String> {
+        self.pos += 1; // consume `enum`
+        let mut is_scoped = false;
+        if self.pos < limit
+            && (self.peek() == TokenKind::KwClass as u16
+                || self.peek() == TokenKind::KwStruct as u16)
+        {
+            is_scoped = true;
+            self.pos += 1;
+        }
+
+        let enum_name = if self.pos < limit && self.peek() == TokenKind::Ident as u16 {
+            let n = self.str_at(self.pos).to_string();
+            self.pos += 1;
+            Some(n)
+        } else {
+            None
+        };
+
+        // Optional underlying type `: int` / `: uint8_t` / `: int64_t`
+        let mut underlying = (ValType::I64, ElemType::I32, 4i64);
+        if self.pos < limit && self.peek() == TokenKind::Colon as u16 {
+            self.pos += 1;
+            if let Some((vt, et, sz, _)) = self.parse_type_spec(limit, ns_stack, ctx) {
+                underlying = (vt, et, sz);
+            }
+            while self.pos < limit
+                && self.peek() != TokenKind::LBrace as u16
+                && self.peek() != TokenKind::Semi as u16
+            {
+                self.pos += 1;
+            }
+        }
+
+        if let Some(ref ename) = enum_name {
+            let qname = qualify_name(ns_stack, ename, extern_c);
+            ctx.type_aliases.insert(qname, underlying.clone());
+            if !ns_stack.is_empty() {
+                ctx.type_aliases.insert(ename.clone(), underlying);
+            }
+        }
+
+        if self.pos >= limit || self.peek() != TokenKind::LBrace as u16 {
+            self.skip_to_semi(limit);
+            return Ok(());
+        }
+
+        let close = self.find_matching_brace(self.pos, limit)?;
+        self.pos += 1; // consume `{`
+
+        let mut next_val: i64 = 0;
+        while self.pos < close {
+            if self.peek() == TokenKind::Comma as u16 {
+                self.pos += 1;
+                continue;
+            }
+            if self.peek() != TokenKind::Ident as u16 {
+                self.pos += 1;
+                continue;
+            }
+            let enumerator = self.str_at(self.pos).to_string();
+            self.pos += 1;
+
+            let val = if self.pos < close && self.peek() == TokenKind::Assign as u16 {
+                self.pos += 1;
+                let v = match self.eval_simple_const(close, ctx, ns_stack) {
+                    Some(ConstVal::I64(n)) => n,
+                    _ => next_val,
+                };
+                while self.pos < close && self.peek() != TokenKind::Comma as u16 {
+                    self.pos += 1;
+                }
+                v
+            } else {
+                next_val
+            };
+            next_val = val.wrapping_add(1);
+
+            if let Some(ref ename) = enum_name {
+                let scoped_key = qualify_name(ns_stack, &format!("{}__{}", ename, enumerator), extern_c);
+                ctx.global_consts.insert(scoped_key, ConstVal::I64(val));
+            }
+            if !is_scoped {
+                let unscoped_key = qualify_name(ns_stack, &enumerator, extern_c);
+                ctx.global_consts.insert(unscoped_key, ConstVal::I64(val));
+            }
+
+            if self.pos < close && self.peek() == TokenKind::Comma as u16 {
+                self.pos += 1;
+            }
+        }
+
+        self.pos = close + 1;
+        if self.pos < limit && self.peek() == TokenKind::Semi as u16 {
+            self.pos += 1;
+        }
         Ok(())
     }
 
@@ -1215,9 +1326,18 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             Some(ConstVal::I64(0))
         } else if k == TokenKind::Ident as u16 {
-            let name = self.str_at(self.pos);
+            let mut parts = vec![self.str_at(self.pos).to_string()];
             self.pos += 1;
-            ctx.resolve_const(name, ns_stack).map(|cv| match cv {
+            while self.pos + 1 < limit
+                && self.peek() == TokenKind::ColonColon as u16
+                && self.kind_at(self.pos + 1) == TokenKind::Ident as u16
+            {
+                self.pos += 1;
+                parts.push(self.str_at(self.pos).to_string());
+                self.pos += 1;
+            }
+            let flat = parts.join("__");
+            ctx.resolve_const(&flat, ns_stack).map(|cv| match cv {
                 ConstVal::I64(v) => ConstVal::I64(if neg { v.wrapping_neg() } else { v }),
                 ConstVal::F64(v) => ConstVal::F64(if neg { -v } else { v }),
             })
@@ -1268,8 +1388,11 @@ impl<'a> Parser<'a> {
             return None;
         }
 
-        // Optional `struct` / `class` elaborated type specifier
-        if self.peek() == TokenKind::KwStruct as u16 || self.peek() == TokenKind::KwClass as u16 {
+        // Optional `struct` / `class` / `enum` elaborated type specifier
+        if self.peek() == TokenKind::KwStruct as u16
+            || self.peek() == TokenKind::KwClass as u16
+            || (self.peek() == TokenKind::Ident as u16 && self.str_at(self.pos) == "enum")
+        {
             self.pos += 1;
         }
 
@@ -1874,6 +1997,7 @@ struct FuncBuilder<'a> {
     insts: Vec<IrInst>,
     next_reg: u16,
     next_label: i64,
+    next_stack_offset: i64,
     scopes: Vec<HashMap<String, VarInfo>>,
     break_labels: Vec<i64>,
     continue_labels: Vec<i64>,
@@ -1896,6 +2020,7 @@ impl<'a> FuncBuilder<'a> {
             insts: Vec::with_capacity(64),
             next_reg: 0,
             next_label: 0,
+            next_stack_offset: 0,
             scopes: vec![HashMap::new()],
             break_labels: Vec::new(),
             continue_labels: Vec::new(),
@@ -2325,10 +2450,21 @@ impl<'a> FuncBuilder<'a> {
                     scan += 1;
                     v
                 } else if scan < body_close && self.kind_at(scan) == TokenKind::Ident as u16 {
-                    let cname = self.str_at(scan);
+                    let mut parts = vec![self.str_at(scan).to_string()];
                     scan += 1;
-                    match self.ctx.resolve_const(cname, &self.task.enclosing_ns) {
-                        Some(ConstVal::I64(v)) => if neg { v.wrapping_neg() } else { v },
+                    while scan + 1 < body_close
+                        && self.kind_at(scan) == TokenKind::ColonColon as u16
+                        && self.kind_at(scan + 1) == TokenKind::Ident as u16
+                    {
+                        scan += 1;
+                        parts.push(self.str_at(scan).to_string());
+                        scan += 1;
+                    }
+                    let flat = parts.join("__");
+                    match self.ctx.resolve_const(&flat, &self.task.enclosing_ns) {
+                        Some(ConstVal::I64(v)) => {
+                            if neg { v.wrapping_neg() } else { v }
+                        }
                         _ => 0,
                     }
                 } else {
@@ -2475,7 +2611,8 @@ impl<'a> FuncBuilder<'a> {
                     || x == TokenKind::KwStatic as u16
                     || x == TokenKind::KwStruct as u16
                     || x == TokenKind::KwClass as u16
-            ) {
+            ) || (k == TokenKind::Ident as u16 && self.str_at(self.pos) == "enum")
+            {
                 self.pos += 1;
             } else {
                 break;
@@ -2641,6 +2778,122 @@ impl<'a> FuncBuilder<'a> {
             }
             let name = self.str_at(self.pos).to_string();
             self.pos += 1;
+
+            // Fixed-size local array (`int64_t arr[4] = {10, 20, 30, 40};` or `int64_t arr[4];`)
+            if self.peek() == TokenKind::LBracket as u16 {
+                self.pos += 1; // consume `[`
+                let explicit_len: Option<usize> = if self.peek() != TokenKind::RBracket as u16 {
+                    if self.peek() == TokenKind::IntLit as u16 {
+                        let n = parse_int_literal(self.slice_at(self.pos));
+                        self.pos += 1;
+                        Some(n.max(0) as usize)
+                    } else if self.peek() == TokenKind::Ident as u16 {
+                        let mut parts = vec![self.str_at(self.pos).to_string()];
+                        self.pos += 1;
+                        while self.pos + 1 < self.end
+                            && self.peek() == TokenKind::ColonColon as u16
+                            && self.kind_at(self.pos + 1) == TokenKind::Ident as u16
+                        {
+                            self.pos += 1;
+                            parts.push(self.str_at(self.pos).to_string());
+                            self.pos += 1;
+                        }
+                        let flat = parts.join("__");
+                        match self.ctx.resolve_const(&flat, &self.task.enclosing_ns) {
+                            Some(ConstVal::I64(n)) => Some(n.max(0) as usize),
+                            _ => {
+                                return Err(format!(
+                                    "in '{}': non-constant array size '{}'",
+                                    self.task.name,
+                                    parts.join("::")
+                                ));
+                            }
+                        }
+                    } else {
+                        return Err(format!(
+                            "in '{}': expected constant array size",
+                            self.task.name
+                        ));
+                    }
+                } else {
+                    None
+                };
+                self.expect(TokenKind::RBracket)?;
+
+                let mut init_vals: Vec<ExprVal> = Vec::new();
+                let mut has_init = false;
+                if self.peek() == TokenKind::Assign as u16 {
+                    self.pos += 1;
+                    self.expect(TokenKind::LBrace)?;
+                    has_init = true;
+                    while self.pos < self.end && self.peek() != TokenKind::RBrace as u16 {
+                        init_vals.push(self.parse_expr()?);
+                        if self.peek() == TokenKind::Comma as u16 {
+                            self.pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect(TokenKind::RBrace)?;
+                }
+
+                let arr_len = explicit_len.unwrap_or(init_vals.len());
+                if arr_len == 0 {
+                    return Err(format!(
+                        "in '{}': zero-length local array '{}'",
+                        self.task.name, name
+                    ));
+                }
+                let arr_elem = if has_ptr {
+                    ElemType::I64
+                } else {
+                    base_elem.clone()
+                };
+                let elem_sz = self.ctx.elem_size(&arr_elem);
+                let total_bytes = ((arr_len as i64) * elem_sz).max(8);
+                let stack_off = (self.next_stack_offset + 7) & !7;
+                self.next_stack_offset = stack_off + ((total_bytes + 7) & !7);
+
+                let base_reg = self.alloc_reg();
+                self.emit(IrInst::new(
+                    IrOp::StackAddr,
+                    base_reg,
+                    total_bytes as u16,
+                    0,
+                    stack_off,
+                ));
+
+                if has_init {
+                    for i in 0..arr_len {
+                        let idx_reg = self.emit_const_i64(i as i64);
+                        let lv = self.elem_lvalue(base_reg, Some(idx_reg), &arr_elem);
+                        if i < init_vals.len() {
+                            let _ = self.store_lvalue(&lv, init_vals[i].reg, &init_vals[i].ty);
+                        } else if arr_elem == ElemType::F64 {
+                            let z = self.emit_const_f64(0.0);
+                            let _ = self.store_lvalue(&lv, z, &ValType::F64);
+                        } else {
+                            let z = self.emit_const_i64(0);
+                            let _ = self.store_lvalue(&lv, z, &ValType::I64);
+                        }
+                    }
+                }
+
+                self.define_var(
+                    name,
+                    VarInfo {
+                        reg: base_reg,
+                        ty: ValType::Ptr(Box::new(arr_elem)),
+                        is_ref: false,
+                        sroa_fields: None,
+                    },
+                );
+                if self.peek() == TokenKind::Comma as u16 {
+                    self.pos += 1;
+                    continue;
+                }
+                break;
+            }
 
             // Local value-type struct (`Point p;` or `Point p = {1, 2};`) via SROA registers
             if let ValType::Struct(ref sname) = decl_ty {
@@ -4458,6 +4711,11 @@ mod tests {
                     let b = f64::from_bits(regs[r] as u64);
                     regs[d] = i64::from(a < b);
                 }
+                x if x == IrOp::StackAddr as u16 => {
+                    // Allocate stack frame in the upper half of `mem` so callers' lower buffers stay intact.
+                    let stack_base = (mem.len() / 2) as i64;
+                    regs[d] = stack_base + ins.imm;
+                }
                 other => panic!("unhandled IrOp {}", other),
             }
             pc += 1;
@@ -4960,5 +5218,87 @@ extern "C" {
             f64::from_bits(u64::from_le_bytes(mem[40..48].try_into().unwrap())),
             1.5
         );
+    }
+
+    #[test]
+    fn wave8_enum_class_auto_static_and_array_init() {
+        let src = br#"
+enum Mode {
+    Idle = 0,
+    Armed = 1,
+    Fly = 4,
+};
+
+enum class Axis : int32_t {
+    Roll = 0,
+    Pitch = 1,
+    Yaw = 2,
+};
+
+static int64_t g_bias = 5;
+
+static int64_t static_helper(int64_t v) {
+    static int64_t local_bonus = 3;
+    return v + local_bonus + g_bias;
+}
+
+extern "C" {
+    int64_t wave8_eval(int64_t a, int64_t b, int64_t idx) {
+        auto sum = a + b;
+        auto scaled = 3.14 * 2.0;
+        int64_t trunc_scaled = scaled;
+
+        int64_t arr[4] = {10, 20, 30, 40};
+        int32_t partial[3] = {7, 9};
+
+        int64_t mode_val = 0;
+        switch (idx) {
+            case Idle:
+                mode_val = arr[0] + Axis::Roll;
+                break;
+            case Armed:
+                mode_val = arr[1] + Axis::Pitch;
+                break;
+            case Fly:
+                mode_val = arr[3] + Axis::Yaw;
+                break;
+            default:
+                mode_val = arr[2];
+                break;
+        }
+
+        return static_helper(sum) + trunc_scaled + mode_val + partial[0] + partial[1] + partial[2];
+    }
+}
+"#;
+        let ir = parse_cpp_to_ir(src).expect("parse wave8_enum_class_auto_static_and_array_init");
+        let fidx = ir
+            .func_names
+            .iter()
+            .position(|n| n == "wave8_eval")
+            .expect("wave8_eval function");
+        let hdr = ir.funcs[fidx];
+        let fn_insts =
+            &ir.insts[hdr.inst_offset as usize..(hdr.inst_offset + hdr.inst_count) as usize];
+        // Verify local fixed-size array initializers lowered to `IrOp::StackAddr`.
+        let stack_addr_count = fn_insts
+            .iter()
+            .filter(|i| i.op == IrOp::StackAddr as u16)
+            .count();
+        assert_eq!(stack_addr_count, 2, "expected 2 StackAddr ops for arr[4] and partial[3]");
+
+        let mut mem = [0u8; 256];
+        // a=10, b=5 -> sum=15, static_helper(15) = 15 + 3 + 5 = 23
+        // trunc_scaled = int64_t(6.28) = 6
+        // partial = {7, 9, 0} -> sum = 16
+        // idx = Fly (4) -> mode_val = arr[3] (40) + Axis::Yaw (2) = 42
+        // total = 23 + 6 + 42 + 16 = 87
+        assert_eq!(eval_ir(&ir, "wave8_eval", &[10, 5, 4], &mut mem), 87);
+
+        // idx = Armed (1) -> mode_val = arr[1] (20) + Axis::Pitch (1) = 21 -> total = 66
+        assert_eq!(eval_ir(&ir, "wave8_eval", &[10, 5, 1], &mut mem), 66);
+
+        // idx = Idle (0) -> mode_val = arr[0] (10) + Axis::Roll (0) = 10 -> total = 55
+        assert_eq!(eval_ir(&ir, "wave8_eval", &[10, 5, 0], &mut mem), 55);
     }
 }

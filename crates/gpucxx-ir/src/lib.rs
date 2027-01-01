@@ -256,7 +256,18 @@ pub enum SymbolLinkage {
     WeakOdr = 2,
 }
 
-/// Module-local or exported data blob emitted into `.rdata`/`.data` (COFF) or `.rodata`/`.data` (ELF64).
+/// Relocation inside a `.rdata`/`.rodata`/`.data` symbol (e.g. C++ vtables, function-pointer tables).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DataReloc {
+    /// Byte offset inside `DataSymbol::bytes` to patch (`ADDR64` on x86-64, `ABS32` on ARM32).
+    pub offset: u32,
+    /// Target symbol name (defined function, data symbol, or external symbol).
+    pub symbol: String,
+    /// Signed addend in bytes.
+    pub addend: i64,
+}
+
+/// Module-local or exported data blob emitted into `.rdata`/`.data` (COFF) or `.rodata`/`.data` (ELF).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DataSymbol {
     pub name: String,
@@ -264,6 +275,7 @@ pub struct DataSymbol {
     pub bytes: Vec<u8>,
     pub writable: bool,
     pub linkage: SymbolLinkage,
+    pub relocs: Vec<DataReloc>,
 }
 
 /// Flat 16-byte IR instruction (identical layout to `GpuIrInst` in `cuda/gpucxx_kernels.cu`).
@@ -318,6 +330,8 @@ pub enum TargetAbi {
     Win64 = 0,
     /// Linux / macOS System V AMD64 (`rdi, rsi, rdx, rcx`, ELF64 `.o`)
     SysV = 1,
+    /// Embedded ARM Cortex-M4/M7/H7 Thumb-2 (`ARMv7E-M` + VFP, AAPCS `r0..r3`, ELF32 `EM_ARM` `.o`)
+    ArmThumb2M = 2,
 }
 
 impl TargetAbi {

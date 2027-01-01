@@ -37,12 +37,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use gpucxx_codegen::{
-    codegen_module_cpu, optimize_ir_module, write_coff_x64, write_elf64_x86_64,
+    codegen_module_cpu, optimize_ir_module, write_coff_x64, write_elf32_arm_thumb2,
+    write_elf64_x86_64,
 };
 use gpucxx_cuda::GpuCompilerContext;
 use gpucxx_ir::{
-    CodeReloc, CodegenFuncMeta, CodegenResult, DataSymbol, IrFuncHeader, IrInst, IrModule, IrOp,
-    SymbolLinkage, TargetAbi,
+    CodeReloc, CodegenFuncMeta, CodegenResult, DataReloc, DataSymbol, IrFuncHeader, IrInst,
+    IrModule, IrOp, SymbolLinkage, TargetAbi,
 };
 
 use crate::{find_kernel_binary, format_gpu_device_label};
@@ -53,6 +54,7 @@ pub const DEFAULT_PORT: u16 = 45901;
 
 const FRAME_MAGIC: [u8; 4] = *b"GCXD";
 const V06_LINKAGE_MAGIC: [u8; 4] = *b"GCV6";
+const V08_DATA_RELOCS_MAGIC: [u8; 4] = *b"GCV8";
 const OP_STATUS: u8 = 1;
 const OP_STOP: u8 = 2;
 const OP_COMPILE_IR: u8 = 3;
@@ -915,7 +917,9 @@ fn handle_connection(stream: &mut TcpStream, state: &DaemonState) -> Result<(), 
                         .sum();
                     let text_bytes_u32 = u32::try_from(text_bytes_u64).unwrap_or(u32::MAX);
 
-                    let obj_bytes = if emit_elf {
+                    let obj_bytes = if abi == TargetAbi::ArmThumb2M {
+                        write_elf32_arm_thumb2(&res)
+                    } else if emit_elf {
                         write_elf64_x86_64(&res)
                     } else {
                         write_coff_x64(&res)
@@ -1017,9 +1021,25 @@ pub fn encode_compile_payload(
         .map_err(|_| "IrModule extern_symbols count exceeds u32::MAX".to_string())?;
     let num_data = u32::try_from(module.data_symbols.len())
         .map_err(|_| "IrModule data_symbols count exceeds u32::MAX".to_string())?;
+    let emit_v08_tail = module.data_symbols.iter().any(|d| !d.relocs.is_empty());
     let emit_v06_tail = !module.func_linkages.is_empty() || !module.data_symbols.is_empty();
     let v06_tail_bytes = if emit_v06_tail {
         4 + 4 + module.func_linkages.len() + module.data_symbols.len() * 2
+    } else {
+        0
+    };
+    let v08_tail_bytes = if emit_v08_tail {
+        4 + module
+            .data_symbols
+            .iter()
+            .map(|d| {
+                4 + d
+                    .relocs
+                    .iter()
+                    .map(|r| 4 + 8 + 4 + r.symbol.len())
+                    .sum::<usize>()
+            })
+            .sum::<usize>()
     } else {
         0
     };
@@ -1039,12 +1059,14 @@ pub fn encode_compile_payload(
         + externs_bytes
         + 4
         + data_bytes
-        + v06_tail_bytes;
+        + v06_tail_bytes
+        + v08_tail_bytes;
     let mut buf = Vec::with_capacity(total_cap);
 
     let abi_byte: u8 = match abi {
         TargetAbi::Win64 => 0,
         TargetAbi::SysV => 1,
+        TargetAbi::ArmThumb2M => 2,
     };
     buf.push(abi_byte);
     buf.push(u8::from(emit_elf));
@@ -1114,6 +1136,25 @@ pub fn encode_compile_payload(
         }
     }
 
+    // Appended v0.8+ DataSymbol::relocs metadata section (`"GCV8"`).
+    if emit_v08_tail {
+        buf.extend_from_slice(&V08_DATA_RELOCS_MAGIC);
+        for ds in &module.data_symbols {
+            let reloc_count = u32::try_from(ds.relocs.len())
+                .map_err(|_| format!("data symbol `{}` reloc count exceeds u32::MAX", ds.name))?;
+            buf.extend_from_slice(&reloc_count.to_le_bytes());
+            for r in &ds.relocs {
+                let sb = r.symbol.as_bytes();
+                let slen = u32::try_from(sb.len())
+                    .map_err(|_| format!("data reloc symbol `{}` exceeds u32::MAX", r.symbol))?;
+                buf.extend_from_slice(&r.offset.to_le_bytes());
+                buf.extend_from_slice(&r.addend.to_le_bytes());
+                buf.extend_from_slice(&slen.to_le_bytes());
+                buf.extend_from_slice(sb);
+            }
+        }
+    }
+
     Ok(buf)
 }
 
@@ -1131,6 +1172,7 @@ pub fn decode_compile_payload(payload: &[u8]) -> Result<(TargetAbi, bool, bool, 
     let abi = match payload[0] {
         0 => TargetAbi::Win64,
         1 => TargetAbi::SysV,
+        2 => TargetAbi::ArmThumb2M,
         other => return Err(format!("invalid ABI byte `{other}` in COMPILE_IR payload")),
     };
     let emit_elf = match payload[1] {
@@ -1289,6 +1331,7 @@ pub fn decode_compile_payload(payload: &[u8]) -> Result<(TargetAbi, bool, bool, 
                 bytes,
                 writable: false,
                 linkage: SymbolLinkage::External,
+                relocs: Vec::new(),
             });
         }
 
@@ -1335,6 +1378,59 @@ pub fn decode_compile_payload(payload: &[u8]) -> Result<(TargetAbi, bool, bool, 
                 };
                 ds.linkage = decode_lk(payload[pos + 1])?;
                 pos += 2;
+            }
+
+            // Optional v0.8 DataSymbol::relocs tail (`"GCV8"`).
+            if pos < payload.len() {
+                if pos + 4 > payload.len() || payload[pos..pos + 4] != V08_DATA_RELOCS_MAGIC {
+                    return Err(format!(
+                        "COMPILE_IR payload has {} unexpected trailing byte(s) after GCV6",
+                        payload.len() - pos
+                    ));
+                }
+                pos += 4;
+                for (ds_idx, ds) in data_symbols.iter_mut().enumerate() {
+                    if pos + 4 > payload.len() {
+                        return Err(format!(
+                            "truncated GCV8 reloc count for data_symbol #{ds_idx}"
+                        ));
+                    }
+                    let count =
+                        u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap()) as usize;
+                    pos += 4;
+                    ds.relocs.reserve(count.min(payload.len().saturating_sub(pos) / 16));
+                    for r_idx in 0..count {
+                        if pos + 16 > payload.len() {
+                            return Err(format!(
+                                "truncated GCV8 reloc header #{r_idx} for data_symbol #{ds_idx}"
+                            ));
+                        }
+                        let offset = u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap());
+                        let addend = i64::from_le_bytes(payload[pos + 4..pos + 12].try_into().unwrap());
+                        let sym_len =
+                            u32::from_le_bytes(payload[pos + 12..pos + 16].try_into().unwrap())
+                                as usize;
+                        pos += 16;
+                        if pos + sym_len > payload.len() {
+                            return Err(format!(
+                                "truncated GCV8 reloc symbol #{r_idx} for data_symbol #{ds_idx}"
+                            ));
+                        }
+                        let symbol = std::str::from_utf8(&payload[pos..pos + sym_len])
+                            .map_err(|e| {
+                                format!(
+                                    "invalid UTF-8 in GCV8 reloc symbol #{r_idx} for data_symbol #{ds_idx}: {e}"
+                                )
+                            })?
+                            .to_string();
+                        pos += sym_len;
+                        ds.relocs.push(DataReloc {
+                            offset,
+                            symbol,
+                            addend,
+                        });
+                    }
+                }
             }
         }
 
@@ -1743,6 +1839,7 @@ mod tests {
                     bytes: b"gpucxx-real-cpp\0".to_vec(),
                     writable: false,
                     linkage: SymbolLinkage::Internal,
+                    relocs: Vec::new(),
                 },
                 DataSymbol {
                     name: "LUT".to_string(),
@@ -1750,6 +1847,7 @@ mod tests {
                     bytes: lut_bytes,
                     writable: true,
                     linkage: SymbolLinkage::WeakOdr,
+                    relocs: Vec::new(),
                 },
             ],
         };
@@ -1956,6 +2054,7 @@ mod tests {
                 bytes: b"batch-ok\0".to_vec(),
                 writable: false,
                 linkage: SymbolLinkage::Internal,
+                relocs: Vec::new(),
             }],
         };
 
@@ -2009,5 +2108,67 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn daemon_roundtrip_data_relocs_and_arm_thumb2_elf32() {
+        let mut module = build_fib_module();
+        module.func_linkages = vec![SymbolLinkage::External];
+        module.data_symbols = vec![DataSymbol {
+            name: "fn_table".to_string(),
+            align: 4,
+            bytes: vec![0u8; 8],
+            writable: false,
+            linkage: SymbolLinkage::Internal,
+            relocs: vec![
+                DataReloc {
+                    offset: 0,
+                    symbol: "fib".to_string(),
+                    addend: 0,
+                },
+                DataReloc {
+                    offset: 4,
+                    symbol: "ext_handler".to_string(),
+                    addend: 4,
+                },
+            ],
+        }];
+
+        // 1. Payload roundtrip for TargetAbi::ArmThumb2M + GCV8 DataRelocs
+        let encoded = encode_compile_payload(&module, TargetAbi::ArmThumb2M, true, true)
+            .expect("encode GCV8 ArmThumb2M payload");
+        assert!(encoded.windows(4).any(|w| w == b"GCV6"));
+        assert!(encoded.windows(4).any(|w| w == b"GCV8"));
+
+        let (abi, emit_elf, optimize, decoded) =
+            decode_compile_payload(&encoded).expect("decode GCV8 ArmThumb2M payload");
+        assert_eq!(abi, TargetAbi::ArmThumb2M);
+        assert!(emit_elf);
+        assert!(optimize);
+        assert_eq!(decoded, module);
+        assert!(decode_compile_payload(&encoded[..encoded.len() - 1]).is_err());
+
+        // 2. Live daemon roundtrip returning ELF32 EM_ARM object
+        let server = DaemonServer::bind("127.0.0.1:0").expect("bind ephemeral daemon");
+        let addr = server.addr().to_string();
+
+        let arm_reply = daemon_compile_ir(&addr, &module, TargetAbi::ArmThumb2M, true, true)
+            .expect("daemon_compile_ir ArmThumb2M");
+        assert!(
+            arm_reply.obj_bytes.len() >= 52,
+            "ELF32 ARM object unexpectedly small: {} B",
+            arm_reply.obj_bytes.len()
+        );
+        assert_eq!(&arm_reply.obj_bytes[0..4], b"\x7fELF");
+        assert_eq!(arm_reply.obj_bytes[4], 1, "expected ELFCLASS32 (1)");
+        assert_eq!(
+            u16::from_le_bytes([arm_reply.obj_bytes[18], arm_reply.obj_bytes[19]]),
+            40,
+            "expected EM_ARM (40)"
+        );
+        assert!(arm_reply.text_bytes > 0);
+
+        daemon_stop(&addr).expect("daemon_stop");
+        server.join().expect("daemon exited cleanly");
     }
 }

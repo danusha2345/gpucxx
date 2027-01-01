@@ -21,7 +21,7 @@
   <rect x="0" y="0" width="920" height="568" rx="14" fill="url(#bg)" stroke="#30363d" stroke-width="1.5"/>
 
   <!-- Header -->
-  <text x="24" y="34" class="title">gpucxx v0.7.0 — CUDA C/C++ Compiler (14.87M LOC · 154.3 MLOC/s · 2× RTX 3090)</text>
+  <text x="24" y="34" class="title">gpucxx v0.8.0 — CUDA C/C++ &amp; ARM Thumb-2 Compiler (14.87M LOC · 2× RTX 3090)</text>
   <text x="24" y="54" class="sub">GPU Stand: AMD EPYC 9J15 (32C/64T) + 2× NVIDIA GeForce RTX 3090 (48 GB) · Host Compilers: Ryzen 9 7950X (16C/32T)</text>
 
   <!-- Legend -->
@@ -211,5 +211,5 @@
   <rect x="128" y="508" width="3.0" height="7" rx="2" class="g1"/>
   <text x="680" y="512" class="mono">364 → <tspan fill="#38bdf8">3.26 ms</tspan> <tspan fill="#22c55e">(112×)</tspan></text>
 
-  <text x="24" y="546" class="muted">v0.7.0: Pinned/Streams/VRAM-pool (6.33 GB/s) · Parallel LLVM IR (2.2×) · GPUCXX_DIRECT_REPLACE=1 (17/30 zstd units direct)</text>
+  <text x="24" y="546" class="muted">v0.8.0: x86-64 COFF/ELF64 + ARM Cortex-M Thumb-2 ELF32 (Betaflight crc.c 9/9 on RTX 3090) · DataReloc vtables · 17 CUDA kernels (0 B spills)</text>
 </svg>

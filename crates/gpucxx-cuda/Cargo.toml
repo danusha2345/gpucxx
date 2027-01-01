@@ -5,3 +5,6 @@ edition.workspace = true
 
 [dependencies]
 gpucxx-ir = { path = "../gpucxx-ir" }
+
+[dev-dependencies]
+gpucxx-codegen = { path = "../gpucxx-codegen" }

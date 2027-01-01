@@ -28,7 +28,8 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use gpucxx_codegen::{
-    codegen_module_cpu, optimize_ir_module, write_coff_x64, write_elf64_x86_64,
+    codegen_module_cpu, optimize_ir_module, write_coff_x64, write_elf32_arm_thumb2,
+    write_elf64_x86_64,
 };
 use gpucxx_cuda::GpuCompilerContext;
 use gpucxx_ir::{CodegenResult, IrModule, TargetAbi};
@@ -150,6 +151,35 @@ fn is_valid_target_triple_prefix(prefix: &str) -> bool {
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
     };
     valid_part(first) && valid_part(second) && parts.all(valid_part)
+}
+
+/// Returns `true` if `compiler` or `args` target embedded ARM Cortex-M Thumb-2
+/// (e.g., `arm-none-eabi-gcc`, `-mthumb`, `-mcpu=cortex-m4`, `--target=thumbv7em-none-eabihf`).
+pub fn is_arm_thumb2_compiler_or_args(compiler: &str, args: &[String]) -> bool {
+    if compiler.to_ascii_lowercase().contains("arm-none-eabi") {
+        return true;
+    }
+    let mut i = 0;
+    while i < args.len() {
+        let lower = args[i].to_ascii_lowercase();
+        if lower == "-mthumb"
+            || lower.starts_with("-mcpu=cortex-m")
+            || lower.starts_with("--target=thumbv7em")
+            || lower.starts_with("-target=thumbv7em")
+        {
+            return true;
+        }
+        if (lower == "-target" || lower == "--target") && i + 1 < args.len() {
+            let next = args[i + 1].to_ascii_lowercase();
+            if next.starts_with("thumbv7em") {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Returns `true` if `compiler` is a native LLVM Clang frontend (`clang` / `clang++`)
@@ -647,11 +677,12 @@ pub fn direct_replace_ir_eligible(
         return false;
     }
 
-    // No LLVM aliases, weak global definitions, or MSVC/Itanium vtables.
+    // No LLVM aliases, weak global definitions, MSVC/Itanium vtables, or MSVC RVA ImageBase.
     if ll_text.contains(" = alias ")
         || ll_text.contains(" = weak ")
         || ll_text.contains("??_7")
         || ll_text.contains("@_ZTV")
+        || ll_text.contains("@__ImageBase")
     {
         return false;
     }
@@ -662,13 +693,24 @@ pub fn direct_replace_ir_eligible(
     }
 
     // Every non-external global defined in the module that is referenced in
-    // `module.extern_symbols` must be present in `module.data_symbols`.
+    // `module.extern_symbols` or transitively via `DataSymbol::relocs` must be
+    // present in `module.data_symbols`. C function-pointer tables / globals whose
+    // `DataReloc`s were cleanly lowered into `module.data_symbols` pass cleanly.
     let defined_globals = extract_defined_ll_globals(ll_text);
     for sym in &module.extern_symbols {
         if defined_globals.contains(sym)
             && !module.data_symbols.iter().any(|d| d.name == *sym)
         {
             return false;
+        }
+    }
+    for ds in &module.data_symbols {
+        for reloc in &ds.relocs {
+            if defined_globals.contains(&reloc.symbol)
+                && !module.data_symbols.iter().any(|d| d.name == reloc.symbol)
+            {
+                return false;
+            }
         }
     }
 
@@ -694,7 +736,9 @@ fn build_emit_llvm_args_inner(
     preserve_depfiles: bool,
 ) -> Vec<String> {
     let msvc = is_msvc_style_compiler(compiler);
-    let mut out = Vec::with_capacity(args.len() + 4);
+    let arm_thumb2 = is_arm_thumb2_compiler_or_args(compiler, args);
+    let mut has_target_flag = false;
+    let mut out = Vec::with_capacity(args.len() + 6);
     let mut i = 0;
 
     while i < args.len() {
@@ -755,6 +799,29 @@ fn build_emit_llvm_args_inner(
         {
             i += 1;
             continue;
+        }
+
+        if arm_thumb2 {
+            if a == "-target" || a == "--target" || a.starts_with("--target=") || a.starts_with("-target=") {
+                has_target_flag = true;
+            }
+            // Strip GCC-only ARM flags that clang rejects when emitting LLVM IR.
+            if matches!(
+                a,
+                "-fsingle-precision-constant"
+                    | "-fconserve-stack"
+                    | "-fno-caller-saves"
+                    | "-fipa-pta"
+                    | "-fprefetch-loop-arrays"
+                    | "-fno-tree-loop-distribute-patterns"
+                    | "-mthumb-interwork"
+                    | "-mfix-cortex-m3-ldrd"
+            ) || a.starts_with("-specs=")
+                || a.starts_with("--specs=")
+            {
+                i += 1;
+                continue;
+            }
         }
 
         if msvc {
@@ -836,6 +903,9 @@ fn build_emit_llvm_args_inner(
         i += 1;
     }
 
+    if arm_thumb2 && !has_target_flag {
+        out.push("--target=thumbv7em-none-eabihf".to_string());
+    }
     out.push("-S".to_string());
     out.push("-emit-llvm".to_string());
     out.push("-o".to_string());
@@ -1619,9 +1689,15 @@ fn try_offload_llvm(compiler: &str, args: &[String]) {
         return;
     }
 
-    let abi = TargetAbi::host_default();
-    let emit_elf = matches!(abi, TargetAbi::SysV);
+    let is_arm_thumb2 = is_arm_thumb2_compiler_or_args(compiler, args);
+    let abi = if is_arm_thumb2 {
+        TargetAbi::ArmThumb2M
+    } else {
+        TargetAbi::host_default()
+    };
+    let emit_elf = matches!(abi, TargetAbi::SysV | TargetAbi::ArmThumb2M);
     let obj_ext = if emit_elf { "gpucxx.o" } else { "gpucxx.obj" };
+    let isa_tag = if is_arm_thumb2 { "Thumb-2" } else { "x86-64" };
 
     // Fast path: when GPUCXX_DAEMON is set (e.g. `1`, `auto`, or `127.0.0.1:45905`),
     // dispatch the lowered IrModule to the persistent hot-VRAM compilation daemon
@@ -1675,10 +1751,10 @@ fn try_offload_llvm(compiler: &str, args: &[String]) {
                     text_bytes += meta.code_len as usize;
                 }
             }
-            let obj_bytes = if emit_elf {
-                write_elf64_x86_64(&res)
-            } else {
-                write_coff_x64(&res)
+            let obj_bytes = match abi {
+                TargetAbi::Win64 => write_coff_x64(&res),
+                TargetAbi::SysV => write_elf64_x86_64(&res),
+                TargetAbi::ArmThumb2M => write_elf32_arm_thumb2(&res),
             };
             (
                 obj_bytes,
@@ -1726,12 +1802,12 @@ fn try_offload_llvm(compiler: &str, args: &[String]) {
 
                 if obj_ok && json_ok {
                     eprintln!(
-                        "[gpucxx-wrapper] unit={unit_stem} compiler={compiler_tag} offloaded={offloaded}/{total_funcs} funcs ({text_bytes} B x86-64 on {backend_label}) -> {}",
+                        "[gpucxx-wrapper] unit={unit_stem} compiler={compiler_tag} offloaded={offloaded}/{total_funcs} funcs ({text_bytes} B {isa_tag} on {backend_label}) -> {}",
                         obj_path.display()
                     );
                 } else {
                     eprintln!(
-                        "[gpucxx-wrapper] unit={unit_stem} compiler={compiler_tag} offloaded={offloaded}/{total_funcs} funcs ({text_bytes} B x86-64 on {backend_label}) [warn: failed to write offload artifacts in {}]",
+                        "[gpucxx-wrapper] unit={unit_stem} compiler={compiler_tag} offloaded={offloaded}/{total_funcs} funcs ({text_bytes} B {isa_tag} on {backend_label}) [warn: failed to write offload artifacts in {}]",
                         out_dir.display()
                     );
                 }
@@ -1829,8 +1905,14 @@ pub fn try_direct_replace(compiler: &str, args: &[String]) -> Option<i32> {
 
     let total_funcs = report.total_fns.max(module.funcs.len());
     let requested_backend = env::var("GPUCXX_BACKEND").unwrap_or_else(|_| "auto".to_string());
-    let abi = TargetAbi::host_default();
-    let emit_elf = matches!(abi, TargetAbi::SysV);
+    let is_arm_thumb2 = is_arm_thumb2_compiler_or_args(compiler, args);
+    let abi = if is_arm_thumb2 {
+        TargetAbi::ArmThumb2M
+    } else {
+        TargetAbi::host_default()
+    };
+    let emit_elf = matches!(abi, TargetAbi::SysV | TargetAbi::ArmThumb2M);
+    let isa_tag = if is_arm_thumb2 { "Thumb-2" } else { "x86-64" };
 
     let daemon_result = env::var("GPUCXX_DAEMON")
         .ok()
@@ -1877,10 +1959,10 @@ pub fn try_direct_replace(compiler: &str, args: &[String]) -> Option<i32> {
             if text_bytes == 0 {
                 return None;
             }
-            let obj_bytes = if emit_elf {
-                write_elf64_x86_64(&res)
-            } else {
-                write_coff_x64(&res)
+            let obj_bytes = match abi {
+                TargetAbi::Win64 => write_coff_x64(&res),
+                TargetAbi::SysV => write_elf64_x86_64(&res),
+                TargetAbi::ArmThumb2M => write_elf32_arm_thumb2(&res),
             };
             let direct_backend = format!("{base_backend} (direct)");
             (
@@ -1931,7 +2013,7 @@ pub fn try_direct_replace(compiler: &str, args: &[String]) -> Option<i32> {
     let _ = std::fs::write(&json_path, json_text.as_bytes());
 
     eprintln!(
-        "[gpucxx-wrapper] unit={unit_stem} compiler={compiler_tag} direct-replace={}/{total_funcs} funcs ({text_bytes} B x86-64 on {backend_label}) -> {}",
+        "[gpucxx-wrapper] unit={unit_stem} compiler={compiler_tag} direct-replace={}/{total_funcs} funcs ({text_bytes} B {isa_tag} on {backend_label}) -> {}",
         offloaded_names.len(),
         target_obj.display()
     );
@@ -2325,6 +2407,7 @@ extern "C" int64_t gpu_fib(int64_t n) {
         let (obj_bytes, obj_ext) = match abi {
             TargetAbi::Win64 => (write_coff_x64(&res), "gpucxx.obj"),
             TargetAbi::SysV => (write_elf64_x86_64(&res), "gpucxx.o"),
+            TargetAbi::ArmThumb2M => (write_elf32_arm_thumb2(&res), "gpucxx.o"),
         };
         let obj_path = work_dir.join(format!("kernel.{obj_ext}"));
         std::fs::write(&obj_path, &obj_bytes).expect("write kernel.gpucxx.obj");
@@ -2542,6 +2625,7 @@ extern "C" int64_t run_real_cpp20(
         let (obj_bytes, obj_ext) = match abi {
             TargetAbi::Win64 => (write_coff_x64(&codegen), "gpucxx.obj"),
             TargetAbi::SysV => (write_elf64_x86_64(&codegen), "gpucxx.o"),
+            TargetAbi::ArmThumb2M => (write_elf32_arm_thumb2(&codegen), "gpucxx.o"),
         };
         let obj_path = work_dir.join(format!("real_module.{obj_ext}"));
         std::fs::write(&obj_path, &obj_bytes).expect("write real_module.gpucxx.{obj,o}");
@@ -2762,6 +2846,7 @@ int main() {
         let (obj_bytes, obj_ext) = match abi {
             TargetAbi::Win64 => (write_coff_x64(&codegen), "obj"),
             TargetAbi::SysV => (write_elf64_x86_64(&codegen), "o"),
+            TargetAbi::ArmThumb2M => (write_elf32_arm_thumb2(&codegen), "o"),
         };
         let obj_path = work_dir.join(format!("standalone.{obj_ext}"));
         std::fs::write(&obj_path, &obj_bytes).expect("write standalone object");
@@ -2897,6 +2982,7 @@ int main() {
                 bytes: vec![1, 0, 0, 0, 0, 0, 0, 0],
                 writable: false,
                 linkage: SymbolLinkage::Internal,
+                relocs: Vec::new(),
             }],
         };
         let clean_report = LlvmImportReport {
@@ -3079,6 +3165,171 @@ int main() {
             stdout.replace("\r\n", "\n"),
             "DIRECT_REPLACE_OK prev=81 cur=100 sqrt=10\n"
         );
+
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
+
+    #[test]
+    fn detects_arm_none_eabi_gcc_and_builds_thumb2_ir_args() {
+        let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+        // Embedded ARM cross-compilers must be recognized by `is_cxx_compiler`
+        assert!(is_cxx_compiler("arm-none-eabi-gcc"));
+        assert!(is_cxx_compiler("arm-none-eabi-g++"));
+        assert!(is_cxx_compiler("arm-none-eabi-clang"));
+        assert!(is_cxx_compiler("arm-none-eabi-cc"));
+        assert!(is_cxx_compiler(r"C:\arm-gnu-toolchain\bin\arm-none-eabi-gcc.exe"));
+
+        // `is_arm_thumb2_compiler_or_args` detects both compiler name and Thumb-2 flags
+        assert!(is_arm_thumb2_compiler_or_args("arm-none-eabi-gcc", &[]));
+        assert!(is_arm_thumb2_compiler_or_args("arm-none-eabi-g++", &[]));
+        assert!(is_arm_thumb2_compiler_or_args("arm-none-eabi-clang", &[]));
+        assert!(is_arm_thumb2_compiler_or_args("arm-none-eabi-cc", &[]));
+        assert!(is_arm_thumb2_compiler_or_args("clang", &s(&["-mthumb", "-c", "pid.c"])));
+        assert!(is_arm_thumb2_compiler_or_args(
+            "clang",
+            &s(&["-mcpu=cortex-m4", "-c", "pid.c"])
+        ));
+        assert!(is_arm_thumb2_compiler_or_args(
+            "clang",
+            &s(&["--target=thumbv7em-none-eabihf", "-c", "pid.c"])
+        ));
+        assert!(!is_arm_thumb2_compiler_or_args(
+            "clang++",
+            &s(&["-O2", "-c", "host.cpp", "-o", "host.o"])
+        ));
+
+        // Rewriting GCC Cortex-M flags for sidecar clang `-S -emit-llvm` injects
+        // `--target=thumbv7em-none-eabihf` and strips GCC-only ARM flags
+        let orig = s(&[
+            "-mthumb",
+            "-mcpu=cortex-m4",
+            "-mfpu=fpv4-sp-d16",
+            "-mfloat-abi=hard",
+            "-fsingle-precision-constant",
+            "-specs=nano.specs",
+            "-O2",
+            "-c",
+            "src/flight/pid.c",
+            "-o",
+            "obj/pid.o",
+        ]);
+        let built = build_emit_llvm_args("arm-none-eabi-gcc", &orig, Path::new("-"));
+        assert!(built.contains(&"--target=thumbv7em-none-eabihf".to_string()));
+        assert!(built.contains(&"-mthumb".to_string()));
+        assert!(built.contains(&"-mcpu=cortex-m4".to_string()));
+        assert!(built.contains(&"-mfloat-abi=hard".to_string()));
+        assert!(!built.contains(&"-fsingle-precision-constant".to_string()));
+        assert!(!built.iter().any(|a| a.starts_with("-specs=")));
+        assert_eq!(built[built.len() - 4], "-S");
+        assert_eq!(built[built.len() - 3], "-emit-llvm");
+        assert_eq!(built[built.len() - 2], "-o");
+        assert_eq!(built[built.len() - 1], "-");
+    }
+
+    #[test]
+    fn e2e_direct_replace_c_fn_pointer_table_links_and_runs() {
+        let Some(clangxx) = discover_clangxx() else {
+            eprintln!(
+                "skipping e2e_direct_replace_c_fn_pointer_table_links_and_runs (clang not found)"
+            );
+            return;
+        };
+        let clang_c = clangxx
+            .parent()
+            .map(|dir| {
+                let candidate = dir.join(if cfg!(windows) { "clang.exe" } else { "clang" });
+                if candidate.is_file() {
+                    candidate
+                } else {
+                    clangxx.clone()
+                }
+            })
+            .unwrap_or_else(|| clangxx.clone());
+
+        let work_dir = env::temp_dir().join(format!(
+            "gpucxx_e2e_direct_replace_c_fntbl_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&work_dir);
+        std::fs::create_dir_all(&work_dir).expect("create c_fntbl temp dir");
+
+        // Real C file with a static const function-pointer dispatch table
+        // (mirroring Betaflight CLI/MSP command dispatch tables).
+        let src_path = work_dir.join("dispatch.c");
+        let src = r#"#include <stdint.h>
+#include <stdio.h>
+
+typedef int64_t (*fn_ptr_t)(int64_t, int64_t);
+
+__attribute__((noinline)) static int64_t op_add(int64_t a, int64_t b) { return a + b; }
+__attribute__((noinline)) static int64_t op_mul(int64_t a, int64_t b) { return a * b; }
+__attribute__((noinline)) static int64_t op_sub(int64_t a, int64_t b) { return a - b; }
+
+static const fn_ptr_t table[3] = { op_add, op_mul, op_sub };
+
+__attribute__((noinline)) int64_t run_op(int idx, int64_t a, int64_t b) {
+    return table[idx](a, b);
+}
+
+int main(void) {
+    volatile int i0 = 0;
+    volatile int i1 = 1;
+    volatile int i2 = 2;
+    int64_t r0 = run_op(i0, 10, 5);
+    int64_t r1 = run_op(i1, 10, 5);
+    int64_t r2 = run_op(i2, 10, 5);
+    printf("FNTBL_OK %lld %lld %lld\n", (long long)r0, (long long)r1, (long long)r2);
+    return (r0 == 15 && r1 == 50 && r2 == 5) ? 0 : 1;
+}
+"#;
+        std::fs::write(&src_path, src).expect("write dispatch.c");
+
+        let obj_ext = if cfg!(windows) { "obj" } else { "o" };
+        let obj_path = work_dir.join(format!("dispatch.{obj_ext}"));
+        let args = vec![
+            "-D_NO_CRT_STDIO_INLINE".to_string(),
+            "-O2".to_string(),
+            "-c".to_string(),
+            src_path.to_string_lossy().into_owned(),
+            "-o".to_string(),
+            obj_path.to_string_lossy().into_owned(),
+        ];
+
+        let rc = try_direct_replace(&clang_c.to_string_lossy(), &args)
+            .expect("try_direct_replace should succeed on C function-pointer table TU");
+        assert_eq!(rc, 0);
+        assert!(obj_path.is_file(), "expected direct-replace object at {}", obj_path.display());
+
+        let exe_path = work_dir.join(if cfg!(windows) {
+            "dispatch_app.exe"
+        } else {
+            "dispatch_app"
+        });
+        let link_out = Command::new(&clang_c)
+            .arg(&obj_path)
+            .arg("-o")
+            .arg(&exe_path)
+            .output()
+            .expect("link dispatch object with clang");
+        assert!(
+            link_out.status.success() && exe_path.is_file(),
+            "clang link of C fn-pointer table object failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&link_out.stdout),
+            String::from_utf8_lossy(&link_out.stderr)
+        );
+
+        let run_out = Command::new(&exe_path)
+            .output()
+            .expect("execute dispatch_app");
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        let stderr = String::from_utf8_lossy(&run_out.stderr);
+        assert!(
+            run_out.status.success(),
+            "dispatch_app failed (code={:?}):\nstdout: {stdout}\nstderr: {stderr}",
+            run_out.status.code()
+        );
+        assert_eq!(stdout.replace("\r\n", "\n"), "FNTBL_OK 15 50 5\n");
 
         let _ = std::fs::remove_dir_all(&work_dir);
     }

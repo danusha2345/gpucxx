@@ -6,10 +6,10 @@
 //! parallel-copy lowering, IEEE-754 `double`/`float`, sub-word memory ops, and
 //! common LLVM intrinsics) with per-function graceful skipping.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use gpucxx_ir::{DataSymbol, IrFuncHeader, IrInst, IrModule, IrOp, SymbolLinkage};
+use gpucxx_ir::{DataReloc, DataSymbol, IrFuncHeader, IrInst, IrModule, IrOp, SymbolLinkage};
 
 /// Minimum number of functions required to fan out per-function parsing/lowering across CPU cores.
 const PARALLEL_FUNC_THRESHOLD: usize = 8;
@@ -179,6 +179,7 @@ fn align_up(v: u64, align: u64) -> u64 {
 fn type_size_align(
     ty: &LlvmType,
     structs: &HashMap<String, LlvmType>,
+    ptr_size: u64,
     depth: usize,
 ) -> Result<(u64, u64), String> {
     if depth > 32 {
@@ -206,9 +207,10 @@ fn type_size_align(
             Ok((sz, al))
         }
         LlvmType::Float => Ok((4, 4)),
-        LlvmType::Double | LlvmType::Ptr => Ok((8, 8)),
+        LlvmType::Double => Ok((8, 8)),
+        LlvmType::Ptr => Ok((ptr_size, ptr_size)),
         LlvmType::Array(n, elem) => {
-            let (es, ea) = type_size_align(elem, structs, depth + 1)?;
+            let (es, ea) = type_size_align(elem, structs, ptr_size, depth + 1)?;
             let stride = align_up(es, ea);
             Ok((n.saturating_mul(stride), ea))
         }
@@ -219,7 +221,7 @@ fn type_size_align(
             let mut off = 0u64;
             let mut max_align = 1u64;
             for f in fields {
-                let (fs, fa) = type_size_align(f, structs, depth + 1)?;
+                let (fs, fa) = type_size_align(f, structs, ptr_size, depth + 1)?;
                 let eff_a = if *packed { 1 } else { fa };
                 off = align_up(off, eff_a);
                 off = off.saturating_add(fs);
@@ -234,10 +236,10 @@ fn type_size_align(
             let resolved = structs
                 .get(name)
                 .ok_or_else(|| format!("unknown named type %{name}"))?;
-            type_size_align(resolved, structs, depth + 1)
+            type_size_align(resolved, structs, ptr_size, depth + 1)
         }
         LlvmType::Vector(n, elem) => {
-            let (es, ea) = type_size_align(elem, structs, depth + 1)?;
+            let (es, ea) = type_size_align(elem, structs, ptr_size, depth + 1)?;
             let total = n.saturating_mul(es);
             Ok((total, total.max(ea).min(16)))
         }
@@ -269,6 +271,7 @@ fn struct_field_offset_and_type(
     fields: &[LlvmType],
     field_idx: usize,
     structs: &HashMap<String, LlvmType>,
+    ptr_size: u64,
 ) -> Result<(u64, LlvmType), String> {
     if field_idx >= fields.len() {
         return Err(format!(
@@ -278,7 +281,7 @@ fn struct_field_offset_and_type(
     }
     let mut off = 0u64;
     for (i, f) in fields.iter().enumerate() {
-        let (fs, fa) = type_size_align(f, structs, 0)?;
+        let (fs, fa) = type_size_align(f, structs, ptr_size, 0)?;
         let eff_a = if packed { 1 } else { fa };
         off = align_up(off, eff_a);
         if i == field_idx {
@@ -333,11 +336,12 @@ fn agg_lane_types(ty: &LlvmType, structs: &HashMap<String, LlvmType>) -> Option<
 fn agg_lane_byte_offsets(
     ty: &LlvmType,
     structs: &HashMap<String, LlvmType>,
+    ptr_size: u64,
 ) -> Result<Vec<(u64, LlvmType)>, String> {
     let resolved = resolve_type(ty, structs, 0)?.clone();
     match resolved {
         LlvmType::Vector(n, elem) if n >= 1 && (n as usize) <= MAX_VEC_LANES && elem.is_scalar_value() => {
-            let (esz, _) = type_size_align(&elem, structs, 0)?;
+            let (esz, _) = type_size_align(&elem, structs, ptr_size, 0)?;
             Ok((0..n).map(|i| (i * esz, (*elem).clone())).collect())
         }
         LlvmType::Int(128) => Ok(vec![(0, LlvmType::Int(64)), (8, LlvmType::Int(64))]),
@@ -345,14 +349,14 @@ fn agg_lane_byte_offsets(
             let mut out = Vec::new();
             let mut off = 0u64;
             for f in &fields {
-                let (fs, fa) = type_size_align(f, structs, 0)?;
+                let (fs, fa) = type_size_align(f, structs, ptr_size, 0)?;
                 let eff_a = if packed { 1 } else { fa };
                 off = align_up(off, eff_a);
                 let rf = resolve_type(f, structs, 0)?;
                 if rf.is_scalar_value() {
                     out.push((off, rf.clone()));
                 } else {
-                    for (sub_off, sub_ty) in agg_lane_byte_offsets(rf, structs)? {
+                    for (sub_off, sub_ty) in agg_lane_byte_offsets(rf, structs, ptr_size)? {
                         out.push((off + sub_off, sub_ty));
                     }
                 }
@@ -364,7 +368,7 @@ fn agg_lane_byte_offsets(
             Ok(out)
         }
         LlvmType::Array(n, elem) if n >= 1 && (n as usize) <= MAX_AGG_LANES && elem.is_scalar_value() => {
-            let (esz, eal) = type_size_align(&elem, structs, 0)?;
+            let (esz, eal) = type_size_align(&elem, structs, ptr_size, 0)?;
             let stride = align_up(esz, eal);
             Ok((0..n).map(|i| (i * stride, (*elem).clone())).collect())
         }
@@ -849,14 +853,28 @@ struct ParsedFunc {
     header_error: Option<String>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ParsedModule {
+    /// Target pointer size in bytes (`8` for 64-bit, `4` for ARM32/Thumb `p:32:32`).
+    ptr_size: u64,
     structs: HashMap<String, LlvmType>,
-    /// Parsed module constant and mutable static data symbols (`<= 64 KiB` pure data initializers).
+    /// Parsed module constant and mutable static data symbols (`<= 64 KiB` pure data or pointer-relocated).
     data_globals: HashMap<String, DataSymbol>,
     /// Source-ordered names of `data_globals` so exported globals emit deterministically.
     data_global_order: Vec<String>,
     funcs: Vec<ParsedFunc>,
+}
+
+impl Default for ParsedModule {
+    fn default() -> Self {
+        Self {
+            ptr_size: 8,
+            structs: HashMap::new(),
+            data_globals: HashMap::new(),
+            data_global_order: Vec::new(),
+            funcs: Vec::new(),
+        }
+    }
 }
 
 // ============================================================================
@@ -1602,11 +1620,29 @@ fn parse_val(c: &mut Cursor<'_>, expected_ty: Option<&LlvmType>) -> Result<Val, 
                         }
                     }
                     "getelementptr" => {
-                        while c.eat_keyword("inbounds")
-                            || c.eat_keyword("nuw")
-                            || c.eat_keyword("nusw")
-                            || c.eat_keyword("inrange")
-                        {}
+                        loop {
+                            if c.eat_keyword("inbounds")
+                                || c.eat_keyword("nuw")
+                                || c.eat_keyword("nusw")
+                            {
+                                continue;
+                            }
+                            if c.eat_keyword("inrange") {
+                                c.skip_ws();
+                                if c.peek() == Some(b'(') {
+                                    let saved_ir = *c;
+                                    if c.read_balanced(b'(', b')').is_ok() {
+                                        c.skip_ws();
+                                        if c.peek() == Some(b'(') {
+                                            continue;
+                                        }
+                                    }
+                                    *c = saved_ir;
+                                }
+                                continue;
+                            }
+                            break;
+                        }
                         let raw = c.read_balanced(b'(', b')')?;
                         let inner = raw[1..raw.len() - 1].trim();
                         let mut ec = Cursor::new(inner);
@@ -1708,12 +1744,40 @@ fn parse_llvm_c_string(c: &mut Cursor<'_>) -> Result<Vec<u8>, String> {
     Err("unterminated c\"...\" string literal".into())
 }
 
-/// Recursively serialize a pure-data LLVM constant initializer into exact little-endian bytes.
+/// Resolve a constant pointer expression (`@sym` or nested `getelementptr(..., @sym, ...)`)
+/// into `(symbol_name, signed_byte_addend)` for [`DataReloc`] emission.
+fn resolve_const_ptr_reloc(
+    base_ty: &LlvmType,
+    base: &Val,
+    indices: &[(LlvmType, Val)],
+    structs: &HashMap<String, LlvmType>,
+    ptr_size: u64,
+) -> Option<(String, i64)> {
+    let off = eval_const_gep_offset(base_ty, indices, structs, ptr_size)?;
+    match base {
+        Val::Global(sym) => Some((sym.clone(), off)),
+        Val::ConstGep {
+            base_ty: inner_ty,
+            base: inner_base,
+            indices: inner_indices,
+        } => {
+            let (sym, inner_off) =
+                resolve_const_ptr_reloc(inner_ty, inner_base, inner_indices, structs, ptr_size)?;
+            Some((sym, inner_off.checked_add(off)?))
+        }
+        _ => None,
+    }
+}
+
+/// Recursively serialize an LLVM constant initializer (pure data or pointer-relocated)
+/// into exact little-endian bytes and [`DataReloc`] entries.
 fn decode_const_init(
     c: &mut Cursor<'_>,
     ty: &LlvmType,
     structs: &HashMap<String, LlvmType>,
+    ptr_size: u64,
     out: &mut Vec<u8>,
+    relocs: &mut Vec<DataReloc>,
     depth: usize,
 ) -> Result<(), String> {
     if depth > 16 || out.len() > MAX_DATA_SYMBOL_BYTES {
@@ -1726,7 +1790,7 @@ fn decode_const_init(
     let saved_kw = *c;
     if let Some(kw) = c.read_word() {
         if matches!(kw, "zeroinitializer" | "undef" | "poison") {
-            let (sz, _) = type_size_align(&resolved, structs, 0)?;
+            let (sz, _) = type_size_align(&resolved, structs, ptr_size, 0)?;
             let sz_us = sz as usize;
             if out.len().saturating_add(sz_us) > MAX_DATA_SYMBOL_BYTES {
                 return Err("constant exceeds MAX_DATA_SYMBOL_BYTES".into());
@@ -1779,12 +1843,56 @@ fn decode_const_init(
         }
         LlvmType::Ptr => {
             let val = parse_val(c, Some(&LlvmType::Ptr))?;
+            let reloc_offset = out.len() as u32;
+            let write_zeros = |buf: &mut Vec<u8>| {
+                if ptr_size == 4 {
+                    buf.extend_from_slice(&0u32.to_le_bytes());
+                } else {
+                    buf.extend_from_slice(&0u64.to_le_bytes());
+                }
+            };
             match val {
                 Val::Int(0) | Val::Undef => {
-                    out.extend_from_slice(&0u64.to_le_bytes());
+                    write_zeros(out);
                     Ok(())
                 }
-                _ => Err("symbol relocation inside constant data unsupported".into()),
+                Val::Int(n) => {
+                    if ptr_size == 4 {
+                        out.extend_from_slice(&(n as u32).to_le_bytes());
+                    } else {
+                        out.extend_from_slice(&(n as u64).to_le_bytes());
+                    }
+                    Ok(())
+                }
+                Val::Global(sym) => {
+                    write_zeros(out);
+                    relocs.push(DataReloc {
+                        offset: reloc_offset,
+                        symbol: sym,
+                        addend: 0,
+                    });
+                    Ok(())
+                }
+                Val::ConstGep {
+                    base_ty,
+                    base,
+                    indices,
+                } => {
+                    if let Some((sym, addend)) =
+                        resolve_const_ptr_reloc(&base_ty, &base, &indices, structs, ptr_size)
+                    {
+                        write_zeros(out);
+                        relocs.push(DataReloc {
+                            offset: reloc_offset,
+                            symbol: sym,
+                            addend,
+                        });
+                        Ok(())
+                    } else {
+                        Err("unsupported constant gep pointer in global data".into())
+                    }
+                }
+                _ => Err("unsupported pointer constant in global data".into()),
             }
         }
         LlvmType::Array(n, elem) => {
@@ -1799,7 +1907,7 @@ fn decode_const_init(
                 out.extend_from_slice(&bytes);
                 return Ok(());
             }
-            let (esz, eal) = type_size_align(&elem, structs, 0)?;
+            let (esz, eal) = type_size_align(&elem, structs, ptr_size, 0)?;
             let stride = align_up(esz, eal) as usize;
             if (n as usize).saturating_mul(stride) > MAX_DATA_SYMBOL_BYTES {
                 return Err("constant array exceeds MAX_DATA_SYMBOL_BYTES".into());
@@ -1818,7 +1926,7 @@ fn decode_const_init(
                 let start_len = out.len();
                 let mut ec = Cursor::new(part);
                 let ety = parse_type(&mut ec)?;
-                decode_const_init(&mut ec, &ety, structs, out, depth + 1)?;
+                decode_const_init(&mut ec, &ety, structs, ptr_size, out, relocs, depth + 1)?;
                 let written = out.len() - start_len;
                 if written < stride {
                     out.resize(start_len + stride, 0);
@@ -1827,7 +1935,7 @@ fn decode_const_init(
             Ok(())
         }
         LlvmType::Vector(n, elem) => {
-            let (esz, _) = type_size_align(&elem, structs, 0)?;
+            let (esz, _) = type_size_align(&elem, structs, ptr_size, 0)?;
             if (n as usize).saturating_mul(esz as usize) > MAX_DATA_SYMBOL_BYTES {
                 return Err("constant vector exceeds MAX_DATA_SYMBOL_BYTES".into());
             }
@@ -1838,9 +1946,26 @@ fn decode_const_init(
                 let mut ec = Cursor::new(inner);
                 let ety = parse_type(&mut ec)?;
                 let mut elem_bytes = Vec::new();
-                decode_const_init(&mut ec, &ety, structs, &mut elem_bytes, depth + 1)?;
+                let mut elem_relocs = Vec::new();
+                decode_const_init(
+                    &mut ec,
+                    &ety,
+                    structs,
+                    ptr_size,
+                    &mut elem_bytes,
+                    &mut elem_relocs,
+                    depth + 1,
+                )?;
                 for _ in 0..n {
+                    let base_off = out.len() as u32;
                     out.extend_from_slice(&elem_bytes);
+                    for r in &elem_relocs {
+                        relocs.push(DataReloc {
+                            offset: base_off + r.offset,
+                            symbol: r.symbol.clone(),
+                            addend: r.addend,
+                        });
+                    }
                 }
                 return Ok(());
             }
@@ -1854,7 +1979,7 @@ fn decode_const_init(
             for part in parts {
                 let mut ec = Cursor::new(part);
                 let ety = parse_type(&mut ec)?;
-                decode_const_init(&mut ec, &ety, structs, out, depth + 1)?;
+                decode_const_init(&mut ec, &ety, structs, ptr_size, out, relocs, depth + 1)?;
             }
             Ok(())
         }
@@ -1887,7 +2012,7 @@ fn decode_const_init(
             let base_len = out.len();
             let mut max_align = 1u64;
             for (part, fty) in parts.iter().zip(fields.iter()) {
-                let (_, fa) = type_size_align(fty, structs, 0)?;
+                let (_, fa) = type_size_align(fty, structs, ptr_size, 0)?;
                 let eff_a = if packed { 1 } else { fa };
                 if eff_a > max_align {
                     max_align = eff_a;
@@ -1899,7 +2024,7 @@ fn decode_const_init(
                 }
                 let mut ec = Cursor::new(part);
                 let parsed_fty = parse_type(&mut ec)?;
-                decode_const_init(&mut ec, &parsed_fty, structs, out, depth + 1)?;
+                decode_const_init(&mut ec, &parsed_fty, structs, ptr_size, out, relocs, depth + 1)?;
             }
             if !packed {
                 let cur_off = (out.len() - base_len) as u64;
@@ -1915,11 +2040,12 @@ fn decode_const_init(
 }
 
 /// Parse a top-level `@name = ... (constant|global) ...` declaration into a [`DataSymbol`] when
-/// it has pure static data `<= MAX_DATA_SYMBOL_BYTES` (no pointer/symbol relocations, no TLS,
-/// no custom section, and not an `external` / `available_externally` / `dllimport` declaration).
+/// it has static data `<= MAX_DATA_SYMBOL_BYTES` (pure data or simple pointer/GEP relocations;
+/// excludes TLS, custom sections, complex RVA expressions, and `external`/`dllimport` decls).
 fn parse_global_data(
     line: &str,
     structs: &HashMap<String, LlvmType>,
+    ptr_size: u64,
 ) -> Option<DataSymbol> {
     let clean = strip_trailing_metadata(line);
     let mut c = Cursor::new(clean);
@@ -1990,7 +2116,8 @@ fn parse_global_data(
     }
 
     let mut bytes = Vec::new();
-    decode_const_init(&mut c, &ty, structs, &mut bytes, 0).ok()?;
+    let mut relocs = Vec::new();
+    decode_const_init(&mut c, &ty, structs, ptr_size, &mut bytes, &mut relocs, 0).ok()?;
     if bytes.is_empty() {
         bytes.push(0);
     }
@@ -1999,7 +2126,7 @@ fn parse_global_data(
     }
 
     // Parse optional trailing `, align N`, `, comdat(...)`, etc. Reject explicit custom sections.
-    let mut align = type_size_align(&ty, structs, 0)
+    let mut align = type_size_align(&ty, structs, ptr_size, 0)
         .map(|(_, a)| a)
         .unwrap_or(1)
         .max(1);
@@ -2036,6 +2163,7 @@ fn parse_global_data(
         bytes,
         writable,
         linkage,
+        relocs,
     })
 }
 
@@ -2093,6 +2221,30 @@ fn parse_module(ll: &str, parallel: bool) -> ParsedModule {
     while idx < lines.len() {
         let raw = strip_comment(lines[idx]).trim();
         if raw.is_empty() {
+            idx += 1;
+            continue;
+        }
+
+        // Detect 32-bit pointer layout (e.g., ARM Cortex-M `thumbv7em-none-eabihf` / `p:32:32`).
+        if raw.starts_with("target datalayout") {
+            if let Some((_, rhs)) = raw.split_once('=') {
+                let dl = rhs.trim().trim_matches('"');
+                if dl.contains("p:32:32") || dl.contains("-p:32:") || dl.starts_with("p:32:") {
+                    module.ptr_size = 4;
+                }
+            }
+            idx += 1;
+            continue;
+        }
+        if raw.starts_with("target triple") {
+            if let Some((_, rhs)) = raw.split_once('=') {
+                let triple = rhs.trim().trim_matches('"');
+                if triple.starts_with("thumb")
+                    || (triple.starts_with("arm") && !triple.starts_with("arm64"))
+                {
+                    module.ptr_size = 4;
+                }
+            }
             idx += 1;
             continue;
         }
@@ -2195,7 +2347,7 @@ fn parse_module(ll: &str, parallel: bool) -> ParsedModule {
 
     // Decode constant and writable globals after all `%struct = type ...` definitions are known.
     for gline in &raw_globals {
-        if let Some(ds) = parse_global_data(gline, &module.structs) {
+        if let Some(ds) = parse_global_data(gline, &module.structs, module.ptr_size) {
             if !module.data_globals.contains_key(&ds.name) {
                 module.data_global_order.push(ds.name.clone());
             }
@@ -4653,6 +4805,7 @@ fn eval_const_gep_offset(
     base_ty: &LlvmType,
     indices: &[(LlvmType, Val)],
     structs: &HashMap<String, LlvmType>,
+    ptr_size: u64,
 ) -> Option<i64> {
     if indices.is_empty() {
         return Some(0);
@@ -4662,7 +4815,7 @@ fn eval_const_gep_offset(
         Val::Int(n) => n as i64,
         _ => return None,
     };
-    let (bsz, bal) = type_size_align(base_ty, structs, 0).ok()?;
+    let (bsz, bal) = type_size_align(base_ty, structs, ptr_size, 0).ok()?;
     let stride = align_up(bsz, bal) as i64;
     total = total.checked_add(first_idx.checked_mul(stride)?)?;
 
@@ -4679,12 +4832,13 @@ fn eval_const_gep_offset(
                     return None;
                 }
                 let (foff, fty) =
-                    struct_field_offset_and_type(packed, &fields, iv as usize, structs).ok()?;
+                    struct_field_offset_and_type(packed, &fields, iv as usize, structs, ptr_size)
+                        .ok()?;
                 total = total.checked_add(foff as i64)?;
                 cur_ty = fty;
             }
             LlvmType::Array(_, elem) => {
-                let (esz, eal) = type_size_align(&elem, structs, 0).ok()?;
+                let (esz, eal) = type_size_align(&elem, structs, ptr_size, 0).ok()?;
                 let estride = align_up(esz, eal) as i64;
                 total = total.checked_add(iv.checked_mul(estride)?)?;
                 cur_ty = *elem;
@@ -4698,6 +4852,7 @@ fn eval_const_gep_offset(
 fn analyze_sroa(
     func: &ParsedFunc,
     structs: &HashMap<String, LlvmType>,
+    ptr_size: u64,
     next_reg: &mut u16,
 ) -> Result<SroaPlan, String> {
     let mut ptr_map: HashMap<String, (String, i64)> = HashMap::new();
@@ -4720,7 +4875,7 @@ fn analyze_sroa(
                     Some((_, Val::Int(n))) if *n > 0 => *n as u64,
                     Some(_) => return Err(format!("dynamic VLA alloca `%{dst}`")),
                 };
-                let (ty_size, ty_align) = type_size_align(ty, structs, 0)
+                let (ty_size, ty_align) = type_size_align(ty, structs, ptr_size, 0)
                     .map_err(|e| format!("alloca `%{dst}` layout error: {e}"))?;
                 let total_size = if elem_count == 1 {
                     ty_size
@@ -4761,7 +4916,9 @@ fn analyze_sroa(
                         indices,
                     } => {
                         if let Some((root, base_off)) = ptr_map.get(p).cloned() {
-                            if let Some(delta) = eval_const_gep_offset(base_ty, indices, structs) {
+                            if let Some(delta) =
+                                eval_const_gep_offset(base_ty, indices, structs, ptr_size)
+                            {
                                 let new_off = base_off.saturating_add(delta);
                                 if !ptr_map.contains_key(dst) {
                                     ptr_map.insert(dst.clone(), (root, new_off));
@@ -4870,14 +5027,14 @@ fn analyze_sroa(
                 } if ptr_map.contains_key(p) => {
                     let (root, off) = ptr_map.get(p).unwrap().clone();
                     if ty.is_scalar_value() {
-                        if let Ok((sz, _)) = type_size_align(ty, structs, 0) {
+                        if let Ok((sz, _)) = type_size_align(ty, structs, ptr_size, 0) {
                             record_slot(root, off, sz, matches!(ty, LlvmType::Float), &mut escaped);
                         } else {
                             escaped.insert(root);
                         }
-                    } else if let Ok(lane_offs) = agg_lane_byte_offsets(ty, structs) {
+                    } else if let Ok(lane_offs) = agg_lane_byte_offsets(ty, structs, ptr_size) {
                         for (loff, lty) in lane_offs {
-                            if let Ok((sz, _)) = type_size_align(&lty, structs, 0) {
+                            if let Ok((sz, _)) = type_size_align(&lty, structs, ptr_size, 0) {
                                 record_slot(
                                     root.clone(),
                                     off + loff as i64,
@@ -4902,14 +5059,14 @@ fn analyze_sroa(
                     visit_val_rec(val, &mut |v| mark_if_alloca_ptr(v, &ptr_map, &mut escaped));
                     let (root, off) = ptr_map.get(p).unwrap().clone();
                     if ty.is_scalar_value() {
-                        if let Ok((sz, _)) = type_size_align(ty, structs, 0) {
+                        if let Ok((sz, _)) = type_size_align(ty, structs, ptr_size, 0) {
                             record_slot(root, off, sz, matches!(ty, LlvmType::Float), &mut escaped);
                         } else {
                             escaped.insert(root);
                         }
-                    } else if let Ok(lane_offs) = agg_lane_byte_offsets(ty, structs) {
+                    } else if let Ok(lane_offs) = agg_lane_byte_offsets(ty, structs, ptr_size) {
                         for (loff, lty) in lane_offs {
-                            if let Ok((sz, _)) = type_size_align(&lty, structs, 0) {
+                            if let Ok((sz, _)) = type_size_align(&lty, structs, ptr_size, 0) {
                                 record_slot(
                                     root.clone(),
                                     off + loff as i64,
@@ -5326,7 +5483,7 @@ fn lower_module(
         .collect();
 
     let lowered_results = par_map_indexed(&parsed.funcs, parallel, |f| {
-        lower_single_function(f, &parsed.structs, &func_map, &func_linkages)
+        lower_single_function(f, &parsed.structs, parsed.ptr_size, &func_map, &func_linkages)
     });
 
     let mut drafts: Vec<LoweredFuncDraft> = Vec::with_capacity(parsed.funcs.len());
@@ -5399,6 +5556,23 @@ fn lower_module(
     let mut ir_mod = IrModule::default();
     let mut extern_sym_index: HashMap<String, usize> = HashMap::new();
     let mut data_sym_seen: HashSet<String> = HashSet::new();
+    let push_data_sym_transitive =
+        |root_sym: &str, data_sym_seen: &mut HashSet<String>, ir_mod: &mut IrModule| {
+            let mut queue = VecDeque::new();
+            queue.push_back(root_sym.to_string());
+            while let Some(sym) = queue.pop_front() {
+                if let Some(ds) = parsed.data_globals.get(&sym) {
+                    if data_sym_seen.insert(sym) {
+                        for r in &ds.relocs {
+                            if !data_sym_seen.contains(&r.symbol) {
+                                queue.push_back(r.symbol.clone());
+                            }
+                        }
+                        ir_mod.data_symbols.push(ds.clone());
+                    }
+                }
+            }
+        };
     let mut intern_extern = |sym: &str, ir_mod: &mut IrModule| -> usize {
         if let Some(&idx) = extern_sym_index.get(sym) {
             return idx;
@@ -5406,11 +5580,7 @@ fn lower_module(
         let idx = ir_mod.extern_symbols.len();
         ir_mod.extern_symbols.push(sym.to_string());
         extern_sym_index.insert(sym.to_string(), idx);
-        if let Some(ds) = parsed.data_globals.get(sym) {
-            if data_sym_seen.insert(sym.to_string()) {
-                ir_mod.data_symbols.push(ds.clone());
-            }
-        }
+        push_data_sym_transitive(sym, &mut data_sym_seen, ir_mod);
         idx
     };
 
@@ -5439,11 +5609,11 @@ fn lower_module(
     }
 
     // Also emit exported (`External`) global variables defined in this TU even if no local
-    // function referenced them, so external TUs linking against this `.obj`/`.o` resolve them.
+    // function referenced them, along with any internal globals referenced by their DataRelocs.
     for gname in &parsed.data_global_order {
         if let Some(ds) = parsed.data_globals.get(gname) {
-            if ds.linkage == SymbolLinkage::External && data_sym_seen.insert(gname.clone()) {
-                ir_mod.data_symbols.push(ds.clone());
+            if ds.linkage == SymbolLinkage::External {
+                push_data_sym_transitive(gname, &mut data_sym_seen, &mut ir_mod);
             }
         }
     }
@@ -5487,6 +5657,7 @@ enum RoundMode {
 
 struct FnEmitter<'a> {
     structs: &'a HashMap<String, LlvmType>,
+    ptr_size: u64,
     func_linkages: &'a HashMap<String, SymbolLinkage>,
     insts: Vec<IrInst>,
     call_sites: Vec<(usize, String)>,
@@ -5585,7 +5756,7 @@ impl<'a> FnEmitter<'a> {
                 indices,
             } => {
                 let base_reg = self.materialize_val(base, &LlvmType::Ptr)?;
-                let delta = eval_const_gep_offset(base_ty, indices, self.structs)
+                let delta = eval_const_gep_offset(base_ty, indices, self.structs, self.ptr_size)
                     .ok_or_else(|| "non-constant index in constant gep".to_string())?;
                 if delta == 0 {
                     Ok(base_reg)
@@ -5963,6 +6134,11 @@ impl<'a> FnEmitter<'a> {
 
     fn emit_bswap(&mut self, dst: u16, x: u16, width: u32) -> Result<(), String> {
         match width {
+            8 => {
+                let z = self.zext_width(x, 8)?;
+                self.emit(IrOp::Copy, dst, z, 0, 0);
+                Ok(())
+            }
             16 => {
                 let c8 = self.emit_const(8)?;
                 let mff = self.emit_const(0xFF)?;
@@ -6541,7 +6717,15 @@ impl<'a> FnEmitter<'a> {
                 let zero = self.emit_const(0)?;
                 self.emit(IrOp::Load64, dst, addr, zero, 0);
             }
-            LlvmType::Ptr | LlvmType::Double => {
+            LlvmType::Ptr => {
+                if self.ptr_size == 4 {
+                    self.emit(IrOp::Load32, dst, addr, 0, 0);
+                } else {
+                    let zero = self.emit_const(0)?;
+                    self.emit(IrOp::Load64, dst, addr, zero, 0);
+                }
+            }
+            LlvmType::Double => {
                 let zero = self.emit_const(0)?;
                 self.emit(IrOp::Load64, dst, addr, zero, 0);
             }
@@ -6564,7 +6748,15 @@ impl<'a> FnEmitter<'a> {
                 let zero = self.emit_const(0)?;
                 self.emit(IrOp::Store64, val, addr, zero, 0);
             }
-            LlvmType::Ptr | LlvmType::Double => {
+            LlvmType::Ptr => {
+                if self.ptr_size == 4 {
+                    self.emit(IrOp::Store32, 0, addr, val, 0);
+                } else {
+                    let zero = self.emit_const(0)?;
+                    self.emit(IrOp::Store64, val, addr, zero, 0);
+                }
+            }
+            LlvmType::Double => {
                 let zero = self.emit_const(0)?;
                 self.emit(IrOp::Store64, val, addr, zero, 0);
             }
@@ -8937,43 +9129,107 @@ impl<'a> FnEmitter<'a> {
                 if self.sroa.ptr_map.contains_key(dst) {
                     return Ok(());
                 }
-                // Vector GEP: `getelementptr T, ptr %base, <N x i64> %idxs`
-                if indices.iter().any(|(t, _)| matches!(t, LlvmType::Vector(..))) {
-                    if indices.len() == 1 {
-                        if let LlvmType::Vector(n, idx_elem) = &indices[0].0 {
-                            if *n <= MAX_VEC_LANES as u64 {
-                                let iw = idx_elem.int_width().ok_or_else(|| {
-                                    format!("non-integer vector GEP index `{idx_elem:?}`")
-                                })?;
-                                let (bsz, bal) = type_size_align(base_ty, self.structs, 0)?;
-                                let stride = align_up(bsz, bal) as i64;
-                                let base_r = self.materialize_val(base, &LlvmType::Ptr)?;
-                                let idx_lanes =
-                                    self.materialize_agg_val(&indices[0].1, &indices[0].0)?;
-                                let d_lanes = self
-                                    .ssa_agg_vregs
-                                    .get(dst)
-                                    .cloned()
-                                    .ok_or_else(|| format!("missing vector vregs for GEP %{dst}"))?;
-                                for (&dl, &iv_raw) in d_lanes.iter().zip(idx_lanes.iter()) {
-                                    let iv = self.sext_width(iv_raw, iw)?;
-                                    let scaled = if stride == 1 {
-                                        iv
-                                    } else {
-                                        let sc = self.emit_const(stride)?;
-                                        let prod = self.alloc_reg()?;
-                                        self.emit(IrOp::Mul, prod, iv, sc, 0);
-                                        prod
-                                    };
-                                    self.emit(IrOp::Add, dl, base_r, scaled, 0);
+                // Vector GEP: `getelementptr T, ptr %base, ...` where one or more indices are `<N x iK>`
+                if let Some(vec_n) = indices.iter().find_map(|(t, _)| match t {
+                    LlvmType::Vector(n, _) => Some(*n),
+                    _ => None,
+                }) {
+                    if vec_n == 0 || vec_n > MAX_VEC_LANES as u64 {
+                        return Err(format!("unsupported vector GEP (> {MAX_VEC_LANES} lanes)"));
+                    }
+                    let base_r = self.materialize_val(base, &LlvmType::Ptr)?;
+                    let mut cur_addrs = vec![base_r; vec_n as usize];
+                    let (bsz, bal) = type_size_align(base_ty, self.structs, self.ptr_size, 0)?;
+                    let base_stride = align_up(bsz, bal) as i64;
+
+                    let apply_step = |em: &mut Self,
+                                      addrs: &mut Vec<u16>,
+                                      ity: &LlvmType,
+                                      ival: &Val,
+                                      stride: i64|
+                     -> Result<(), String> {
+                        if let LlvmType::Vector(n, idx_elem) = ity {
+                            if *n != vec_n {
+                                return Err("mismatched vector GEP lane count".into());
+                            }
+                            let iw = idx_elem.int_width().ok_or_else(|| {
+                                format!("non-integer vector GEP index `{idx_elem:?}`")
+                            })?;
+                            let idx_lanes = em.materialize_agg_val(ival, ity)?;
+                            for (a, &iv_raw) in addrs.iter_mut().zip(idx_lanes.iter()) {
+                                let iv = em.sext_width(iv_raw, iw)?;
+                                let scaled = if stride == 1 {
+                                    iv
+                                } else {
+                                    let sc = em.emit_const(stride)?;
+                                    let prod = em.alloc_reg()?;
+                                    em.emit(IrOp::Mul, prod, iv, sc, 0);
+                                    prod
+                                };
+                                let next = em.alloc_reg()?;
+                                em.emit(IrOp::Add, next, *a, scaled, 0);
+                                *a = next;
+                            }
+                        } else if !matches!(ival, Val::Int(0)) {
+                            for a in addrs.iter_mut() {
+                                *a = em.add_scaled_index(*a, ity, ival, stride)?;
+                            }
+                        }
+                        Ok(())
+                    };
+
+                    apply_step(self, &mut cur_addrs, &indices[0].0, &indices[0].1, base_stride)?;
+
+                    let mut cur_ty = base_ty.clone();
+                    for (ity, ival) in &indices[1..] {
+                        let resolved = resolve_type(&cur_ty, self.structs, 0)?.clone();
+                        match resolved {
+                            LlvmType::Struct { packed, fields } => {
+                                let field_idx = match ival {
+                                    Val::Int(n) if *n >= 0 => *n as usize,
+                                    _ => return Err("non-constant struct GEP index".into()),
+                                };
+                                let (foff, fty) = struct_field_offset_and_type(
+                                    packed,
+                                    &fields,
+                                    field_idx,
+                                    self.structs,
+                                    self.ptr_size,
+                                )?;
+                                if foff != 0 {
+                                    let c = self.emit_const(foff as i64)?;
+                                    for a in &mut cur_addrs {
+                                        let next = self.alloc_reg()?;
+                                        self.emit(IrOp::Add, next, *a, c, 0);
+                                        *a = next;
+                                    }
                                 }
-                                return Ok(());
+                                cur_ty = fty;
+                            }
+                            LlvmType::Array(_, elem) => {
+                                let (esz, eal) =
+                                    type_size_align(&elem, self.structs, self.ptr_size, 0)?;
+                                let stride = align_up(esz, eal) as i64;
+                                apply_step(self, &mut cur_addrs, ity, ival, stride)?;
+                                cur_ty = *elem;
+                            }
+                            other => {
+                                return Err(format!(
+                                    "unsupported vector GEP indexing into `{other:?}`"
+                                ));
                             }
                         }
                     }
-                    return Err(format!(
-                        "unsupported vector GEP (> {MAX_VEC_LANES} lanes or multi-index)"
-                    ));
+
+                    let d_lanes = self
+                        .ssa_agg_vregs
+                        .get(dst)
+                        .cloned()
+                        .ok_or_else(|| format!("missing vector vregs for GEP %{dst}"))?;
+                    for (&dl, &a) in d_lanes.iter().zip(cur_addrs.iter()) {
+                        self.emit(IrOp::Copy, dl, a, 0, 0);
+                    }
+                    return Ok(());
                 }
                 let d = self
                     .ssa_vreg
@@ -8986,7 +9242,7 @@ impl<'a> FnEmitter<'a> {
                     return Ok(());
                 }
 
-                let (bsz, bal) = type_size_align(base_ty, self.structs, 0)?;
+                let (bsz, bal) = type_size_align(base_ty, self.structs, self.ptr_size, 0)?;
                 let base_stride = align_up(bsz, bal) as i64;
                 cur_addr =
                     self.add_scaled_index(cur_addr, &indices[0].0, &indices[0].1, base_stride)?;
@@ -9005,6 +9261,7 @@ impl<'a> FnEmitter<'a> {
                                 &fields,
                                 field_idx,
                                 self.structs,
+                                self.ptr_size,
                             )?;
                             if foff != 0 {
                                 let c = self.emit_const(foff as i64)?;
@@ -9015,7 +9272,8 @@ impl<'a> FnEmitter<'a> {
                             cur_ty = fty;
                         }
                         LlvmType::Array(_, elem) => {
-                            let (esz, eal) = type_size_align(&elem, self.structs, 0)?;
+                            let (esz, eal) =
+                                type_size_align(&elem, self.structs, self.ptr_size, 0)?;
                             let stride = align_up(esz, eal) as i64;
                             cur_addr = self.add_scaled_index(cur_addr, ity, ival, stride)?;
                             cur_ty = *elem;
@@ -9041,7 +9299,7 @@ impl<'a> FnEmitter<'a> {
                     let addr = self.materialize_val(ptr, &LlvmType::Ptr)?;
                     return self.emit_scalar_load(d, addr, ty);
                 }
-                if let Ok(lane_offs) = agg_lane_byte_offsets(ty, self.structs) {
+                if let Ok(lane_offs) = agg_lane_byte_offsets(ty, self.structs, self.ptr_size) {
                     let d_lanes = self.ssa_agg_vregs[dst].clone();
                     if let Val::Local(p) = ptr {
                         if let Some((root, base_off)) = self.sroa.ptr_map.get(p).cloned() {
@@ -9125,7 +9383,7 @@ impl<'a> FnEmitter<'a> {
                     }
                     return Ok(());
                 }
-                if let Ok(lane_offs) = agg_lane_byte_offsets(ty, self.structs) {
+                if let Ok(lane_offs) = agg_lane_byte_offsets(ty, self.structs, self.ptr_size) {
                     let v_lanes = self.materialize_agg_val(val, ty)?;
                     if let Val::Local(p) = ptr {
                         if let Some((root, base_off)) = self.sroa.ptr_map.get(p).cloned() {
@@ -9487,23 +9745,25 @@ impl<'a> FnEmitter<'a> {
             self.emit(IrOp::CmpEq, s_zero, s, zero, 0);
 
             if callee.starts_with("llvm.fshl.") {
+                let a_m = self.zext_width(a, w)?;
                 let hi = self.alloc_reg()?;
-                self.emit(IrOp::Shl, hi, a, s, 0);
+                self.emit(IrOp::Shl, hi, a_m, s, 0);
                 let lo = self.alloc_reg()?;
                 self.emit_lshr(lo, b, inv_s, w)?;
                 let comb = self.alloc_reg()?;
                 self.emit(IrOp::BitOr, comb, hi, lo, 0);
                 let comb_m = self.zext_width(comb, w)?;
-                return self.emit_select_bits(d, s_zero, a, comb_m);
+                return self.emit_select_bits(d, s_zero, a_m, comb_m);
             } else {
+                let b_m = self.zext_width(b, w)?;
                 let lo = self.alloc_reg()?;
-                self.emit_lshr(lo, b, s, w)?;
+                self.emit_lshr(lo, b_m, s, w)?;
                 let hi = self.alloc_reg()?;
                 self.emit(IrOp::Shl, hi, a, inv_s, 0);
                 let comb = self.alloc_reg()?;
                 self.emit(IrOp::BitOr, comb, hi, lo, 0);
                 let comb_m = self.zext_width(comb, w)?;
-                return self.emit_select_bits(d, s_zero, b, comb_m);
+                return self.emit_select_bits(d, s_zero, b_m, comb_m);
             }
         }
 
@@ -9937,6 +10197,7 @@ impl<'a> FnEmitter<'a> {
 fn lower_single_function(
     orig: &ParsedFunc,
     structs: &HashMap<String, LlvmType>,
+    ptr_size: u64,
     all_funcs: &HashMap<String, ParsedFunc>,
     func_linkages: &HashMap<String, SymbolLinkage>,
 ) -> Result<LoweredFuncDraft, String> {
@@ -9993,7 +10254,7 @@ fn lower_single_function(
         ssa_vreg.insert(pname.clone(), r);
     }
 
-    let sroa = analyze_sroa(&func, structs, &mut next_reg)?;
+    let sroa = analyze_sroa(&func, structs, ptr_size, &mut next_reg)?;
 
     for b in &func.blocks {
         for inst in &b.insts {
@@ -10146,6 +10407,7 @@ fn lower_single_function(
 
     let mut em = FnEmitter {
         structs,
+        ptr_size,
         func_linkages,
         insts: Vec::with_capacity(func.blocks.iter().map(|b| b.insts.len() * 2).sum()),
         call_sites: Vec::new(),
@@ -12956,5 +13218,269 @@ entry:
         assert_eq!(par_report.imported_fns, seq_report.imported_fns);
         assert_eq!(par_report, seq_report);
         assert_eq!(par_mod, seq_mod);
+    }
+
+    #[test]
+    fn wave8_data_relocs_fn_pointer_table_and_itanium_vtable() {
+        let ll = r#"
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+
+%struct.CliCmd = type { ptr, ptr, i32 }
+
+@.str.help = private unnamed_addr constant [5 x i8] c"help\00", align 1
+@.str.status = private unnamed_addr constant [16 x i8] c"cmd_status_long\00", align 1
+
+; C function-pointer dispatch table with direct ptr, GEP+addend, and null
+@cli_table = dso_local constant [2 x %struct.CliCmd] [
+  %struct.CliCmd { ptr @.str.help, ptr @cmd_help, i32 1 },
+  %struct.CliCmd { ptr getelementptr inbounds ([16 x i8], ptr @.str.status, i64 0, i64 4), ptr null, i32 2 }
+], align 8
+
+; C++ Itanium vtable (`@_ZTV3Foo`) with null offset-to-top, RTTI ptr, and virtual method ptrs
+@_ZTV3Foo = dso_local unnamed_addr constant { [4 x ptr] } {
+  [4 x ptr] [ptr null, ptr @_ZTI3Foo, ptr @_ZN3Foo3barEv, ptr @_ZN3Foo3bazEv]
+}, align 8
+
+; Complex MSVC RVA expression must still be safely skipped (not a simple ADDR64 reloc)
+@msvc_rva_skip = internal constant i32 trunc (i64 sub (i64 ptrtoint (ptr @cmd_help to i64), i64 ptrtoint (ptr @__ImageBase to i64)) to i32), align 4
+
+define dso_local i64 @cmd_help(i64 %x) {
+entry:
+  %r = add i64 %x, 10
+  ret i64 %r
+}
+
+define dso_local i64 @_ZN3Foo3barEv(ptr %this) {
+entry:
+  ret i64 42
+}
+
+define dso_local i64 @_ZN3Foo3bazEv(ptr %this) {
+entry:
+  ret i64 99
+}
+
+define dso_local ptr @get_vtable() {
+entry:
+  ret ptr @_ZTV3Foo
+}
+"#;
+        let (module, report) =
+            parse_llvm_ir_with_report(ll).expect("parse wave8_data_relocs");
+        assert_eq!(report.skipped_fns, 0, "skip_reasons: {:?}", report.skip_reasons);
+        assert_eq!(report.imported_fns, 4);
+
+        let find_ds = |name: &str| module.data_symbols.iter().find(|d| d.name == name);
+
+        // MSVC RVA must be skipped cleanly.
+        assert!(find_ds("msvc_rva_skip").is_none());
+
+        // C function-pointer table: each %struct.CliCmd is { ptr (8), ptr (8), i32 (4), pad (4) } = 24 bytes.
+        let cli = find_ds("cli_table").expect("cli_table DataSymbol");
+        assert_eq!(cli.bytes.len(), 48);
+        assert_eq!(
+            cli.relocs,
+            vec![
+                DataReloc {
+                    offset: 0,
+                    symbol: ".str.help".into(),
+                    addend: 0,
+                },
+                DataReloc {
+                    offset: 8,
+                    symbol: "cmd_help".into(),
+                    addend: 0,
+                },
+                DataReloc {
+                    offset: 24,
+                    symbol: ".str.status".into(),
+                    addend: 4,
+                },
+            ]
+        );
+        // Verify integer fields in bytes (1 at offset 16, 2 at offset 40) and 8-byte zero placeholders.
+        assert_eq!(&cli.bytes[0..16], &[0u8; 16]);
+        assert_eq!(u32::from_le_bytes(cli.bytes[16..20].try_into().unwrap()), 1);
+        assert_eq!(&cli.bytes[24..40], &[0u8; 16]);
+        assert_eq!(u32::from_le_bytes(cli.bytes[40..44].try_into().unwrap()), 2);
+
+        // Internal strings referenced via DataReloc must be transitively emitted!
+        let s_help = find_ds(".str.help").expect(".str.help transitive DataSymbol");
+        assert_eq!(s_help.bytes, b"help\0");
+        let s_status = find_ds(".str.status").expect(".str.status transitive DataSymbol");
+        assert_eq!(s_status.bytes, b"cmd_status_long\0");
+
+        // C++ Itanium vtable: 4 pointers * 8 bytes = 32 bytes, 3 non-null relocs.
+        let vtbl = find_ds("_ZTV3Foo").expect("_ZTV3Foo DataSymbol");
+        assert_eq!(vtbl.bytes.len(), 32);
+        assert_eq!(vtbl.bytes, vec![0u8; 32]);
+        assert_eq!(
+            vtbl.relocs,
+            vec![
+                DataReloc {
+                    offset: 8,
+                    symbol: "_ZTI3Foo".into(),
+                    addend: 0,
+                },
+                DataReloc {
+                    offset: 16,
+                    symbol: "_ZN3Foo3barEv".into(),
+                    addend: 0,
+                },
+                DataReloc {
+                    offset: 24,
+                    symbol: "_ZN3Foo3bazEv".into(),
+                    addend: 0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn wave8_wide_simd_shufflevector_freeze_and_arm32_layout() {
+        // 1. Wide SIMD (<8 x f32>, <8 x i32>, <32 x i8>), shufflevector, insertelement/extractelement
+        //    (const + dynamic), multi-index vector GEP, freeze, float<->int casts, bit intrinsics.
+        let simd_ll = r#"
+declare i16 @llvm.bswap.i16(i16)
+declare i8 @llvm.cttz.i8(i8, i1)
+declare i8 @llvm.ctlz.i8(i8, i1)
+declare i8 @llvm.ctpop.i8(i8)
+declare i16 @llvm.fshl.i16(i16, i16, i16)
+declare i16 @llvm.fshr.i16(i16, i16, i16)
+declare i16 @llvm.bitreverse.i16(i16)
+
+define dso_local i64 @simd_and_bits(i64 %a, i64 %idx, ptr %arr) {
+entry:
+  %fa = sitofp i64 %a to float
+  %v0 = insertelement <8 x float> poison, float %fa, i32 0
+  %splat = shufflevector <8 x float> %v0, <8 x float> poison, <8 x i32> zeroinitializer
+  %v1 = insertelement <8 x float> %splat, float 3.0, i64 %idx
+  %rev = shufflevector <8 x float> %v1, <8 x float> %splat, <8 x i32> <i32 7, i32 6, i32 5, i32 4, i32 3, i32 2, i32 1, i32 0>
+  %picked = extractelement <8 x float> %rev, i64 %idx
+  %frz = freeze float %picked
+  %iv = fptosi float %frz to i32
+  %z32 = zext i32 %iv to i64
+
+  ; Vector GEP with scalar base + multi-index vector offsets
+  %ptrs = getelementptr inbounds [16 x i32], ptr %arr, i64 0, <8 x i64> <i64 0, i64 1, i64 2, i64 3, i64 4, i64 5, i64 6, i64 7>
+  %p3 = extractelement <8 x ptr> %ptrs, i32 3
+  %loaded = load i32, ptr %p3, align 4
+  %ld64 = sext i32 %loaded to i64
+
+  ; Wide <32 x i8> splat + shuffle with poison lane
+  %b0 = insertelement <32 x i8> poison, i8 7, i32 0
+  %bsplat = shufflevector <32 x i8> %b0, <32 x i8> poison, <32 x i32> zeroinitializer
+  %bshuf = shufflevector <32 x i8> %bsplat, <32 x i8> poison, <4 x i32> <i32 0, i32 31, i32 poison, i32 15>
+  %be = extractelement <4 x i8> %bshuf, i32 1
+  %be64 = zext i8 %be to i64
+
+  ; Embedded C99/C11 bit intrinsics across i8/i16
+  %x8 = trunc i64 %a to i8
+  %x16 = trunc i64 %a to i16
+  %tz = call i8 @llvm.cttz.i8(i8 %x8, i1 false)
+  %lz = call i8 @llvm.ctlz.i8(i8 %x8, i1 false)
+  %pop = call i8 @llvm.ctpop.i8(i8 %x8)
+  %bs = call i16 @llvm.bswap.i16(i16 %x16)
+  %br = call i16 @llvm.bitreverse.i16(i16 %x16)
+  %fl = call i16 @llvm.fshl.i16(i16 %x16, i16 %x16, i16 4)
+  %fr = call i16 @llvm.fshr.i16(i16 %x16, i16 %x16, i16 4)
+  %u1 = zext i8 %tz to i64
+  %u2 = zext i8 %lz to i64
+  %u3 = zext i8 %pop to i64
+  %u4 = zext i16 %bs to i64
+  %u5 = zext i16 %br to i64
+  %u6 = zext i16 %fl to i64
+  %u7 = zext i16 %fr to i64
+
+  %s0 = add i64 %z32, %ld64
+  %s1 = add i64 %s0, %be64
+  %s2 = add i64 %s1, %u1
+  %s3 = add i64 %s2, %u2
+  %s4 = add i64 %s3, %u3
+  %s5 = add i64 %s4, %u4
+  %s6 = add i64 %s5, %u5
+  %s7 = add i64 %s6, %u6
+  %s8 = add i64 %s7, %u7
+  ret i64 %s8
+}
+"#;
+        let (simd_mod, simd_rep) =
+            parse_llvm_ir_with_report(simd_ll).expect("parse wide simd + bit intrinsics");
+        assert_eq!(simd_rep.skipped_fns, 0, "skip_reasons: {:?}", simd_rep.skip_reasons);
+        assert_eq!(simd_mod.funcs.len(), 1);
+
+        // 2. Embedded ARM32 (`thumbv7em-none-eabihf` + `p:32:32`) pointer layout (4 bytes per ptr).
+        let arm32_ll = r#"
+target datalayout = "e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64"
+target triple = "thumbv7em-none-eabihf"
+
+%struct.Driver = type { ptr, i32 }
+
+@arm_drivers = dso_local constant [2 x %struct.Driver] [
+  %struct.Driver { ptr @drv_init, i32 100 },
+  %struct.Driver { ptr @drv_poll, i32 200 }
+], align 4
+
+define dso_local i32 @drv_init() {
+entry:
+  ret i32 1
+}
+
+define dso_local i32 @drv_poll() {
+entry:
+  ret i32 2
+}
+
+define dso_local ptr @load_driver_fn(ptr %slot) {
+entry:
+  %p = load ptr, ptr %slot, align 4
+  ret ptr %p
+}
+"#;
+        let (arm_mod, arm_rep) =
+            parse_llvm_ir_with_report(arm32_ll).expect("parse arm32 thumbv7em module");
+        assert_eq!(arm_rep.skipped_fns, 0, "skip_reasons: {:?}", arm_rep.skip_reasons);
+        assert_eq!(arm_mod.funcs.len(), 3);
+
+        // Each %struct.Driver is { ptr (4), i32 (4) } = 8 bytes -> 2 elements = 16 bytes!
+        let drv = arm_mod
+            .data_symbols
+            .iter()
+            .find(|d| d.name == "arm_drivers")
+            .expect("arm_drivers DataSymbol");
+        assert_eq!(drv.bytes.len(), 16);
+        assert_eq!(drv.align, 4);
+        assert_eq!(
+            drv.relocs,
+            vec![
+                DataReloc {
+                    offset: 0,
+                    symbol: "drv_init".into(),
+                    addend: 0,
+                },
+                DataReloc {
+                    offset: 8,
+                    symbol: "drv_poll".into(),
+                    addend: 0,
+                },
+            ]
+        );
+        assert_eq!(u32::from_le_bytes(drv.bytes[4..8].try_into().unwrap()), 100);
+        assert_eq!(u32::from_le_bytes(drv.bytes[12..16].try_into().unwrap()), 200);
+
+        // Verify `load_driver_fn` uses 32-bit `IrOp::Load32` for 4-byte ARM pointers.
+        let load_fn_idx = arm_mod
+            .func_names
+            .iter()
+            .position(|n| n == "load_driver_fn")
+            .unwrap();
+        let hdr = arm_mod.funcs[load_fn_idx];
+        let fn_insts =
+            &arm_mod.insts[hdr.inst_offset as usize..(hdr.inst_offset + hdr.inst_count) as usize];
+        assert!(
+            fn_insts.iter().any(|i| i.op == IrOp::Load32 as u16),
+            "expected Load32 for 32-bit ARM ptr load, got: {fn_insts:?}"
+        );
     }
 }

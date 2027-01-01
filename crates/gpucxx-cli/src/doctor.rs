@@ -3,7 +3,8 @@ use std::path::Path;
 use std::process::Command;
 
 use gpucxx_codegen::{
-    codegen_module_cpu, optimize_ir_module, write_coff_x64, write_elf64_x86_64,
+    codegen_module_cpu, optimize_ir_module, write_coff_x64, write_elf32_arm_thumb2,
+    write_elf64_x86_64,
 };
 use gpucxx_cuda::GpuCompilerContext;
 use gpucxx_frontend::Parser;
@@ -196,16 +197,39 @@ pub fn run_doctor() -> Result<(), String> {
         elf.len()
     );
 
+    // Check ELF32 ARM Thumb-2 emission & header (\x7fELF, class=1 [32-bit], e_machine=0x28 [EM_ARM])
+    let cpu_arm = codegen_module_cpu(&module, TargetAbi::ArmThumb2M)?;
+    let elf32 = write_elf32_arm_thumb2(&cpu_arm);
+    if elf32.len() < 52
+        || &elf32[0..4] != b"\x7fELF"
+        || elf32[4] != 1
+        || elf32[18] != 0x28
+        || elf32[19] != 0x00
+    {
+        return Err(format!(
+            "ELF32 ARM Thumb-2 header self-test failed (len={}, magic={:02x?})",
+            elf32.len(),
+            &elf32[..elf32.len().min(4)]
+        ));
+    }
+    println!(
+        "[selftest] ELF32 ARM Thumb-2 emit : PASS ({} B, magic=\\x7fELF32 EM_ARM)",
+        elf32.len()
+    );
+
     // Check GPU vs CPU codegen bit-exact parity if GPU is present
     let exec_cg = if let Some(ctx) = gpu_ctx.as_ref() {
         let gpu_win64 = ctx.codegen_module_gpu(&module, TargetAbi::Win64)?;
         verify_codegen_parity(&gpu_win64, &cpu_win64)?;
         let gpu_sysv = ctx.codegen_module_gpu(&module, TargetAbi::SysV)?;
         verify_codegen_parity(&gpu_sysv, &cpu_sysv)?;
+        let gpu_arm = ctx.codegen_module_gpu(&module, TargetAbi::ArmThumb2M)?;
+        verify_codegen_parity(&gpu_arm, &cpu_arm)?;
         println!(
-            "[selftest] Codegen GPU==CPU      : PASS (Win64 {} B & SysV {} B bit-exact)",
+            "[selftest] Codegen GPU==CPU      : PASS (Win64 {} B, SysV {} B, Thumb-2 {} B bit-exact)",
             gpu_win64.code.len(),
-            gpu_sysv.code.len()
+            gpu_sysv.code.len(),
+            gpu_arm.code.len()
         );
         gpu_win64
     } else {

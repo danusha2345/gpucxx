@@ -318,6 +318,7 @@ pub struct GpuCompilerContext {
     k_compact_code_copy: Option<CuFunction>,
     k_ir_x86: CuFunction,
     k_ir_x86_small: CuFunction,
+    k_ir_thumb2: Option<CuFunction>,
     pub device_index: i32,
     pub device_name: String,
 }
@@ -499,6 +500,7 @@ impl GpuCompilerContext {
                 k_compact_code_copy: get_fn("k_compact_code_copy").ok(),
                 k_ir_x86,
                 k_ir_x86_small,
+                k_ir_thumb2: get_fn("k_ir_to_thumb2").ok(),
                 api,
                 ctx,
                 module,
@@ -969,8 +971,10 @@ impl GpuCompilerContext {
             max_reg_count = max_reg_count.max(f.reg_count);
         }
         let max_insts = max_insts_u32.max(1) as usize;
-        let stride = ((max_insts * 48 + 128 + 15) & !15) as u32;
-        let mut use_small_kernel = max_reg_count <= 64 && stride <= u16::MAX as u32;
+        let is_thumb2 = abi == TargetAbi::ArmThumb2M;
+        let per_inst_bytes = if is_thumb2 { 64 } else { 48 };
+        let stride = ((max_insts * per_inst_bytes + 128 + 15) & !15) as u32;
+        let mut use_small_kernel = !is_thumb2 && max_reg_count <= 64 && stride <= u16::MAX as u32;
 
         // LPT (Longest-Processing-Time-First) scheduling for >= 16 heterogeneous functions
         let (lpt_perm, sorted_funcs_opt, remapped_insts_opt) = if nf >= 16 && min_insts < max_insts_u32 {
@@ -1117,7 +1121,11 @@ impl GpuCompilerContext {
             let mut stride_u32 = stride;
             let block_dim = 64u32;
             let blocks = nf_u32.div_ceil(block_dim);
-            let kernel = if use_small_kernel {
+            let kernel = if is_thumb2 {
+                self.k_ir_thumb2.ok_or_else(|| {
+                    "kernel k_ir_to_thumb2 not found in loaded CUDA module".to_string()
+                })?
+            } else if use_small_kernel {
                 self.k_ir_x86_small
             } else {
                 self.k_ir_x86
@@ -1147,7 +1155,9 @@ impl GpuCompilerContext {
                 core::ptr::null_mut(),
             );
             if rc != 0 {
-                let kname = if use_small_kernel {
+                let kname = if is_thumb2 {
+                    "k_ir_to_thumb2"
+                } else if use_small_kernel {
                     "k_ir_to_x86_64_small"
                 } else {
                     "k_ir_to_x86_64"
@@ -2785,6 +2795,7 @@ mod tests {
             bytes: b"gpu\0".to_vec(),
             writable: false,
             linkage: gpucxx_ir::SymbolLinkage::Internal,
+            relocs: Vec::new(),
         });
 
         let f0 = vec![
@@ -3477,6 +3488,151 @@ constexpr long long f_ops(int64_t a, int64_t b) {
         if !ctx.stream.is_null() {
             assert!(pool.host_in.cap > 0);
             assert!(pool.host_out.cap > 0);
+        }
+    }
+
+    #[test]
+    fn gpu_thumb2_codegen_matches_cpu_bit_exact() {
+        let Some(ctx) = try_open_ctx() else {
+            return;
+        };
+
+        let mut m = IrModule::default();
+        m.extern_symbols.push("arm_ext_fn".into());
+        m.extern_symbols.push("arm_ro_val".into());
+
+        // 0: fib_iter(n)
+        let f_fib = vec![
+            IrInst::new(IrOp::Param, 0, 0, 0, 0),
+            IrInst::new(IrOp::ConstI64, 1, 0, 0, 0),
+            IrInst::new(IrOp::ConstI64, 2, 0, 0, 1),
+            IrInst::new(IrOp::ConstI64, 3, 0, 0, 0),
+            IrInst::new(IrOp::ConstI64, 4, 0, 0, 1),
+            IrInst::new(IrOp::Label, 0, 0, 0, 0),
+            IrInst::new(IrOp::CmpLt, 5, 3, 0, 0),
+            IrInst::new(IrOp::BrIfZero, 0, 5, 0, 1),
+            IrInst::new(IrOp::Add, 6, 1, 2, 0),
+            IrInst::new(IrOp::Copy, 1, 2, 0, 0),
+            IrInst::new(IrOp::Copy, 2, 6, 0, 0),
+            IrInst::new(IrOp::Add, 3, 3, 4, 0),
+            IrInst::new(IrOp::Jmp, 0, 0, 0, 0),
+            IrInst::new(IrOp::Label, 0, 0, 0, 1),
+            IrInst::new(IrOp::Ret, 0, 1, 0, 0),
+        ];
+
+        // 1: fib_rec(n) (self-recursive bl rel24 -> displacement is identical on CPU & GPU!)
+        let f_rec = vec![
+            IrInst::new(IrOp::Param, 0, 0, 0, 0),
+            IrInst::new(IrOp::ConstI64, 1, 0, 0, 1),
+            IrInst::new(IrOp::CmpLe, 2, 0, 1, 0),
+            IrInst::new(IrOp::BrIfZero, 0, 2, 0, 0),
+            IrInst::new(IrOp::Ret, 0, 0, 0, 0),
+            IrInst::new(IrOp::Label, 0, 0, 0, 0),
+            IrInst::new(IrOp::Sub, 3, 0, 1, 0),
+            IrInst::new(IrOp::Arg, 0, 3, 0, 0),
+            IrInst::new(IrOp::Call, 4, 0, 0, 1),
+            IrInst::new(IrOp::ConstI64, 5, 0, 0, 2),
+            IrInst::new(IrOp::Sub, 6, 0, 5, 0),
+            IrInst::new(IrOp::Arg, 0, 6, 0, 0),
+            IrInst::new(IrOp::Call, 7, 0, 0, 1),
+            IrInst::new(IrOp::Add, 8, 4, 7, 0),
+            IrInst::new(IrOp::Ret, 0, 8, 0, 0),
+        ];
+
+        // 2: mcu_full(x, ptr, fp_bits, cb) -> exercises Div, Rem, BitAnd/Or/Xor, Shl/Shr, Neg,
+        //    Load/Store, StackAddr, GlobalAddr, CallExtern, CallIndirect, AtomicRmw, AtomicCmpXchg,
+        //    Fence, VFP FAdd/FSub/FMul/FDiv/I64ToF64/F64ToI64/FCmpLt64/FSqrt64
+        let cas_imm = 4i64 | (1i64 << 8) | (5i64 << 16);
+        let f_full = vec![
+            IrInst::new(IrOp::Param, 0, 0, 0, 0),
+            IrInst::new(IrOp::Param, 1, 0, 0, 1),
+            IrInst::new(IrOp::Param, 2, 0, 0, 2),
+            IrInst::new(IrOp::Param, 3, 0, 0, 3),
+            IrInst::new(IrOp::ConstI64, 4, 0, 0, 0x1234_5678),
+            IrInst::new(IrOp::ConstI64, 5, 0, 0, 7),
+            IrInst::new(IrOp::Div, 6, 0, 5, 0),
+            IrInst::new(IrOp::Rem, 7, 0, 5, 0),
+            IrInst::new(IrOp::BitAnd, 8, 6, 7, 0),
+            IrInst::new(IrOp::BitOr, 8, 8, 4, 0),
+            IrInst::new(IrOp::BitXor, 8, 8, 5, 0),
+            IrInst::new(IrOp::Shl, 8, 8, 5, 0),
+            IrInst::new(IrOp::Shr, 8, 8, 5, 0),
+            IrInst::new(IrOp::Neg, 8, 8, 0, 0),
+            IrInst::new(IrOp::StackAddr, 9, 16, 0, 0),
+            IrInst::new(IrOp::Store32, 0, 9, 8, 0),
+            IrInst::new(IrOp::Load32, 10, 9, 0, 0),
+            IrInst::new(IrOp::GlobalAddr, 11, 0, 0, 1),
+            IrInst::new(IrOp::Arg, 0, 11, 0, 0),
+            IrInst::new(IrOp::CallExtern, 12, 0, 0, 0),
+            IrInst::new(IrOp::Arg, 0, 12, 0, 0),
+            IrInst::new(IrOp::CallIndirect, 13, 3, 0, 0),
+            IrInst::new(IrOp::AtomicRmw, 14, 1, 5, 4),
+            IrInst::new(IrOp::AtomicCmpXchg, 15, 1, 14, cas_imm),
+            IrInst::new(IrOp::Fence, 0, 0, 0, 0),
+            IrInst::new(IrOp::I64ToF64, 16, 0, 0, 0),
+            IrInst::new(IrOp::FAdd64, 17, 16, 2, 0),
+            IrInst::new(IrOp::FSub64, 17, 17, 2, 0),
+            IrInst::new(IrOp::FMul64, 17, 17, 2, 0),
+            IrInst::new(IrOp::FDiv64, 17, 17, 2, 0),
+            IrInst::new(IrOp::FSqrt64, 17, 17, 0, 0),
+            IrInst::new(IrOp::FCmpLt64, 18, 17, 2, 0),
+            IrInst::new(IrOp::F64ToI64, 19, 17, 0, 0),
+            IrInst::new(IrOp::Add, 20, 10, 13, 0),
+            IrInst::new(IrOp::Add, 20, 20, 15, 0),
+            IrInst::new(IrOp::Add, 20, 20, 18, 0),
+            IrInst::new(IrOp::Add, 20, 20, 19, 0),
+            IrInst::new(IrOp::Ret, 0, 20, 0, 0),
+        ];
+
+        let mut add_fn = |name: &str, pc: u32, rc: u32, body: Vec<IrInst>| {
+            let off = m.insts.len() as u32;
+            let cnt = body.len() as u32;
+            m.func_names.push(name.into());
+            m.funcs.push(IrFuncHeader {
+                inst_offset: off,
+                inst_count: cnt,
+                reg_count: rc,
+                param_count: pc,
+            });
+            m.insts.extend(body);
+        };
+        add_fn("fib_iter", 1, 7, f_fib);
+        add_fn("fib_rec", 1, 9, f_rec);
+        add_fn("mcu_full", 4, 21, f_full);
+
+        let cpu_res = gpucxx_codegen::codegen_module_cpu(&m, TargetAbi::ArmThumb2M)
+            .expect("CPU Thumb-2 codegen failed");
+        let gpu_res = ctx
+            .codegen_module_gpu(&m, TargetAbi::ArmThumb2M)
+            .expect("GPU Thumb-2 codegen failed");
+
+        assert_eq!(gpu_res.metas.len(), cpu_res.metas.len());
+        for i in 0..cpu_res.metas.len() {
+            let cm = cpu_res.metas[i];
+            let gm = gpu_res.metas[i];
+            assert_eq!(gm.status, 0, "GPU Thumb-2 func {} failed with status {}", m.func_names[i], gm.status);
+            assert_eq!(
+                gm.code_len, cm.code_len,
+                "Thumb-2 code_len mismatch for {}",
+                m.func_names[i]
+            );
+            let cbytes = &cpu_res.code[cm.code_offset as usize..(cm.code_offset + cm.code_len) as usize];
+            let gbytes = &gpu_res.code[gm.code_offset as usize..(gm.code_offset + gm.code_len) as usize];
+            assert_eq!(
+                gbytes, cbytes,
+                "GPU vs CPU Thumb-2 machine code mismatch for {}",
+                m.func_names[i]
+            );
+        }
+
+        // Verify relocations match (function-relative offset, symbol_idx, kind)
+        assert_eq!(gpu_res.relocs.len(), cpu_res.relocs.len());
+        let cm2 = cpu_res.metas[2];
+        let gm2 = gpu_res.metas[2];
+        for (gr, cr) in gpu_res.relocs.iter().zip(cpu_res.relocs.iter()) {
+            assert_eq!(gr.code_offset - gm2.code_offset, cr.code_offset - cm2.code_offset);
+            assert_eq!(gr.symbol_idx, cr.symbol_idx);
+            assert_eq!(gr.kind, cr.kind);
         }
     }
 }

@@ -1703,21 +1703,31 @@ pub fn emit_function_x86_64(
 }
 
 /// Compile every function in an `IrModule` on the CPU oracle and resolve all
-/// intra-module `call rel32` fixups.
+/// intra-module `call` fixups (x86-64 `call rel32` or ARM Thumb-2 `bl rel24`).
 pub fn codegen_module_cpu(module: &IrModule, abi: TargetAbi) -> Result<CodegenResult, String> {
     let mut code = Vec::with_capacity(module.insts.len() * 24 + module.funcs.len() * 64);
     let mut metas = Vec::with_capacity(module.funcs.len());
     let mut all_relocs: Vec<CallReloc> = Vec::new();
     let mut all_code_relocs: Vec<CodeReloc> = Vec::new();
 
-    for f in &module.funcs {
-        // Align each function to 16 bytes
-        while (code.len() & 15) != 0 {
-            code.push(0xCC);
+    for (func_idx, f) in module.funcs.iter().enumerate() {
+        if abi == TargetAbi::ArmThumb2M {
+            while (code.len() & 3) != 0 {
+                code.push(0x00);
+            }
+        } else {
+            // Align each x86-64 function to 16 bytes
+            while (code.len() & 15) != 0 {
+                code.push(0xCC);
+            }
         }
         let start = code.len() as u32;
         let slice = &module.insts[f.inst_offset as usize..(f.inst_offset + f.inst_count) as usize];
-        let (bytes, relocs, code_relocs) = emit_function_x86_64_full(f, slice, abi)?;
+        let (bytes, relocs, code_relocs) = if abi == TargetAbi::ArmThumb2M {
+            codegen_func_thumb2(slice, f.reg_count, f.param_count, func_idx)?
+        } else {
+            emit_function_x86_64_full(f, slice, abi)?
+        };
         let len = bytes.len() as u32;
         code.extend_from_slice(&bytes);
         metas.push(CodegenFuncMeta {
@@ -1749,7 +1759,13 @@ pub fn codegen_module_cpu(module: &IrModule, abi: TargetAbi) -> Result<CodegenRe
         let target_off = metas[target_idx].code_offset as i64;
         let patch_pos = r.patch_offset as usize;
         let rel = (target_off - (patch_pos as i64 + 4)) as i32;
-        code[patch_pos..patch_pos + 4].copy_from_slice(&rel.to_le_bytes());
+        if abi == TargetAbi::ArmThumb2M {
+            let (hw1, hw2) = encode_thumb2_bl(rel);
+            code[patch_pos..patch_pos + 2].copy_from_slice(&hw1.to_le_bytes());
+            code[patch_pos + 2..patch_pos + 4].copy_from_slice(&hw2.to_le_bytes());
+        } else {
+            code[patch_pos..patch_pos + 4].copy_from_slice(&rel.to_le_bytes());
+        }
     }
 
     Ok(CodegenResult {
@@ -1762,6 +1778,675 @@ pub fn codegen_module_cpu(module: &IrModule, abi: TargetAbi) -> Result<CodegenRe
         data_symbols: module.data_symbols.clone(),
         relocs: all_code_relocs,
     })
+}
+
+// ============================================================================
+// ARM Cortex-M4/M7/H7 Thumb-2 (`ARMv7E-M` + FPv4-SP) Machine-Code Emitter
+// Matches `k_ir_to_thumb2` in `cuda/gpucxx_kernels.cu` byte-for-byte.
+// ============================================================================
+
+#[inline]
+fn t2_emit_hw(out: &mut Vec<u8>, hw: u16) {
+    out.extend_from_slice(&hw.to_le_bytes());
+}
+
+#[inline]
+fn t2_emit_w(out: &mut Vec<u8>, hw1: u16, hw2: u16) {
+    out.extend_from_slice(&hw1.to_le_bytes());
+    out.extend_from_slice(&hw2.to_le_bytes());
+}
+
+#[inline]
+fn t2_movw(out: &mut Vec<u8>, rd: u8, imm16: u16) {
+    let imm4 = (imm16 >> 12) & 0xF;
+    let i = (imm16 >> 11) & 1;
+    let imm3 = (imm16 >> 8) & 7;
+    let imm8 = imm16 & 0xFF;
+    let hw1 = 0xF240u16 | (i << 10) | imm4;
+    let hw2 = (imm3 << 12) | (((rd as u16) & 0xF) << 8) | imm8;
+    t2_emit_w(out, hw1, hw2);
+}
+
+#[inline]
+fn t2_movt(out: &mut Vec<u8>, rd: u8, imm16: u16) {
+    let imm4 = (imm16 >> 12) & 0xF;
+    let i = (imm16 >> 11) & 1;
+    let imm3 = (imm16 >> 8) & 7;
+    let imm8 = imm16 & 0xFF;
+    let hw1 = 0xF2C0u16 | (i << 10) | imm4;
+    let hw2 = (imm3 << 12) | (((rd as u16) & 0xF) << 8) | imm8;
+    t2_emit_w(out, hw1, hw2);
+}
+
+#[inline]
+fn t2_mov_imm32(out: &mut Vec<u8>, rd: u8, val: u32) {
+    let lo = (val & 0xFFFF) as u16;
+    let hi = ((val >> 16) & 0xFFFF) as u16;
+    t2_movw(out, rd, lo);
+    if hi != 0 {
+        t2_movt(out, rd, hi);
+    }
+}
+
+#[inline]
+fn t2_add_imm(out: &mut Vec<u8>, rd: u8, rn: u8, imm: u32) {
+    if imm <= 4095 {
+        let i = ((imm >> 11) & 1) as u16;
+        let imm3 = ((imm >> 8) & 7) as u16;
+        let imm8 = (imm & 0xFF) as u16;
+        let hw1 = 0xF200u16 | (i << 10) | ((rn as u16) & 0xF);
+        let hw2 = (imm3 << 12) | (((rd as u16) & 0xF) << 8) | imm8;
+        t2_emit_w(out, hw1, hw2);
+    } else {
+        t2_mov_imm32(out, 12, imm);
+        // add.w rd, rn, r12
+        t2_emit_w(out, 0xEB00u16 | ((rn as u16) & 0xF), (((rd as u16) & 0xF) << 8) | 12);
+    }
+}
+
+#[inline]
+fn t2_sub_imm(out: &mut Vec<u8>, rd: u8, rn: u8, imm: u32) {
+    if imm <= 4095 {
+        let i = ((imm >> 11) & 1) as u16;
+        let imm3 = ((imm >> 8) & 7) as u16;
+        let imm8 = (imm & 0xFF) as u16;
+        let hw1 = 0xF2A0u16 | (i << 10) | ((rn as u16) & 0xF);
+        let hw2 = (imm3 << 12) | (((rd as u16) & 0xF) << 8) | imm8;
+        t2_emit_w(out, hw1, hw2);
+    } else {
+        t2_mov_imm32(out, 12, imm);
+        // sub.w rd, rn, r12
+        t2_emit_w(out, 0xEBA0u16 | ((rn as u16) & 0xF), (((rd as u16) & 0xF) << 8) | 12);
+    }
+}
+
+#[inline]
+fn t2_ldr_off(out: &mut Vec<u8>, rt: u8, rn: u8, off: u32) {
+    if off <= 4095 {
+        t2_emit_w(
+            out,
+            0xF8D0u16 | ((rn as u16) & 0xF),
+            (((rt as u16) & 0xF) << 12) | ((off as u16) & 0xFFF),
+        );
+    } else {
+        t2_mov_imm32(out, 12, off);
+        t2_emit_w(out, 0xEB00u16 | ((rn as u16) & 0xF), (12u16 << 8) | 12);
+        t2_emit_w(out, 0xF8DCu16, ((rt as u16) & 0xF) << 12);
+    }
+}
+
+#[inline]
+fn t2_str_off(out: &mut Vec<u8>, rt: u8, rn: u8, off: u32) {
+    if off <= 4095 {
+        t2_emit_w(
+            out,
+            0xF8C0u16 | ((rn as u16) & 0xF),
+            (((rt as u16) & 0xF) << 12) | ((off as u16) & 0xFFF),
+        );
+    } else {
+        t2_mov_imm32(out, 12, off);
+        t2_emit_w(out, 0xEB00u16 | ((rn as u16) & 0xF), (12u16 << 8) | 12);
+        t2_emit_w(out, 0xF8CCu16, ((rt as u16) & 0xF) << 12);
+    }
+}
+
+/// Encode 32-bit Thumb-2 unconditional branch `b.w rel24` (B T4).
+#[inline]
+pub fn encode_thumb2_b_w(offset: i32) -> (u16, u16) {
+    let u = offset as u32;
+    let s = (u >> 24) & 1;
+    let i1 = (u >> 23) & 1;
+    let i2 = (u >> 22) & 1;
+    let j1 = (!(i1 ^ s)) & 1;
+    let j2 = (!(i2 ^ s)) & 1;
+    let imm10 = (u >> 12) & 0x3FF;
+    let imm11 = (u >> 1) & 0x7FF;
+    let hw1 = (0xF000u32 | (s << 10) | imm10) as u16;
+    let hw2 = (0x9000u32 | (j1 << 13) | (j2 << 11) | imm11) as u16;
+    (hw1, hw2)
+}
+
+/// Encode 32-bit Thumb-2 branch-with-link `bl rel24` (BL T1).
+#[inline]
+pub fn encode_thumb2_bl(offset: i32) -> (u16, u16) {
+    let u = offset as u32;
+    let s = (u >> 24) & 1;
+    let i1 = (u >> 23) & 1;
+    let i2 = (u >> 22) & 1;
+    let j1 = (!(i1 ^ s)) & 1;
+    let j2 = (!(i2 ^ s)) & 1;
+    let imm10 = (u >> 12) & 0x3FF;
+    let imm11 = (u >> 1) & 0x7FF;
+    let hw1 = (0xF000u32 | (s << 10) | imm10) as u16;
+    let hw2 = (0xD000u32 | (j1 << 13) | (j2 << 11) | imm11) as u16;
+    (hw1, hw2)
+}
+
+/// Encode 32-bit Thumb-2 conditional branch `b<cond>.w rel20` (B T3).
+#[inline]
+pub fn encode_thumb2_bcond_w(cond: u8, offset: i32) -> (u16, u16) {
+    let u = offset as u32;
+    let s = (u >> 20) & 1;
+    let j2 = (u >> 19) & 1;
+    let j1 = (u >> 18) & 1;
+    let imm6 = (u >> 12) & 0x3F;
+    let imm11 = (u >> 1) & 0x7FF;
+    let hw1 = (0xF000u32 | (s << 10) | (((cond as u32) & 0xF) << 6) | imm6) as u16;
+    let hw2 = (0x8000u32 | (j1 << 13) | (j2 << 11) | imm11) as u16;
+    (hw1, hw2)
+}
+
+/// Emit valid 32-bit little-endian ARMv7E-M Thumb-2 (+ FPv4-SP) machine code for a single
+/// flat IR function, matching `k_ir_to_thumb2` in `cuda/gpucxx_kernels.cu` byte-for-byte.
+pub fn codegen_func_thumb2(
+    insts: &[IrInst],
+    reg_count: u32,
+    param_count: u32,
+    _func_idx: usize,
+) -> Result<(Vec<u8>, Vec<CallReloc>, Vec<CodeReloc>), String> {
+    let mut max_call_args: u32 = 0;
+    let mut local_alloca_bytes: u32 = 0;
+    let mut max_reg = reg_count;
+    for inst in insts {
+        match inst.op {
+            25 => {
+                // Arg
+                if inst.imm >= 0 {
+                    let cnt = ((inst.imm + 1) as u32).min(16);
+                    if cnt > max_call_args {
+                        max_call_args = cnt;
+                    }
+                }
+            }
+            40 => {
+                // StackAddr
+                if inst.imm >= 0 {
+                    let sz = (inst.lhs as u32).max(1);
+                    let end = (inst.imm as u32).saturating_add(sz);
+                    if end > local_alloca_bytes {
+                        local_alloca_bytes = end;
+                    }
+                }
+                if (inst.dst as u32) + 1 > max_reg {
+                    max_reg = (inst.dst as u32) + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Stack frame layout (all offsets from SP):
+    //   [sp + 0 .. out_arg_bytes]             : outgoing stack args (arg4..arg15)
+    //   [sp + param_save_base .. +16]         : saved incoming r0..r3 (when param_count > 0)
+    //   [sp + vreg_base + 4*vreg]             : 32-bit vreg slots
+    //   [sp + alloca_base + imm]              : local StackAddr alloca region
+    // Total frame padded so (20 + frame) % 8 == 0 (AAPCS 8-byte SP alignment at call sites).
+    let out_arg_bytes = max_call_args.saturating_sub(4) * 4;
+    let param_save_base = out_arg_bytes;
+    let param_save_bytes = if param_count > 0 { 16u32 } else { 0u32 };
+    let vreg_base = param_save_base + param_save_bytes;
+    let vreg_bytes = max_reg * 4;
+    let alloca_base = (vreg_base + vreg_bytes + 3) & !3;
+    let local_alloca_aligned = (local_alloca_bytes + 3) & !3;
+    let raw_frame = alloca_base + local_alloca_aligned;
+    let mut frame = (raw_frame + 3) & !3;
+    if (20 + frame) % 8 != 0 {
+        frame += 4;
+    }
+
+    let mut out = Vec::with_capacity(insts.len() * 16 + 64);
+    let mut label_pos = [0usize; MAX_LABELS];
+    let mut fixups: Vec<(usize, usize, bool)> = Vec::new(); // (patch_off, label_id, is_beq)
+    let mut call_relocs: Vec<CallReloc> = Vec::new();
+    let mut code_relocs: Vec<CodeReloc> = Vec::new();
+
+    // Prologue:
+    //   push.w {r4, r5, r6, r7, lr}  (0xE92D, 0x40F0)
+    //   mov r7, sp                   (0x466F)
+    //   sub.w sp, sp, #frame
+    t2_emit_w(&mut out, 0xE92D, 0x40F0);
+    t2_emit_hw(&mut out, 0x466F);
+    if frame > 0 {
+        t2_sub_imm(&mut out, 13, 13, frame);
+    }
+    // Save incoming register args r0..r3 into [sp + param_save_base + 4*i]
+    let save_regs = param_count.min(4);
+    for p in 0..save_regs {
+        t2_str_off(&mut out, p as u8, 13, param_save_base + p * 4);
+    }
+
+    let vreg_off = |r: u16| -> u32 { vreg_base + (r as u32) * 4 };
+
+    for &inst in insts {
+        match inst.op {
+            0 => {} // Nop
+            1 => {
+                // ConstI64 (low 32 bits)
+                t2_mov_imm32(&mut out, 0, inst.imm as u32);
+                t2_str_off(&mut out, 0, 13, vreg_off(inst.dst));
+            }
+            2 => {
+                // Copy
+                t2_ldr_off(&mut out, 0, 13, vreg_off(inst.lhs));
+                t2_str_off(&mut out, 0, 13, vreg_off(inst.dst));
+            }
+            3 => {
+                // Add: add.w r0, r0, r1
+                t2_ldr_off(&mut out, 0, 13, vreg_off(inst.lhs));
+                t2_ldr_off(&mut out, 1, 13, vreg_off(inst.rhs));
+                t2_emit_w(&mut out, 0xEB00, 0x0001);
+                t2_str_off(&mut out, 0, 13, vreg_off(inst.dst));
+            }
+            4 => {
+                // Sub: sub.w r0, r0, r1
+                t2_ldr_off(&mut out, 0, 13, vreg_off(inst.lhs));
+                t2_ldr_off(&mut out, 1, 13, vreg_off(inst.rhs));
+                t2_emit_w(&mut out, 0xEBA0, 0x0001);
+                t2_str_off(&mut out, 0, 13, vreg_off(inst.dst));
+            }
+            5 => {
+                // Mul: mul.w r0, r0, r1
+                t2_ldr_off(&mut out, 0, 13, vreg_off(inst.lhs));
+                t2_ldr_off(&mut out, 1, 13, vreg_off(inst.rhs));
+                t2_emit_w(&mut out, 0xFB00, 0xF001);
+                t2_str_off(&mut out, 0, 13, vreg_off(inst.dst));
+            }
+            6 => {
+                // Div: sdiv r0, r0, r1
+                t2_ldr_off(&mut out, 0, 13, vreg_off(inst.lhs));
+                t2_ldr_off(&mut out, 1, 13, vreg_off(inst.rhs));
+                t2_emit_w(&mut out, 0xFB90, 0xF0F1);
+                t2_str_off(&mut out, 0, 13, vreg_off(inst.dst));
+            }
+            7 => {
+                // Rem: sdiv r2, r0, r1; mls r0, r2, r1, r0
+                t2_ldr_off(&mut out, 0, 13, vreg_off(inst.lhs));
+                t2_ldr_off(&mut out, 1, 13, vreg_off(inst.rhs));
+                t2_emit_w(&mut out, 0xFB90, 0xF2F1);
+                t2_emit_w(&mut out, 0xFB02, 0x0011);
+                t2_str_off(&mut out, 0, 13, vreg_off(inst.dst));
+            }
+            8 => {
+                // BitAnd: and.w r0, r0, r1
+                t2_ldr_off(&mut out, 0, 13, vreg_off(inst.lhs));
+                t2_ldr_off(&mut out, 1, 13, vreg_off(inst.rhs));
+                t2_emit_w(&mut out, 0xEA00, 0x0001);
+                t2_str_off(&mut out, 0, 13, vreg_off(inst.dst));
+            }
+            9 => {
+                // BitOr: orr.w r0, r0, r1
+                t2_ldr_off(&mut out, 0, 13, vreg_off(inst.lhs));
+                t2_ldr_off(&mut out, 1, 13, vreg_off(inst.rhs));
+                t2_emit_w(&mut out, 0xEA40, 0x0001);
+                t2_str_off(&mut out, 0, 13, vreg_off(inst.dst));
+            }
+            10 => {
+                // BitXor: eor.w r0, r0, r1
+                t2_ldr_off(&mut out, 0, 13, vreg_off(inst.lhs));
+                t2_ldr_off(&mut out, 1, 13, vreg_off(inst.rhs));
+                t2_emit_w(&mut out, 0xEA80, 0x0001);
+                t2_str_off(&mut out, 0, 13, vreg_off(inst.dst));
+            }
+            11 => {
+                // Shl: lsl.w r0, r0, r1
+                t2_ldr_off(&mut out, 0, 13, vreg_off(inst.lhs));
+                t2_ldr_off(&mut out, 1, 13, vreg_off(inst.rhs));
+                t2_emit_w(&mut out, 0xFA00, 0xF001);
+                t2_str_off(&mut out, 0, 13, vreg_off(inst.dst));
+            }
+            12 => {
+                // Shr (arithmetic): asr.w r0, r0, r1
+                t2_ldr_off(&mut out, 0, 13, vreg_off(inst.lhs));
+                t2_ldr_off(&mut out, 1, 13, vreg_off(inst.rhs));
+                t2_emit_w(&mut out, 0xFA40, 0xF001);
+                t2_str_off(&mut out, 0, 13, vreg_off(inst.dst));
+            }
+            13 => {
+                // Neg: rsbs r0, r0, #0
+                t2_ldr_off(&mut out, 0, 13, vreg_off(inst.lhs));
+                t2_emit_hw(&mut out, 0x4240);
+                t2_str_off(&mut out, 0, 13, vreg_off(inst.dst));
+            }
+            14..=19 => {
+                // CmpEq, CmpNe, CmpLt, CmpLe, CmpGt, CmpGe
+                let it_hw: u16 = match inst.op {
+                    14 => 0xBF0C, // ite eq
+                    15 => 0xBF14, // ite ne
+                    16 => 0xBFB4, // ite lt
+                    17 => 0xBFD4, // ite le
+                    18 => 0xBFCC, // ite gt
+                    _ => 0xBFAC,  // ite ge
+                };
+                t2_ldr_off(&mut out, 0, 13, vreg_off(inst.lhs));
+                t2_ldr_off(&mut out, 1, 13, vreg_off(inst.rhs));
+                t2_emit_hw(&mut out, 0x4288); // cmp r0, r1
+                t2_emit_hw(&mut out, it_hw);
+                t2_emit_hw(&mut out, 0x2001); // mov r0, #1
+                t2_emit_hw(&mut out, 0x2000); // mov r0, #0
+                t2_str_off(&mut out, 0, 13, vreg_off(inst.dst));
+            }
+            20 => {
+                // Label
+                if inst.imm < 0 || (inst.imm as usize) >= MAX_LABELS {
+                    return Err("too many labels".into());
+                }
+                label_pos[inst.imm as usize] = out.len();
+            }
+            21 => {
+                // Jmp: b.w rel24
+                if inst.imm < 0 || (inst.imm as usize) >= MAX_LABELS {
+                    return Err("label id out of range".into());
+                }
+                if fixups.len() >= MAX_FIXUPS {
+                    return Err("too many branch fixups".into());
+                }
+                let patch = out.len();
+                t2_emit_w(&mut out, 0xF000, 0x9000);
+                fixups.push((patch, inst.imm as usize, false));
+            }
+            22 => {
+                // BrIfZero: cmp r0, #0; beq.w rel20
+                if inst.imm < 0 || (inst.imm as usize) >= MAX_LABELS {
+                    return Err("label id out of range".into());
+                }
+                if fixups.len() >= MAX_FIXUPS {
+                    return Err("too many branch fixups".into());
+                }
+                t2_ldr_off(&mut out, 0, 13, vreg_off(inst.lhs));
+                t2_emit_hw(&mut out, 0x2800); // cmp r0, #0
+                let patch = out.len();
+                t2_emit_w(&mut out, 0xF000, 0x8000);
+                fixups.push((patch, inst.imm as usize, true));
+            }
+            23 => {
+                // Ret: ldr r0; mov sp, r7; pop.w {r4, r5, r6, r7, pc}
+                t2_ldr_off(&mut out, 0, 13, vreg_off(inst.lhs));
+                t2_emit_hw(&mut out, 0x46BD); // mov sp, r7
+                t2_emit_w(&mut out, 0xE8BD, 0x80F0); // pop.w {r4, r5, r6, r7, pc}
+            }
+            24 => {
+                // Param
+                if inst.imm < 0 || inst.imm >= 16 {
+                    return Err("param index out of range".into());
+                }
+                let p = inst.imm as u32;
+                if p < 4 {
+                    t2_ldr_off(&mut out, 0, 13, param_save_base + p * 4);
+                } else {
+                    t2_ldr_off(&mut out, 0, 7, 20 + (p - 4) * 4);
+                }
+                t2_str_off(&mut out, 0, 13, vreg_off(inst.dst));
+            }
+            25 => {
+                // Arg
+                if inst.imm < 0 || inst.imm >= 16 {
+                    return Err("arg index out of range".into());
+                }
+                let a = inst.imm as u32;
+                if a < 4 {
+                    t2_ldr_off(&mut out, a as u8, 13, vreg_off(inst.lhs));
+                } else {
+                    t2_ldr_off(&mut out, 12, 13, vreg_off(inst.lhs));
+                    t2_str_off(&mut out, 12, 13, (a - 4) * 4);
+                }
+            }
+            26 => {
+                // Call (intra-module direct bl rel24)
+                let patch = out.len() as u32;
+                t2_emit_w(&mut out, 0xF7FF, 0xFFFE); // bl placeholder (-4)
+                call_relocs.push(CallReloc {
+                    patch_offset: patch,
+                    target_func: inst.imm as u32,
+                });
+                t2_str_off(&mut out, 0, 13, vreg_off(inst.dst));
+            }
+            27 => {
+                // Load64 (32-bit word at base + idx*8 on 32-bit MCU)
+                t2_ldr_off(&mut out, 0, 13, vreg_off(inst.lhs));
+                t2_ldr_off(&mut out, 1, 13, vreg_off(inst.rhs));
+                t2_emit_w(&mut out, 0xEB00, 0x00C1); // add.w r0, r0, r1, lsl #3
+                t2_emit_w(&mut out, 0xF8D0, 0x0000); // ldr.w r0, [r0, #0]
+                t2_str_off(&mut out, 0, 13, vreg_off(inst.dst));
+            }
+            28 => {
+                // Store64 (32-bit word at base + idx*8)
+                t2_ldr_off(&mut out, 0, 13, vreg_off(inst.lhs));
+                t2_ldr_off(&mut out, 1, 13, vreg_off(inst.rhs));
+                t2_ldr_off(&mut out, 2, 13, vreg_off(inst.dst));
+                t2_emit_w(&mut out, 0xEB00, 0x00C1); // add.w r0, r0, r1, lsl #3
+                t2_emit_w(&mut out, 0xF8C0, 0x2000); // str.w r2, [r0, #0]
+            }
+            29 => {
+                // Load8: ldrb.w r0, [r0, #0]
+                t2_ldr_off(&mut out, 0, 13, vreg_off(inst.lhs));
+                t2_emit_w(&mut out, 0xF890, 0x0000);
+                t2_str_off(&mut out, 0, 13, vreg_off(inst.dst));
+            }
+            30 => {
+                // Store8: strb.w r1, [r0, #0]
+                t2_ldr_off(&mut out, 0, 13, vreg_off(inst.lhs));
+                t2_ldr_off(&mut out, 1, 13, vreg_off(inst.rhs));
+                t2_emit_w(&mut out, 0xF880, 0x1000);
+            }
+            31 => {
+                // Load32: ldr.w r0, [r0, #0]
+                t2_ldr_off(&mut out, 0, 13, vreg_off(inst.lhs));
+                t2_emit_w(&mut out, 0xF8D0, 0x0000);
+                t2_str_off(&mut out, 0, 13, vreg_off(inst.dst));
+            }
+            32 => {
+                // Store32: str.w r1, [r0, #0]
+                t2_ldr_off(&mut out, 0, 13, vreg_off(inst.lhs));
+                t2_ldr_off(&mut out, 1, 13, vreg_off(inst.rhs));
+                t2_emit_w(&mut out, 0xF8C0, 0x1000);
+            }
+            33..=36 => {
+                // FAdd64/FSub64/FMul64/FDiv64 via VFPv4-SP (Cortex-M4F/M7/H7)
+                t2_ldr_off(&mut out, 0, 13, vreg_off(inst.lhs));
+                t2_ldr_off(&mut out, 1, 13, vreg_off(inst.rhs));
+                t2_emit_w(&mut out, 0xEE00, 0x0A10); // vmov s0, r0
+                t2_emit_w(&mut out, 0xEE00, 0x1A90); // vmov s1, r1
+                match inst.op {
+                    33 => t2_emit_w(&mut out, 0xEE30, 0x0A20), // vadd.f32 s0, s0, s1
+                    34 => t2_emit_w(&mut out, 0xEE30, 0x0A60), // vsub.f32 s0, s0, s1
+                    35 => t2_emit_w(&mut out, 0xEE20, 0x0A20), // vmul.f32 s0, s0, s1
+                    _ => t2_emit_w(&mut out, 0xEE80, 0x0A20),  // vdiv.f32 s0, s0, s1
+                }
+                t2_emit_w(&mut out, 0xEE10, 0x0A10); // vmov r0, s0
+                t2_str_off(&mut out, 0, 13, vreg_off(inst.dst));
+            }
+            37 => {
+                // I64ToF64 -> vcvt.f32.s32 s0, s0
+                t2_ldr_off(&mut out, 0, 13, vreg_off(inst.lhs));
+                t2_emit_w(&mut out, 0xEE00, 0x0A10); // vmov s0, r0
+                t2_emit_w(&mut out, 0xEEB8, 0x0AC0); // vcvt.f32.s32 s0, s0
+                t2_emit_w(&mut out, 0xEE10, 0x0A10); // vmov r0, s0
+                t2_str_off(&mut out, 0, 13, vreg_off(inst.dst));
+            }
+            38 => {
+                // F64ToI64 -> vcvt.s32.f32 s0, s0
+                t2_ldr_off(&mut out, 0, 13, vreg_off(inst.lhs));
+                t2_emit_w(&mut out, 0xEE00, 0x0A10); // vmov s0, r0
+                t2_emit_w(&mut out, 0xEEBD, 0x0AC0); // vcvt.s32.f32 s0, s0
+                t2_emit_w(&mut out, 0xEE10, 0x0A10); // vmov r0, s0
+                t2_str_off(&mut out, 0, 13, vreg_off(inst.dst));
+            }
+            39 => {
+                // FCmpLt64 -> vcmp.f32 s0, s1; vmrs apsr_nzcv, fpscr; ite mi; mov r0, #1; mov r0, #0
+                t2_ldr_off(&mut out, 0, 13, vreg_off(inst.lhs));
+                t2_ldr_off(&mut out, 1, 13, vreg_off(inst.rhs));
+                t2_emit_w(&mut out, 0xEE00, 0x0A10); // vmov s0, r0
+                t2_emit_w(&mut out, 0xEE00, 0x1A90); // vmov s1, r1
+                t2_emit_w(&mut out, 0xEEB4, 0x0A60); // vcmp.f32 s0, s1
+                t2_emit_w(&mut out, 0xEEF1, 0xFA10); // vmrs apsr_nzcv, fpscr
+                t2_emit_hw(&mut out, 0xBF4C); // ite mi
+                t2_emit_hw(&mut out, 0x2001); // mov r0, #1
+                t2_emit_hw(&mut out, 0x2000); // mov r0, #0
+                t2_str_off(&mut out, 0, 13, vreg_off(inst.dst));
+            }
+            40 => {
+                // StackAddr: add.w r0, sp, #(alloca_base + imm)
+                let off = alloca_base.saturating_add(inst.imm.max(0) as u32);
+                t2_add_imm(&mut out, 0, 13, off);
+                t2_str_off(&mut out, 0, 13, vreg_off(inst.dst));
+            }
+            41 => {
+                // CallExtern: bl 0 (-4 stub) + RelocKind::CallRel32 -> R_ARM_THM_CALL (10)
+                let patch = out.len() as u32;
+                t2_emit_w(&mut out, 0xF7FF, 0xFFFE);
+                code_relocs.push(CodeReloc {
+                    code_offset: patch,
+                    symbol_idx: inst.imm as u32,
+                    kind: RelocKind::CallRel32 as u32,
+                });
+                t2_str_off(&mut out, 0, 13, vreg_off(inst.dst));
+            }
+            42 => {
+                // GlobalAddr: align to 4, then:
+                //   ldr.w r0, [pc, #4]  (0xF8DF, 0x0004)
+                //   b.n   +6            (0xE002)
+                //   nop                 (0xBF00)
+                //   .word 0             -> RelocKind::RipRel32 -> R_ARM_ABS32 (2)
+                if (out.len() & 3) != 0 {
+                    t2_emit_hw(&mut out, 0xBF00);
+                }
+                t2_emit_w(&mut out, 0xF8DF, 0x0004);
+                t2_emit_hw(&mut out, 0xE002);
+                t2_emit_hw(&mut out, 0xBF00);
+                let word_off = out.len() as u32;
+                out.extend_from_slice(&0u32.to_le_bytes());
+                code_relocs.push(CodeReloc {
+                    code_offset: word_off,
+                    symbol_idx: inst.imm as u32,
+                    kind: RelocKind::RipRel32 as u32,
+                });
+                t2_str_off(&mut out, 0, 13, vreg_off(inst.dst));
+            }
+            43 => {
+                // CallIndirect: ldr.w r12, [sp, #lhs]; blx r12; str r0
+                t2_ldr_off(&mut out, 12, 13, vreg_off(inst.lhs));
+                t2_emit_hw(&mut out, 0x47E0); // blx r12
+                t2_str_off(&mut out, 0, 13, vreg_off(inst.dst));
+            }
+            44 => {
+                // AtomicRmw: dmb sy; ldrex/op/strex loop; dmb sy
+                let width = (inst.imm & 0xFF) as u8;
+                let subop = ((inst.imm >> 8) & 0xFF) as u8;
+                if !(width == 1 || width == 4 || width == 8) || subop > 5 {
+                    return Err(format!("invalid Thumb-2 AtomicRmw width={width} subop={subop}"));
+                }
+                t2_ldr_off(&mut out, 1, 13, vreg_off(inst.lhs)); // r1 = ptr
+                t2_ldr_off(&mut out, 2, 13, vreg_off(inst.rhs)); // r2 = val
+                t2_emit_w(&mut out, 0xF3BF, 0x8F5F); // dmb sy
+                let loop_pos = out.len();
+                if width == 1 {
+                    t2_emit_w(&mut out, 0xE8D1, 0x0F4F); // ldrexb r0, [r1]
+                } else {
+                    t2_emit_w(&mut out, 0xE851, 0x0F00); // ldrex r0, [r1, #0]
+                }
+                match subop {
+                    0 => t2_emit_w(&mut out, 0xEB00, 0x0302), // add.w r3, r0, r2
+                    1 => t2_emit_w(&mut out, 0xEBA0, 0x0302), // sub.w r3, r0, r2
+                    2 => t2_emit_hw(&mut out, 0x4613),        // mov r3, r2
+                    3 => t2_emit_w(&mut out, 0xEA00, 0x0302), // and.w r3, r0, r2
+                    4 => t2_emit_w(&mut out, 0xEA40, 0x0302), // orr.w r3, r0, r2
+                    _ => t2_emit_w(&mut out, 0xEA80, 0x0302), // eor.w r3, r0, r2
+                }
+                if width == 1 {
+                    t2_emit_w(&mut out, 0xE8C1, 0x3F4C); // strexb r12, r3, [r1]
+                } else {
+                    t2_emit_w(&mut out, 0xE841, 0x3C00); // strex r12, r3, [r1, #0]
+                }
+                t2_emit_w(&mut out, 0xF1BC, 0x0F00); // cmp.w r12, #0
+                let br_pos = out.len();
+                let (hw1, hw2) = encode_thumb2_bcond_w(1, (loop_pos as i32) - (br_pos as i32 + 4));
+                t2_emit_w(&mut out, hw1, hw2); // bne.w loop_pos
+                t2_emit_w(&mut out, 0xF3BF, 0x8F5F); // dmb sy
+                t2_str_off(&mut out, 0, 13, vreg_off(inst.dst));
+            }
+            45 => {
+                // AtomicCmpXchg: dmb sy; ldrex/cmp/strex loop; dmb sy
+                let width = (inst.imm & 0xFF) as u8;
+                let want_flag = ((inst.imm >> 8) & 1) != 0;
+                let desired = ((inst.imm >> 16) & 0xFFFF) as u16;
+                if !(width == 1 || width == 4 || width == 8) {
+                    return Err(format!("invalid Thumb-2 AtomicCmpXchg width={width}"));
+                }
+                t2_ldr_off(&mut out, 1, 13, vreg_off(inst.lhs)); // r1 = ptr
+                t2_ldr_off(&mut out, 2, 13, vreg_off(inst.rhs)); // r2 = expected
+                t2_ldr_off(&mut out, 3, 13, vreg_off(desired));  // r3 = desired
+                if width == 1 {
+                    t2_emit_hw(&mut out, 0xB2D2); // uxtb r2, r2
+                }
+                t2_emit_w(&mut out, 0xF3BF, 0x8F5F); // dmb sy
+                let loop_pos = out.len();
+                if width == 1 {
+                    t2_emit_w(&mut out, 0xE8D1, 0x0F4F); // ldrexb r0, [r1]
+                } else {
+                    t2_emit_w(&mut out, 0xE851, 0x0F00); // ldrex r0, [r1, #0]
+                }
+                t2_emit_hw(&mut out, 0x4290); // cmp r0, r2
+                let fail_br_pos = out.len();
+                t2_emit_w(&mut out, 0xF000, 0x8000); // bne.w fail_label (patched below)
+                if width == 1 {
+                    t2_emit_w(&mut out, 0xE8C1, 0x3F4C); // strexb r12, r3, [r1]
+                } else {
+                    t2_emit_w(&mut out, 0xE841, 0x3C00); // strex r12, r3, [r1, #0]
+                }
+                t2_emit_w(&mut out, 0xF1BC, 0x0F00); // cmp.w r12, #0
+                let retry_br_pos = out.len();
+                let (rhw1, rhw2) =
+                    encode_thumb2_bcond_w(1, (loop_pos as i32) - (retry_br_pos as i32 + 4));
+                t2_emit_w(&mut out, rhw1, rhw2); // bne.w loop_pos
+                if want_flag {
+                    t2_emit_hw(&mut out, 0x2001); // mov r0, #1
+                    t2_emit_hw(&mut out, 0xE000); // b.n +2 (skip mov r0, #0)
+                }
+                let fail_pos = out.len();
+                let (fhw1, fhw2) =
+                    encode_thumb2_bcond_w(1, (fail_pos as i32) - (fail_br_pos as i32 + 4));
+                out[fail_br_pos..fail_br_pos + 2].copy_from_slice(&fhw1.to_le_bytes());
+                out[fail_br_pos + 2..fail_br_pos + 4].copy_from_slice(&fhw2.to_le_bytes());
+                if want_flag {
+                    t2_emit_hw(&mut out, 0x2000); // mov r0, #0
+                }
+                t2_emit_w(&mut out, 0xF3BF, 0x8F5F); // dmb sy
+                t2_str_off(&mut out, 0, 13, vreg_off(inst.dst));
+            }
+            46 => {
+                // Fence: dmb sy
+                t2_emit_w(&mut out, 0xF3BF, 0x8F5F);
+            }
+            47 => {
+                // FSqrt64: vmov s0, r0; vsqrt.f32 s0, s0; vmov r0, s0
+                t2_ldr_off(&mut out, 0, 13, vreg_off(inst.lhs));
+                t2_emit_w(&mut out, 0xEE00, 0x0A10); // vmov s0, r0
+                t2_emit_w(&mut out, 0xEEB1, 0x0AC0); // vsqrt.f32 s0, s0
+                t2_emit_w(&mut out, 0xEE10, 0x0A10); // vmov r0, s0
+                t2_str_off(&mut out, 0, 13, vreg_off(inst.dst));
+            }
+            other => return Err(format!("unsupported Thumb-2 IrOp {other}")),
+        }
+    }
+
+    for (patch, lbl, is_beq) in fixups {
+        let target = label_pos[lbl] as i32;
+        let rel = target - (patch as i32 + 4);
+        let (hw1, hw2) = if is_beq {
+            encode_thumb2_bcond_w(0, rel)
+        } else {
+            encode_thumb2_b_w(rel)
+        };
+        out[patch..patch + 2].copy_from_slice(&hw1.to_le_bytes());
+        out[patch + 2..patch + 4].copy_from_slice(&hw2.to_le_bytes());
+    }
+
+    // Pad function end to 4-byte boundary with 16-bit Thumb NOP (0xBF00)
+    if (out.len() & 3) != 0 {
+        t2_emit_hw(&mut out, 0xBF00);
+    }
+
+    Ok((out, call_relocs, code_relocs))
 }
 
 #[inline]
@@ -1819,19 +2504,34 @@ pub fn write_coff_x64(res: &CodegenResult) -> Vec<u8> {
     // Pack non-COMDAT .rdata and .data sections with per-symbol alignment, and collect COMDAT data.
     let mut rdata_buf: Vec<u8> = Vec::new();
     let mut rdata_offsets: HashMap<&str, (u32, SymbolLinkage)> = HashMap::new();
+    let mut rdata_raw_relocs: Vec<(u32, &str)> = Vec::new();
     let mut rdata_max_align: u32 = 16;
     let mut has_rdata = false;
 
     let mut data_buf: Vec<u8> = Vec::new();
     let mut data_offsets: HashMap<&str, (u32, SymbolLinkage)> = HashMap::new();
+    let mut data_raw_relocs: Vec<(u32, &str)> = Vec::new();
     let mut data_max_align: u32 = 16;
     let mut has_data = false;
 
     let mut comdat_data_indices: Vec<usize> = Vec::new();
+    let mut comdat_data_bufs: Vec<Vec<u8>> = Vec::new();
+    let mut comdat_data_raw_relocs: Vec<Vec<(u32, &str)>> = Vec::new();
 
     for (di, ds) in res.data_symbols.iter().enumerate() {
         if use_comdat && ds.linkage == SymbolLinkage::WeakOdr {
+            let mut cbuf = ds.bytes.clone();
+            let mut crels = Vec::with_capacity(ds.relocs.len());
+            for r in &ds.relocs {
+                let roff = r.offset as usize;
+                if roff.saturating_add(8) <= cbuf.len() {
+                    cbuf[roff..roff + 8].copy_from_slice(&r.addend.to_le_bytes());
+                }
+                crels.push((r.offset, r.symbol.as_str()));
+            }
             comdat_data_indices.push(di);
+            comdat_data_bufs.push(cbuf);
+            comdat_data_raw_relocs.push(crels);
             continue;
         }
         let eff_linkage = if ds.linkage == SymbolLinkage::Internal {
@@ -1852,6 +2552,13 @@ pub fn write_coff_x64(res: &CodegenResult) -> Vec<u8> {
             let off = data_buf.len() as u32;
             data_offsets.insert(ds.name.as_str(), (off, eff_linkage));
             data_buf.extend_from_slice(&ds.bytes);
+            for r in &ds.relocs {
+                let pos = (off as usize).saturating_add(r.offset as usize);
+                if pos.saturating_add(8) <= data_buf.len() {
+                    data_buf[pos..pos + 8].copy_from_slice(&r.addend.to_le_bytes());
+                }
+                data_raw_relocs.push((off.saturating_add(r.offset), r.symbol.as_str()));
+            }
         } else {
             has_rdata = true;
             if ds.align > rdata_max_align {
@@ -1864,6 +2571,13 @@ pub fn write_coff_x64(res: &CodegenResult) -> Vec<u8> {
             let off = rdata_buf.len() as u32;
             rdata_offsets.insert(ds.name.as_str(), (off, eff_linkage));
             rdata_buf.extend_from_slice(&ds.bytes);
+            for r in &ds.relocs {
+                let pos = (off as usize).saturating_add(r.offset as usize);
+                if pos.saturating_add(8) <= rdata_buf.len() {
+                    rdata_buf[pos..pos + 8].copy_from_slice(&r.addend.to_le_bytes());
+                }
+                rdata_raw_relocs.push((off.saturating_add(r.offset), r.symbol.as_str()));
+            }
         }
     }
 
@@ -2058,7 +2772,11 @@ pub fn write_coff_x64(res: &CodegenResult) -> Vec<u8> {
             3, // IMAGE_SYM_CLASS_STATIC
             1, // NumberOfAuxSymbols = 1 (Aux Format 5)
         );
-        push_comdat_sec_aux(&mut syms, ds.bytes.len() as u32, 0);
+        push_comdat_sec_aux(
+            &mut syms,
+            ds.bytes.len() as u32,
+            comdat_data_raw_relocs[slot].len(),
+        );
         let leader_idx = push_sym(
             &mut syms,
             &mut str_table,
@@ -2140,19 +2858,50 @@ pub fn write_coff_x64(res: &CodegenResult) -> Vec<u8> {
         }
     }
 
+    // 4. Emit any undefined external symbols referenced by DataSymbol::relocs
+    for ds in &res.data_symbols {
+        for r in &ds.relocs {
+            if !sym_map.contains_key(r.symbol.as_str()) {
+                let idx = push_sym(
+                    &mut syms,
+                    &mut str_table,
+                    &mut sym_count,
+                    r.symbol.as_str(),
+                    0,
+                    0,
+                    0,
+                    2, // IMAGE_SYM_CLASS_EXTERNAL (undefined)
+                    0,
+                );
+                sym_map.insert(r.symbol.as_str(), idx);
+            }
+        }
+    }
+
     let st_len = str_table.len() as u32;
     str_table[0..4].copy_from_slice(&st_len.to_le_bytes());
 
-    // Build main .text and per-COMDAT .text relocation tables (10 bytes per IMAGE_RELOCATION)
+    // Build main .text, COMDAT .text, and .rdata/.data relocation tables (10 bytes per IMAGE_RELOCATION)
     let build_reloc_vec = |raw: &[(u32, usize)]| -> Vec<(u32, u32, u16)> {
         raw.iter()
             .map(|&(vaddr, sym_pos)| (vaddr, extern_sym_indices[sym_pos], 0x0004u16))
+            .collect()
+    };
+    let build_data_reloc_vec = |raw: &[(u32, &str)]| -> Vec<(u32, u32, u16)> {
+        raw.iter()
+            .filter_map(|&(vaddr, name)| sym_map.get(name).map(|&si| (vaddr, si, 0x0001u16))) // IMAGE_REL_AMD64_ADDR64
             .collect()
     };
     let main_relocs = build_reloc_vec(&main_raw_relocs);
     let comdat_relocs: Vec<Vec<(u32, u32, u16)>> = comdat_raw_relocs
         .iter()
         .map(|raw| build_reloc_vec(raw))
+        .collect();
+    let rdata_relocs = build_data_reloc_vec(&rdata_raw_relocs);
+    let data_relocs = build_data_reloc_vec(&data_raw_relocs);
+    let comdat_data_relocs: Vec<Vec<(u32, u32, u16)>> = comdat_data_raw_relocs
+        .iter()
+        .map(|raw| build_data_reloc_vec(raw))
         .collect();
 
     let reloc_byte_size = |n: usize| -> u32 {
@@ -2195,6 +2944,13 @@ pub fn write_coff_x64(res: &CodegenResult) -> Vec<u8> {
     } else {
         0u32
     };
+    let rdata_reloc_ptr = if rdata_relocs.is_empty() {
+        0u32
+    } else {
+        let p = cursor;
+        cursor += reloc_byte_size(rdata_relocs.len());
+        p
+    };
 
     let data_raw_ptr = if has_data && data_len > 0 {
         cursor = (cursor + 15) & !15;
@@ -2204,9 +2960,17 @@ pub fn write_coff_x64(res: &CodegenResult) -> Vec<u8> {
     } else {
         0u32
     };
+    let data_reloc_ptr = if data_relocs.is_empty() {
+        0u32
+    } else {
+        let p = cursor;
+        cursor += reloc_byte_size(data_relocs.len());
+        p
+    };
 
     let mut comdat_data_raw_ptrs: Vec<u32> = Vec::with_capacity(comdat_data_indices.len());
-    for &di in &comdat_data_indices {
+    let mut comdat_data_reloc_ptrs: Vec<u32> = Vec::with_capacity(comdat_data_indices.len());
+    for (slot, &di) in comdat_data_indices.iter().enumerate() {
         let ds = &res.data_symbols[di];
         if ds.bytes.is_empty() {
             comdat_data_raw_ptrs.push(0);
@@ -2219,6 +2983,13 @@ pub fn write_coff_x64(res: &CodegenResult) -> Vec<u8> {
             let p = cursor;
             cursor += ds.bytes.len() as u32;
             comdat_data_raw_ptrs.push(p);
+        }
+        if comdat_data_relocs[slot].is_empty() {
+            comdat_data_reloc_ptrs.push(0);
+        } else {
+            let p = cursor;
+            cursor += reloc_byte_size(comdat_data_relocs[slot].len());
+            comdat_data_reloc_ptrs.push(p);
         }
     }
 
@@ -2233,8 +3004,20 @@ pub fn write_coff_x64(res: &CodegenResult) -> Vec<u8> {
         main_relocs.len() as u16
     };
 
-    let rdata_chars: u32 = 0x4000_0040 | coff_align_flag(rdata_max_align);
-    let data_chars: u32 = 0xC000_0040 | coff_align_flag(data_max_align);
+    let mut rdata_chars: u32 = 0x4000_0040 | coff_align_flag(rdata_max_align);
+    let rdata_num_relocs: u16 = if rdata_relocs.len() > 0xFFFF {
+        rdata_chars |= 0x0100_0000;
+        0xFFFF
+    } else {
+        rdata_relocs.len() as u16
+    };
+    let mut data_chars: u32 = 0xC000_0040 | coff_align_flag(data_max_align);
+    let data_num_relocs: u16 = if data_relocs.len() > 0xFFFF {
+        data_chars |= 0x0100_0000;
+        0xFFFF
+    } else {
+        data_relocs.len() as u16
+    };
 
     let mut out = Vec::with_capacity((sym_table_ptr as usize) + syms.len() + str_table.len());
     // COFF File Header (20 bytes)
@@ -2278,12 +3061,28 @@ pub fn write_coff_x64(res: &CodegenResult) -> Vec<u8> {
 
     // Optional non-COMDAT ".rdata"
     if has_rdata {
-        push_coff_shdr(&mut out, b".rdata\0\0", rdata_len, rdata_raw_ptr, 0, 0, rdata_chars);
+        push_coff_shdr(
+            &mut out,
+            b".rdata\0\0",
+            rdata_len,
+            rdata_raw_ptr,
+            rdata_reloc_ptr,
+            rdata_num_relocs,
+            rdata_chars,
+        );
     }
 
     // Optional non-COMDAT ".data"
     if has_data {
-        push_coff_shdr(&mut out, b".data\0\0\0", data_len, data_raw_ptr, 0, 0, data_chars);
+        push_coff_shdr(
+            &mut out,
+            b".data\0\0\0",
+            data_len,
+            data_raw_ptr,
+            data_reloc_ptr,
+            data_num_relocs,
+            data_chars,
+        );
     }
 
     // COMDAT ".text" headers (pointing directly into each function's slice in res.code!)
@@ -2323,14 +3122,21 @@ pub fn write_coff_x64(res: &CodegenResult) -> Vec<u8> {
         } else {
             0x4000_1040 // CNT_INITIALIZED_DATA | LNK_COMDAT | MEM_READ
         };
-        let chars = base_chars | coff_align_flag(ds.align);
+        let cd_rels = &comdat_data_relocs[slot];
+        let mut chars = base_chars | coff_align_flag(ds.align);
+        let cd_nrel: u16 = if cd_rels.len() > 0xFFFF {
+            chars |= 0x0100_0000;
+            0xFFFF
+        } else {
+            cd_rels.len() as u16
+        };
         push_coff_shdr(
             &mut out,
             sec_name,
             ds.bytes.len() as u32,
             comdat_data_raw_ptrs[slot],
-            0,
-            0,
+            comdat_data_reloc_ptrs[slot],
+            cd_nrel,
             chars,
         );
     }
@@ -2358,32 +3164,34 @@ pub fn write_coff_x64(res: &CodegenResult) -> Vec<u8> {
         emit_reloc_block(&mut out, crels);
     }
 
-    // Raw non-COMDAT .rdata payload
+    // Raw non-COMDAT .rdata payload + relocs
     if has_rdata && rdata_len > 0 {
         while (out.len() as u32) < rdata_raw_ptr {
             out.push(0);
         }
         out.extend_from_slice(&rdata_buf);
     }
+    emit_reloc_block(&mut out, &rdata_relocs);
 
-    // Raw non-COMDAT .data payload
+    // Raw non-COMDAT .data payload + relocs
     if has_data && data_len > 0 {
         while (out.len() as u32) < data_raw_ptr {
             out.push(0);
         }
         out.extend_from_slice(&data_buf);
     }
+    emit_reloc_block(&mut out, &data_relocs);
 
-    // Raw COMDAT .rdata / .data payloads
-    for (slot, &di) in comdat_data_indices.iter().enumerate() {
-        let ds = &res.data_symbols[di];
+    // Raw COMDAT .rdata / .data payloads + relocs
+    for (slot, cbuf) in comdat_data_bufs.iter().enumerate() {
         let raw_ptr = comdat_data_raw_ptrs[slot];
-        if !ds.bytes.is_empty() {
+        if !cbuf.is_empty() {
             while (out.len() as u32) < raw_ptr {
                 out.push(0);
             }
-            out.extend_from_slice(&ds.bytes);
+            out.extend_from_slice(cbuf);
         }
+        emit_reloc_block(&mut out, &comdat_data_relocs[slot]);
     }
 
     while (out.len() as u32) < sym_table_ptr {
@@ -2440,9 +3248,11 @@ pub fn write_elf64_x86_64(res: &CodegenResult) -> Vec<u8> {
     }
 
     let has_rela = !res.relocs.is_empty();
+    let has_rela_rodata = res.data_symbols.iter().any(|d| !d.writable && !d.relocs.is_empty());
+    let has_rela_data = res.data_symbols.iter().any(|d| d.writable && !d.relocs.is_empty());
 
     // Assign section indices:
-    // [0] NULL, [1] .text, [optional .rodata], [optional .data], [optional .rela.text], .symtab, .strtab, .shstrtab
+    // [0] NULL, [1] .text, [opt .rodata], [opt .data], [opt .rela.text], [opt .rela.rodata], [opt .rela.data], .symtab, .strtab, .shstrtab
     let mut next_shndx: u16 = 2;
     let rodata_shndx: Option<u16> = if has_rodata {
         let idx = next_shndx;
@@ -2459,6 +3269,20 @@ pub fn write_elf64_x86_64(res: &CodegenResult) -> Vec<u8> {
         None
     };
     let rela_shndx: Option<u16> = if has_rela {
+        let idx = next_shndx;
+        next_shndx += 1;
+        Some(idx)
+    } else {
+        None
+    };
+    let _rela_rodata_shndx: Option<u16> = if has_rela_rodata {
+        let idx = next_shndx;
+        next_shndx += 1;
+        Some(idx)
+    } else {
+        None
+    };
+    let _rela_data_shndx: Option<u16> = if has_rela_data {
         let idx = next_shndx;
         next_shndx += 1;
         Some(idx)
@@ -2491,6 +3315,20 @@ pub fn write_elf64_x86_64(res: &CodegenResult) -> Vec<u8> {
     let sh_rela_name = if has_rela {
         let off = shstrtab.len() as u32;
         shstrtab.extend_from_slice(b".rela.text\0");
+        off
+    } else {
+        0
+    };
+    let sh_rela_rodata_name = if has_rela_rodata {
+        let off = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".rela.rodata\0");
+        off
+    } else {
+        0
+    };
+    let sh_rela_data_name = if has_rela_data {
+        let off = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".rela.data\0");
         off
     } else {
         0
@@ -2637,7 +3475,7 @@ pub fn write_elf64_x86_64(res: &CodegenResult) -> Vec<u8> {
         }
     }
 
-    // 3. STB_GLOBAL undefined external symbols
+    // 3. STB_GLOBAL undefined external symbols (from extern_symbols and DataSymbol::relocs)
     for name in &res.extern_symbols {
         if !sym_map.contains_key(name.as_str()) {
             // STB_GLOBAL (1 << 4) | STT_NOTYPE (0), SHN_UNDEF (0)
@@ -2654,8 +3492,25 @@ pub fn write_elf64_x86_64(res: &CodegenResult) -> Vec<u8> {
             sym_map.insert(name.as_str(), idx);
         }
     }
+    for ds in &res.data_symbols {
+        for r in &ds.relocs {
+            if !sym_map.contains_key(r.symbol.as_str()) {
+                let idx = push_elf_sym(
+                    &mut symtab,
+                    &mut strtab,
+                    &mut sym_count,
+                    r.symbol.as_str(),
+                    1u8 << 4,
+                    0u16,
+                    0u64,
+                    0u64,
+                );
+                sym_map.insert(r.symbol.as_str(), idx);
+            }
+        }
+    }
 
-    // Build .rela.text payload (24 bytes per Elf64_Rela)
+    // Build .rela.text, .rela.rodata, and .rela.data payloads (24 bytes per Elf64_Rela)
     let mut rela_buf: Vec<u8> = Vec::with_capacity(res.relocs.len() * 24);
     if has_rela {
         for r in &res.relocs {
@@ -2670,6 +3525,35 @@ pub fn write_elf64_x86_64(res: &CodegenResult) -> Vec<u8> {
                     rela_buf.extend_from_slice(&(r.code_offset as u64).to_le_bytes()); // r_offset
                     rela_buf.extend_from_slice(&r_info.to_le_bytes()); // r_info
                     rela_buf.extend_from_slice(&(-4i64).to_le_bytes()); // r_addend
+                }
+            }
+        }
+    }
+    let mut rela_rodata_buf: Vec<u8> = Vec::new();
+    let mut rela_data_buf: Vec<u8> = Vec::new();
+    for ds in &res.data_symbols {
+        if ds.relocs.is_empty() {
+            continue;
+        }
+        if ds.writable {
+            if let Some(&(sym_off, _)) = data_info.get(ds.name.as_str()) {
+                for r in &ds.relocs {
+                    if let Some(&sym_idx) = sym_map.get(r.symbol.as_str()) {
+                        let r_info: u64 = ((sym_idx as u64) << 32) | 1u64; // R_X86_64_64 = 1
+                        rela_data_buf.extend_from_slice(&((sym_off + r.offset) as u64).to_le_bytes());
+                        rela_data_buf.extend_from_slice(&r_info.to_le_bytes());
+                        rela_data_buf.extend_from_slice(&r.addend.to_le_bytes());
+                    }
+                }
+            }
+        } else if let Some(&(sym_off, _)) = rodata_info.get(ds.name.as_str()) {
+            for r in &ds.relocs {
+                if let Some(&sym_idx) = sym_map.get(r.symbol.as_str()) {
+                    let r_info: u64 = ((sym_idx as u64) << 32) | 1u64; // R_X86_64_64 = 1
+                    rela_rodata_buf
+                        .extend_from_slice(&((sym_off + r.offset) as u64).to_le_bytes());
+                    rela_rodata_buf.extend_from_slice(&r_info.to_le_bytes());
+                    rela_rodata_buf.extend_from_slice(&r.addend.to_le_bytes());
                 }
             }
         }
@@ -2718,6 +3602,26 @@ pub fn write_elf64_x86_64(res: &CodegenResult) -> Vec<u8> {
         0
     };
     let rela_len = rela_buf.len() as u64;
+
+    let rela_rodata_off = if has_rela_rodata {
+        cursor = (cursor + 7) & !7;
+        let off = cursor;
+        cursor += rela_rodata_buf.len() as u64;
+        off
+    } else {
+        0
+    };
+    let rela_rodata_len = rela_rodata_buf.len() as u64;
+
+    let rela_data_off = if has_rela_data {
+        cursor = (cursor + 7) & !7;
+        let off = cursor;
+        cursor += rela_data_buf.len() as u64;
+        off
+    } else {
+        0
+    };
+    let rela_data_len = rela_data_buf.len() as u64;
 
     let symtab_off = (cursor + 7) & !7;
     let symtab_len = symtab.len() as u64;
@@ -2774,6 +3678,18 @@ pub fn write_elf64_x86_64(res: &CodegenResult) -> Vec<u8> {
             out.push(0);
         }
         out.extend_from_slice(&rela_buf);
+    }
+    if has_rela_rodata {
+        while (out.len() as u64) < rela_rodata_off {
+            out.push(0);
+        }
+        out.extend_from_slice(&rela_rodata_buf);
+    }
+    if has_rela_data {
+        while (out.len() as u64) < rela_data_off {
+            out.push(0);
+        }
+        out.extend_from_slice(&rela_data_buf);
     }
     while (out.len() as u64) < symtab_off {
         out.push(0);
@@ -2858,6 +3774,36 @@ pub fn write_elf64_x86_64(res: &CodegenResult) -> Vec<u8> {
             24,
         );
     }
+    // [optional] .rela.rodata (SHT_RELA = 4, SHF_INFO_LINK = 0x40, link = symtab, info = .rodata)
+    if has_rela_rodata {
+        push_shdr(
+            &mut out,
+            sh_rela_rodata_name,
+            4,
+            0x40,
+            rela_rodata_off,
+            rela_rodata_len,
+            symtab_shndx as u32,
+            rodata_shndx.unwrap_or(0) as u32,
+            8,
+            24,
+        );
+    }
+    // [optional] .rela.data (SHT_RELA = 4, SHF_INFO_LINK = 0x40, link = symtab, info = .data)
+    if has_rela_data {
+        push_shdr(
+            &mut out,
+            sh_rela_data_name,
+            4,
+            0x40,
+            rela_data_off,
+            rela_data_len,
+            symtab_shndx as u32,
+            data_shndx.unwrap_or(0) as u32,
+            8,
+            24,
+        );
+    }
     // .symtab (SHT_SYMTAB = 2, link = strtab, info = first_global_sym)
     push_shdr(
         &mut out,
@@ -2875,6 +3821,631 @@ pub fn write_elf64_x86_64(res: &CodegenResult) -> Vec<u8> {
     push_shdr(&mut out, sh_strtab_name, 3, 0, strtab_off, strtab_len, 0, 0, 1, 0);
     // .shstrtab (SHT_STRTAB = 3)
     push_shdr(&mut out, sh_shstrtab_name, 3, 0, shstrtab_off, shstrtab_len, 0, 0, 1, 0);
+
+    out
+}
+
+/// Write a valid relocatable 32-bit little-endian ARM Cortex-M Thumb-2 ELF32 (`EM_ARM`)
+/// object file (`.o`) with `.text`, optional `.rodata`/`.data`, optional `.rel.text`/`.rel.rodata`/
+/// `.rel.data` (`SHT_REL`), `.ARM.attributes` (`ARMv7E-M`, Thumb-2, FPv4-D16 hard-float),
+/// `.symtab` (with Thumb bit `st_value | 1` on `STT_FUNC` symbols), `.strtab`, and `.shstrtab`.
+pub fn write_elf32_arm_thumb2(res: &CodegenResult) -> Vec<u8> {
+    let has_rodata = res.data_symbols.iter().any(|d| !d.writable);
+    let has_data = res.data_symbols.iter().any(|d| d.writable);
+
+    let mut rodata_buf: Vec<u8> = Vec::new();
+    let mut rodata_info: HashMap<&str, (u32, u32)> = HashMap::new();
+    let mut rodata_align: u32 = 4;
+
+    let mut data_buf: Vec<u8> = Vec::new();
+    let mut data_info: HashMap<&str, (u32, u32)> = HashMap::new();
+    let mut data_align: u32 = 4;
+
+    for ds in &res.data_symbols {
+        let align = ds.align.max(1) as usize;
+        if ds.writable {
+            if (align as u32) > data_align {
+                data_align = align as u32;
+            }
+            let rem = data_buf.len() % align;
+            if rem != 0 {
+                data_buf.resize(data_buf.len() + (align - rem), 0);
+            }
+            let off = data_buf.len() as u32;
+            data_info.insert(ds.name.as_str(), (off, ds.bytes.len() as u32));
+            data_buf.extend_from_slice(&ds.bytes);
+            for r in &ds.relocs {
+                let pos = (off as usize).saturating_add(r.offset as usize);
+                if pos.saturating_add(4) <= data_buf.len() {
+                    data_buf[pos..pos + 4].copy_from_slice(&(r.addend as i32).to_le_bytes());
+                }
+            }
+        } else {
+            if (align as u32) > rodata_align {
+                rodata_align = align as u32;
+            }
+            let rem = rodata_buf.len() % align;
+            if rem != 0 {
+                rodata_buf.resize(rodata_buf.len() + (align - rem), 0);
+            }
+            let off = rodata_buf.len() as u32;
+            rodata_info.insert(ds.name.as_str(), (off, ds.bytes.len() as u32));
+            rodata_buf.extend_from_slice(&ds.bytes);
+            for r in &ds.relocs {
+                let pos = (off as usize).saturating_add(r.offset as usize);
+                if pos.saturating_add(4) <= rodata_buf.len() {
+                    rodata_buf[pos..pos + 4].copy_from_slice(&(r.addend as i32).to_le_bytes());
+                }
+            }
+        }
+    }
+
+    let has_rel_text = !res.relocs.is_empty();
+    let has_rel_rodata = res.data_symbols.iter().any(|d| !d.writable && !d.relocs.is_empty());
+    let has_rel_data = res.data_symbols.iter().any(|d| d.writable && !d.relocs.is_empty());
+
+    // Section indices:
+    // [0] NULL, [1] .text, [opt .rodata], [opt .data], [opt .rel.text], [opt .rel.rodata], [opt .rel.data],
+    // .ARM.attributes, .symtab, .strtab, .shstrtab
+    let mut next_shndx: u16 = 2;
+    let rodata_shndx = if has_rodata {
+        let i = next_shndx;
+        next_shndx += 1;
+        Some(i)
+    } else {
+        None
+    };
+    let data_shndx = if has_data {
+        let i = next_shndx;
+        next_shndx += 1;
+        Some(i)
+    } else {
+        None
+    };
+    if has_rel_text {
+        next_shndx += 1;
+    }
+    if has_rel_rodata {
+        next_shndx += 1;
+    }
+    if has_rel_data {
+        next_shndx += 1;
+    }
+    let _arm_attr_shndx = next_shndx;
+    next_shndx += 1;
+    let symtab_shndx = next_shndx;
+    let strtab_shndx = next_shndx + 1;
+    let shstrtab_shndx = next_shndx + 2;
+    let num_sections = shstrtab_shndx + 1;
+
+    // .shstrtab
+    let mut shstrtab = vec![0u8];
+    let sh_text_name = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".text\0");
+    let sh_rodata_name = if has_rodata {
+        let o = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".rodata\0");
+        o
+    } else {
+        0
+    };
+    let sh_data_name = if has_data {
+        let o = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".data\0");
+        o
+    } else {
+        0
+    };
+    let sh_rel_text_name = if has_rel_text {
+        let o = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".rel.text\0");
+        o
+    } else {
+        0
+    };
+    let sh_rel_rodata_name = if has_rel_rodata {
+        let o = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".rel.rodata\0");
+        o
+    } else {
+        0
+    };
+    let sh_rel_data_name = if has_rel_data {
+        let o = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".rel.data\0");
+        o
+    } else {
+        0
+    };
+    let sh_arm_attr_name = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".ARM.attributes\0");
+    let sh_symtab_name = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".symtab\0");
+    let sh_strtab_name = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".strtab\0");
+    let sh_shstrtab_name = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".shstrtab\0");
+
+    // .ARM.attributes (EABI v5: ARMv7E-M, 'M' profile, Thumb-2, FPv4-D16, VFP hard-float ABI)
+    let file_attrs: [u8; 12] = [
+        6, 13,   // Tag_CPU_arch = 13 (ARMv7E-M)
+        7, b'M', // Tag_CPU_arch_profile = 'M' (Microcontroller)
+        8, 0,    // Tag_ARM_ISA_use = 0 (No ARM ISA)
+        9, 2,    // Tag_THUMB_ISA_use = 2 (Thumb-2)
+        10, 6,   // Tag_FP_arch = 6 (FPv4-D16)
+        28, 1,   // Tag_ABI_VFP_args = 1 (VFP/hard-float)
+    ];
+    let file_sub_len: u32 = 1 + 4 + (file_attrs.len() as u32);
+    let aeabi_sub_len: u32 = 4 + 6 + file_sub_len; // length + "aeabi\0" + file_sub
+    let mut arm_attrs: Vec<u8> = Vec::with_capacity(1 + aeabi_sub_len as usize);
+    arm_attrs.push(b'A'); // format version 'A'
+    arm_attrs.extend_from_slice(&aeabi_sub_len.to_le_bytes());
+    arm_attrs.extend_from_slice(b"aeabi\0");
+    arm_attrs.push(1u8); // Tag_File
+    arm_attrs.extend_from_slice(&file_sub_len.to_le_bytes());
+    arm_attrs.extend_from_slice(&file_attrs);
+
+    // .symtab (16-byte Elf32_Sym; strict STB_LOCAL before first_global_sym; Thumb bit | 1 on STT_FUNC)
+    let mut strtab = vec![0u8];
+    let mut symtab = Vec::with_capacity(
+        (res.func_names.len() + res.data_symbols.len() + res.extern_symbols.len() + 1) * 16,
+    );
+    let mut sym_count: u32 = 1;
+    symtab.extend_from_slice(&[0u8; 16]); // STN_UNDEF
+
+    let mut sym_map: HashMap<&str, u32> = HashMap::new();
+    let func_name_set: HashMap<&str, usize> = res
+        .func_names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i))
+        .collect();
+
+    let push_elf32_sym = |symtab: &mut Vec<u8>,
+                          strtab: &mut Vec<u8>,
+                          sym_count: &mut u32,
+                          name: &str,
+                          st_value: u32,
+                          st_size: u32,
+                          st_info: u8,
+                          st_shndx: u16|
+     -> u32 {
+        let idx = *sym_count;
+        *sym_count += 1;
+        let name_off = strtab.len() as u32;
+        strtab.extend_from_slice(name.as_bytes());
+        strtab.push(0);
+        symtab.extend_from_slice(&name_off.to_le_bytes()); // st_name
+        symtab.extend_from_slice(&st_value.to_le_bytes()); // st_value
+        symtab.extend_from_slice(&st_size.to_le_bytes()); // st_size
+        symtab.push(st_info); // st_info
+        symtab.push(0u8); // st_other
+        symtab.extend_from_slice(&st_shndx.to_le_bytes()); // st_shndx
+        idx
+    };
+
+    // 1a. STB_LOCAL functions (with Thumb bit `st_value | 1`)
+    for (i, name) in res.func_names.iter().enumerate() {
+        if res_func_linkage(res, i) == SymbolLinkage::Internal {
+            let meta = res.metas[i];
+            let idx = push_elf32_sym(
+                &mut symtab,
+                &mut strtab,
+                &mut sym_count,
+                name,
+                meta.code_offset | 1,
+                meta.code_len,
+                2u8, // STB_LOCAL | STT_FUNC
+                1u16,
+            );
+            sym_map.insert(name.as_str(), idx);
+        }
+    }
+
+    // 1b. STB_LOCAL data symbols
+    for ds in &res.data_symbols {
+        if ds.linkage == SymbolLinkage::Internal
+            && !sym_map.contains_key(ds.name.as_str())
+            && !func_name_set.contains_key(ds.name.as_str())
+        {
+            let loc = if ds.writable {
+                data_shndx.zip(data_info.get(ds.name.as_str()).copied())
+            } else {
+                rodata_shndx.zip(rodata_info.get(ds.name.as_str()).copied())
+            };
+            if let Some((shndx, (off, sz))) = loc {
+                let idx = push_elf32_sym(
+                    &mut symtab,
+                    &mut strtab,
+                    &mut sym_count,
+                    ds.name.as_str(),
+                    off,
+                    sz,
+                    1u8, // STB_LOCAL | STT_OBJECT
+                    shndx,
+                );
+                sym_map.insert(ds.name.as_str(), idx);
+            }
+        }
+    }
+
+    let first_global_sym = sym_count;
+
+    // 2a. STB_GLOBAL / STB_WEAK functions (with Thumb bit `st_value | 1`)
+    for (i, name) in res.func_names.iter().enumerate() {
+        let lk = res_func_linkage(res, i);
+        if lk == SymbolLinkage::Internal {
+            continue;
+        }
+        let meta = res.metas[i];
+        let bind: u8 = if lk == SymbolLinkage::WeakOdr { 2u8 } else { 1u8 };
+        let idx = push_elf32_sym(
+            &mut symtab,
+            &mut strtab,
+            &mut sym_count,
+            name,
+            meta.code_offset | 1,
+            meta.code_len,
+            (bind << 4) | 2u8, // STT_FUNC
+            1u16,
+        );
+        sym_map.insert(name.as_str(), idx);
+    }
+
+    // 2b. STB_GLOBAL / STB_WEAK data symbols
+    for ds in &res.data_symbols {
+        if ds.linkage == SymbolLinkage::Internal || sym_map.contains_key(ds.name.as_str()) {
+            continue;
+        }
+        let loc = if ds.writable {
+            data_shndx.zip(data_info.get(ds.name.as_str()).copied())
+        } else {
+            rodata_shndx.zip(rodata_info.get(ds.name.as_str()).copied())
+        };
+        if let Some((shndx, (off, sz))) = loc {
+            let bind: u8 = if ds.linkage == SymbolLinkage::WeakOdr { 2u8 } else { 1u8 };
+            let idx = push_elf32_sym(
+                &mut symtab,
+                &mut strtab,
+                &mut sym_count,
+                ds.name.as_str(),
+                off,
+                sz,
+                (bind << 4) | 1u8, // STT_OBJECT
+                shndx,
+            );
+            sym_map.insert(ds.name.as_str(), idx);
+        }
+    }
+
+    // 3. STB_GLOBAL undefined externals
+    for name in &res.extern_symbols {
+        if !sym_map.contains_key(name.as_str()) {
+            let idx = push_elf32_sym(
+                &mut symtab,
+                &mut strtab,
+                &mut sym_count,
+                name,
+                0,
+                0,
+                1u8 << 4, // STB_GLOBAL | STT_NOTYPE
+                0u16,     // SHN_UNDEF
+            );
+            sym_map.insert(name.as_str(), idx);
+        }
+    }
+    for ds in &res.data_symbols {
+        for r in &ds.relocs {
+            if !sym_map.contains_key(r.symbol.as_str()) {
+                let idx = push_elf32_sym(
+                    &mut symtab,
+                    &mut strtab,
+                    &mut sym_count,
+                    r.symbol.as_str(),
+                    0,
+                    0,
+                    1u8 << 4,
+                    0u16,
+                );
+                sym_map.insert(r.symbol.as_str(), idx);
+            }
+        }
+    }
+
+    // Build .rel.text, .rel.rodata, .rel.data (8-byte Elf32_Rel: r_offset: u32, r_info: (sym << 8) | type)
+    let mut rel_text_buf: Vec<u8> = Vec::with_capacity(res.relocs.len() * 8);
+    if has_rel_text {
+        for r in &res.relocs {
+            if let Some(name) = res.extern_symbols.get(r.symbol_idx as usize) {
+                if let Some(&sym_idx) = sym_map.get(name.as_str()) {
+                    let r_type: u32 = if r.kind == RelocKind::CallRel32 as u32 {
+                        10 // R_ARM_THM_CALL
+                    } else {
+                        2 // R_ARM_ABS32
+                    };
+                    let r_info = (sym_idx << 8) | (r_type & 0xFF);
+                    rel_text_buf.extend_from_slice(&r.code_offset.to_le_bytes());
+                    rel_text_buf.extend_from_slice(&r_info.to_le_bytes());
+                }
+            }
+        }
+    }
+    let mut rel_rodata_buf: Vec<u8> = Vec::new();
+    let mut rel_data_buf: Vec<u8> = Vec::new();
+    for ds in &res.data_symbols {
+        if ds.relocs.is_empty() {
+            continue;
+        }
+        if ds.writable {
+            if let Some(&(sym_off, _)) = data_info.get(ds.name.as_str()) {
+                for r in &ds.relocs {
+                    if let Some(&sym_idx) = sym_map.get(r.symbol.as_str()) {
+                        let r_info = (sym_idx << 8) | 2u32; // R_ARM_ABS32 = 2
+                        rel_data_buf.extend_from_slice(&(sym_off + r.offset).to_le_bytes());
+                        rel_data_buf.extend_from_slice(&r_info.to_le_bytes());
+                    }
+                }
+            }
+        } else if let Some(&(sym_off, _)) = rodata_info.get(ds.name.as_str()) {
+            for r in &ds.relocs {
+                if let Some(&sym_idx) = sym_map.get(r.symbol.as_str()) {
+                    let r_info = (sym_idx << 8) | 2u32; // R_ARM_ABS32 = 2
+                    rel_rodata_buf.extend_from_slice(&(sym_off + r.offset).to_le_bytes());
+                    rel_rodata_buf.extend_from_slice(&r_info.to_le_bytes());
+                }
+            }
+        }
+    }
+
+    // Compute section file offsets
+    let ehdr_size = 52u32;
+    let text_off = ehdr_size; // 52 (4-byte aligned)
+    let text_len = res.code.len() as u32;
+    let mut cursor = text_off + text_len;
+
+    let rodata_off = if has_rodata {
+        let a = rodata_align.max(1);
+        let rem = cursor % a;
+        if rem != 0 {
+            cursor += a - rem;
+        }
+        let o = cursor;
+        cursor += rodata_buf.len() as u32;
+        o
+    } else {
+        0
+    };
+    let rodata_len = rodata_buf.len() as u32;
+
+    let data_off = if has_data {
+        let a = data_align.max(1);
+        let rem = cursor % a;
+        if rem != 0 {
+            cursor += a - rem;
+        }
+        let o = cursor;
+        cursor += data_buf.len() as u32;
+        o
+    } else {
+        0
+    };
+    let data_len = data_buf.len() as u32;
+
+    let rel_text_off = if has_rel_text {
+        cursor = (cursor + 3) & !3;
+        let o = cursor;
+        cursor += rel_text_buf.len() as u32;
+        o
+    } else {
+        0
+    };
+    let rel_text_len = rel_text_buf.len() as u32;
+
+    let rel_rodata_off = if has_rel_rodata {
+        cursor = (cursor + 3) & !3;
+        let o = cursor;
+        cursor += rel_rodata_buf.len() as u32;
+        o
+    } else {
+        0
+    };
+    let rel_rodata_len = rel_rodata_buf.len() as u32;
+
+    let rel_data_off = if has_rel_data {
+        cursor = (cursor + 3) & !3;
+        let o = cursor;
+        cursor += rel_data_buf.len() as u32;
+        o
+    } else {
+        0
+    };
+    let rel_data_len = rel_data_buf.len() as u32;
+
+    let arm_attr_off = cursor;
+    let arm_attr_len = arm_attrs.len() as u32;
+    cursor += arm_attr_len;
+
+    let symtab_off = (cursor + 3) & !3;
+    let symtab_len = symtab.len() as u32;
+    let strtab_off = symtab_off + symtab_len;
+    let strtab_len = strtab.len() as u32;
+    let shstrtab_off = strtab_off + strtab_len;
+    let shstrtab_len = shstrtab.len() as u32;
+    let shoff = (shstrtab_off + shstrtab_len + 3) & !3;
+
+    let mut out = Vec::with_capacity((shoff as usize) + (num_sections as usize) * 40);
+
+    // ELF32 Header (52 bytes)
+    out.extend_from_slice(&[
+        0x7F, b'E', b'L', b'F', // EI_MAG
+        1,                      // ELFCLASS32
+        1,                      // ELFDATA2LSB
+        1,                      // EV_CURRENT
+        0,                      // ELFOSABI_NONE
+        0, 0, 0, 0, 0, 0, 0, 0, // EI_PAD
+    ]);
+    out.extend_from_slice(&1u16.to_le_bytes()); // e_type = ET_REL
+    out.extend_from_slice(&40u16.to_le_bytes()); // e_machine = EM_ARM (40)
+    out.extend_from_slice(&1u32.to_le_bytes()); // e_version = EV_CURRENT
+    out.extend_from_slice(&0u32.to_le_bytes()); // e_entry
+    out.extend_from_slice(&0u32.to_le_bytes()); // e_phoff
+    out.extend_from_slice(&shoff.to_le_bytes()); // e_shoff
+    out.extend_from_slice(&0x0500_0400u32.to_le_bytes()); // EF_ARM_EABI_VER5 | EF_ARM_ABI_FLOAT_HARD
+    out.extend_from_slice(&52u16.to_le_bytes()); // e_ehsize
+    out.extend_from_slice(&0u16.to_le_bytes()); // e_phentsize
+    out.extend_from_slice(&0u16.to_le_bytes()); // e_phnum
+    out.extend_from_slice(&40u16.to_le_bytes()); // e_shentsize
+    out.extend_from_slice(&num_sections.to_le_bytes()); // e_shnum
+    out.extend_from_slice(&shstrtab_shndx.to_le_bytes()); // e_shstrndx
+
+    // Section payloads
+    out.extend_from_slice(&res.code);
+    if has_rodata {
+        while (out.len() as u32) < rodata_off {
+            out.push(0);
+        }
+        out.extend_from_slice(&rodata_buf);
+    }
+    if has_data {
+        while (out.len() as u32) < data_off {
+            out.push(0);
+        }
+        out.extend_from_slice(&data_buf);
+    }
+    if has_rel_text {
+        while (out.len() as u32) < rel_text_off {
+            out.push(0);
+        }
+        out.extend_from_slice(&rel_text_buf);
+    }
+    if has_rel_rodata {
+        while (out.len() as u32) < rel_rodata_off {
+            out.push(0);
+        }
+        out.extend_from_slice(&rel_rodata_buf);
+    }
+    if has_rel_data {
+        while (out.len() as u32) < rel_data_off {
+            out.push(0);
+        }
+        out.extend_from_slice(&rel_data_buf);
+    }
+    out.extend_from_slice(&arm_attrs);
+    while (out.len() as u32) < symtab_off {
+        out.push(0);
+    }
+    out.extend_from_slice(&symtab);
+    out.extend_from_slice(&strtab);
+    out.extend_from_slice(&shstrtab);
+    while (out.len() as u32) < shoff {
+        out.push(0);
+    }
+
+    // 40-byte Elf32_Shdr helper
+    let push_shdr32 = |buf: &mut Vec<u8>,
+                       name: u32,
+                       sh_type: u32,
+                       flags: u32,
+                       offset: u32,
+                       size: u32,
+                       link: u32,
+                       info: u32,
+                       addralign: u32,
+                       entsize: u32| {
+        buf.extend_from_slice(&name.to_le_bytes());
+        buf.extend_from_slice(&sh_type.to_le_bytes());
+        buf.extend_from_slice(&flags.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // sh_addr
+        buf.extend_from_slice(&offset.to_le_bytes());
+        buf.extend_from_slice(&size.to_le_bytes());
+        buf.extend_from_slice(&link.to_le_bytes());
+        buf.extend_from_slice(&info.to_le_bytes());
+        buf.extend_from_slice(&addralign.to_le_bytes());
+        buf.extend_from_slice(&entsize.to_le_bytes());
+    };
+
+    // [0] SHT_NULL
+    push_shdr32(&mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    // [1] .text
+    push_shdr32(&mut out, sh_text_name, 1, 0x6, text_off, text_len, 0, 0, 4, 0);
+    if has_rodata {
+        push_shdr32(&mut out, sh_rodata_name, 1, 0x2, rodata_off, rodata_len, 0, 0, rodata_align, 0);
+    }
+    if has_data {
+        push_shdr32(&mut out, sh_data_name, 1, 0x3, data_off, data_len, 0, 0, data_align, 0);
+    }
+    if has_rel_text {
+        push_shdr32(
+            &mut out,
+            sh_rel_text_name,
+            9, // SHT_REL
+            0x40,
+            rel_text_off,
+            rel_text_len,
+            symtab_shndx as u32,
+            1,
+            4,
+            8,
+        );
+    }
+    if has_rel_rodata {
+        push_shdr32(
+            &mut out,
+            sh_rel_rodata_name,
+            9,
+            0x40,
+            rel_rodata_off,
+            rel_rodata_len,
+            symtab_shndx as u32,
+            rodata_shndx.unwrap_or(0) as u32,
+            4,
+            8,
+        );
+    }
+    if has_rel_data {
+        push_shdr32(
+            &mut out,
+            sh_rel_data_name,
+            9,
+            0x40,
+            rel_data_off,
+            rel_data_len,
+            symtab_shndx as u32,
+            data_shndx.unwrap_or(0) as u32,
+            4,
+            8,
+        );
+    }
+    // .ARM.attributes (SHT_ARM_ATTRIBUTES = 0x70000003)
+    push_shdr32(
+        &mut out,
+        sh_arm_attr_name,
+        0x7000_0003,
+        0,
+        arm_attr_off,
+        arm_attr_len,
+        0,
+        0,
+        1,
+        0,
+    );
+    // .symtab (SHT_SYMTAB = 2)
+    push_shdr32(
+        &mut out,
+        sh_symtab_name,
+        2,
+        0,
+        symtab_off,
+        symtab_len,
+        strtab_shndx as u32,
+        first_global_sym,
+        4,
+        16,
+    );
+    // .strtab (SHT_STRTAB = 3)
+    push_shdr32(&mut out, sh_strtab_name, 3, 0, strtab_off, strtab_len, 0, 0, 1, 0);
+    // .shstrtab (SHT_STRTAB = 3)
+    push_shdr32(&mut out, sh_shstrtab_name, 3, 0, shstrtab_off, shstrtab_len, 0, 0, 1, 0);
 
     out
 }
@@ -2946,9 +4517,27 @@ pub fn jit_exec_i64(res: &CodegenResult, fn_name: &str, args: &[i64]) -> Result<
         }
         core::ptr::copy_nonoverlapping(res.code.as_ptr(), mem, res.code.len());
         for &(di, off) in &data_layout {
-            let bytes = &res.data_symbols[di].bytes;
+            let ds = &res.data_symbols[di];
+            let bytes = &ds.bytes;
             if !bytes.is_empty() {
                 core::ptr::copy_nonoverlapping(bytes.as_ptr(), mem.add(off), bytes.len());
+            }
+            for r in &ds.relocs {
+                let roff = r.offset as usize;
+                if roff.saturating_add(8) > bytes.len() {
+                    continue;
+                }
+                let Some(&target_off) = sym_targets.get(r.symbol.as_str()) else {
+                    continue;
+                };
+                let target_ptr = (mem as usize as i64)
+                    .wrapping_add(target_off as i64)
+                    .wrapping_add(r.addend);
+                core::ptr::copy_nonoverlapping(
+                    target_ptr.to_le_bytes().as_ptr(),
+                    mem.add(off + roff),
+                    8,
+                );
             }
         }
         // Patch intra-module CallRel32 and RipRel32 relocations (`disp32 = target - (disp_pos + 4)`).
@@ -3775,6 +5364,7 @@ mod tests {
             bytes: b"gpucxx-wave5\0".to_vec(),
             writable: false,
             linkage: SymbolLinkage::Internal,
+            relocs: Vec::new(),
         });
 
         let insts = vec![
@@ -4238,6 +5828,7 @@ int main() {
             bytes: 42i64.to_le_bytes().to_vec(),
             writable: false,
             linkage: SymbolLinkage::Internal,
+            relocs: Vec::new(),
         });
         m.data_symbols.push(DataSymbol {
             name: "g_accum".into(),
@@ -4245,6 +5836,7 @@ int main() {
             bytes: 100i64.to_le_bytes().to_vec(),
             writable: true,
             linkage: SymbolLinkage::Internal,
+            relocs: Vec::new(),
         });
         m.data_symbols.push(DataSymbol {
             name: "_OptionsStorage".into(),
@@ -4252,6 +5844,7 @@ int main() {
             bytes: 7i64.to_le_bytes().to_vec(),
             writable: true,
             linkage: SymbolLinkage::WeakOdr,
+            relocs: Vec::new(),
         });
         m.data_symbols.push(DataSymbol {
             name: "comdat_str".into(),
@@ -4259,6 +5852,7 @@ int main() {
             bytes: b"OK\0\0\0\0\0\0".to_vec(),
             writable: false,
             linkage: SymbolLinkage::WeakOdr,
+            relocs: Vec::new(),
         });
         m.data_symbols.push(DataSymbol {
             name: "exported_data".into(),
@@ -4266,6 +5860,7 @@ int main() {
             bytes: 999i64.to_le_bytes().to_vec(),
             writable: true,
             linkage: SymbolLinkage::External,
+            relocs: Vec::new(),
         });
 
         // fn 0: entry_ext(x):
@@ -4454,5 +6049,340 @@ int main() {
         }
         assert!(saw_weak_func, "expected STB_WEAK | STT_FUNC in ELF64 .symtab");
         assert!(saw_weak_obj, "expected STB_WEAK | STT_OBJECT in ELF64 .symtab");
+    }
+
+    #[test]
+    fn coff_and_elf64_data_section_relocs_for_vtable_and_fn_table() {
+        use gpucxx_ir::{DataReloc, DataSymbol};
+
+        // Module with:
+        // - fn 0 `impl_double(x)`: returns x * 2
+        // - fn 1 `call_via_vtable(x)`: loads vtable[0] (from `.rdata`) and invokes it via CallIndirect
+        // - `.rdata` `vtable_shape` with DataReloc -> `impl_double` (offset 0) & external `ext_dtor` (offset 8, addend 16)
+        // - `.data` `fn_table` with DataReloc -> `impl_double` (offset 0, addend 0)
+        // - COMDAT `.rdata` `weak_vtable` with DataReloc -> `impl_double` (offset 0)
+        let mut m = IrModule::default();
+        m.extern_symbols.push("vtable_shape".into());
+        m.data_symbols.push(DataSymbol {
+            name: "vtable_shape".into(),
+            align: 8,
+            bytes: vec![0u8; 16],
+            writable: false,
+            linkage: SymbolLinkage::External,
+            relocs: vec![
+                DataReloc {
+                    offset: 0,
+                    symbol: "impl_double".into(),
+                    addend: 0,
+                },
+                DataReloc {
+                    offset: 8,
+                    symbol: "ext_dtor".into(),
+                    addend: 16,
+                },
+            ],
+        });
+        m.data_symbols.push(DataSymbol {
+            name: "fn_table".into(),
+            align: 8,
+            bytes: vec![0u8; 8],
+            writable: true,
+            linkage: SymbolLinkage::External,
+            relocs: vec![DataReloc {
+                offset: 0,
+                symbol: "impl_double".into(),
+                addend: 0,
+            }],
+        });
+        m.data_symbols.push(DataSymbol {
+            name: "weak_vtable".into(),
+            align: 8,
+            bytes: vec![0u8; 8],
+            writable: false,
+            linkage: SymbolLinkage::WeakOdr,
+            relocs: vec![DataReloc {
+                offset: 0,
+                symbol: "impl_double".into(),
+                addend: 8,
+            }],
+        });
+
+        let f0 = vec![
+            IrInst::new(IrOp::Param, 0, 0, 0, 0),
+            IrInst::new(IrOp::ConstI64, 1, 0, 0, 2),
+            IrInst::new(IrOp::Mul, 2, 0, 1, 0),
+            IrInst::new(IrOp::Ret, 0, 2, 0, 0),
+        ];
+        let f1 = vec![
+            IrInst::new(IrOp::Param, 0, 0, 0, 0),
+            IrInst::new(IrOp::GlobalAddr, 1, 0, 0, 0), // &vtable_shape
+            IrInst::new(IrOp::ConstI64, 2, 0, 0, 0),
+            IrInst::new(IrOp::Load64, 3, 1, 2, 0), // vtable_shape[0] == &impl_double
+            IrInst::new(IrOp::Arg, 0, 0, 0, 0),
+            IrInst::new(IrOp::CallIndirect, 4, 3, 0, 0),
+            IrInst::new(IrOp::Ret, 0, 4, 0, 0),
+        ];
+        m.func_names.push("impl_double".into());
+        m.funcs.push(IrFuncHeader {
+            inst_offset: 0,
+            inst_count: f0.len() as u32,
+            reg_count: 3,
+            param_count: 1,
+        });
+        let f1_off = f0.len() as u32;
+        m.func_names.push("call_via_vtable".into());
+        m.funcs.push(IrFuncHeader {
+            inst_offset: f1_off,
+            inst_count: f1.len() as u32,
+            reg_count: 5,
+            param_count: 1,
+        });
+        m.insts.extend(f0);
+        m.insts.extend(f1);
+
+        // 1. Validate COFF x64 `.rdata`, `.data`, and COMDAT `.rdata` ADDR64 relocations
+        let res_win = codegen_module_cpu(&m, TargetAbi::Win64).unwrap();
+        let coff = write_coff_x64(&res_win);
+        // Sections: [0]=.text, [1]=.rdata, [2]=.data, [3]=COMDAT .rdata (weak_vtable)
+        assert_eq!(u16::from_le_bytes([coff[2], coff[3]]), 4);
+        let read_coff_sh = |idx: usize| -> (u32, u32, u32, u16) {
+            let b = 20 + idx * 40;
+            let raw_ptr = u32::from_le_bytes(coff[b + 20..b + 24].try_into().unwrap());
+            let rel_ptr = u32::from_le_bytes(coff[b + 24..b + 28].try_into().unwrap());
+            let chars = u32::from_le_bytes(coff[b + 36..b + 40].try_into().unwrap());
+            let nrel = u16::from_le_bytes(coff[b + 32..b + 34].try_into().unwrap());
+            (raw_ptr, rel_ptr, chars, nrel)
+        };
+        let (rdata_raw, rdata_rel_ptr, _, rdata_nrel) = read_coff_sh(1);
+        assert_eq!(rdata_nrel, 2);
+        // Inline addend 16 stored at rdata[8..16]
+        assert_eq!(
+            i64::from_le_bytes(coff[rdata_raw as usize + 8..rdata_raw as usize + 16].try_into().unwrap()),
+            16
+        );
+        // Both relocs must have IMAGE_REL_AMD64_ADDR64 (0x0001)
+        for ri in 0..2usize {
+            let rb = rdata_rel_ptr as usize + ri * 10;
+            let vaddr = u32::from_le_bytes(coff[rb..rb + 4].try_into().unwrap());
+            let rtype = u16::from_le_bytes(coff[rb + 8..rb + 10].try_into().unwrap());
+            assert_eq!(vaddr, (ri * 8) as u32);
+            assert_eq!(rtype, 0x0001);
+        }
+        let (_, data_rel_ptr, _, data_nrel) = read_coff_sh(2);
+        assert_eq!(data_nrel, 1);
+        assert_eq!(
+            u16::from_le_bytes(coff[data_rel_ptr as usize + 8..data_rel_ptr as usize + 10].try_into().unwrap()),
+            0x0001
+        );
+        let (cd_raw, cd_rel_ptr, _, cd_nrel) = read_coff_sh(3);
+        assert_eq!(cd_nrel, 1);
+        assert_eq!(
+            i64::from_le_bytes(coff[cd_raw as usize..cd_raw as usize + 8].try_into().unwrap()),
+            8
+        );
+        assert_eq!(
+            u16::from_le_bytes(coff[cd_rel_ptr as usize + 8..cd_rel_ptr as usize + 10].try_into().unwrap()),
+            0x0001
+        );
+
+        // Windows JIT must patch vtable_shape[0] -> &impl_double so indirect virtual call works!
+        #[cfg(windows)]
+        {
+            assert_eq!(jit_exec_i64(&res_win, "call_via_vtable", &[21]).unwrap(), 42);
+        }
+
+        // 2. Validate ELF64 `.rela.rodata` and `.rela.data` with R_X86_64_64 (1)
+        let res_sysv = codegen_module_cpu(&m, TargetAbi::SysV).unwrap();
+        let elf = write_elf64_x86_64(&res_sysv);
+        // Sections: [0]=NULL, [1]=.text, [2]=.rodata, [3]=.data, [4]=.rela.text, [5]=.rela.rodata, [6]=.rela.data, [7]=.symtab, [8]=.strtab, [9]=.shstrtab
+        assert_eq!(u16::from_le_bytes([elf[60], elf[61]]), 10);
+        let shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+        let read_sh = |idx: usize| -> (u32, u64, u64, u32, u32, u64) {
+            let b = shoff + idx * 64;
+            (
+                u32::from_le_bytes(elf[b + 4..b + 8].try_into().unwrap()),
+                u64::from_le_bytes(elf[b + 24..b + 32].try_into().unwrap()),
+                u64::from_le_bytes(elf[b + 32..b + 40].try_into().unwrap()),
+                u32::from_le_bytes(elf[b + 40..b + 44].try_into().unwrap()),
+                u32::from_le_bytes(elf[b + 44..b + 48].try_into().unwrap()),
+                u64::from_le_bytes(elf[b + 56..b + 64].try_into().unwrap()),
+            )
+        };
+        let (rr_ty, rr_off, rr_sz, rr_link, rr_info, rr_entsz) = read_sh(5);
+        assert_eq!(rr_ty, 4); // SHT_RELA
+        assert_eq!(rr_sz, 3 * 24); // 2 in vtable_shape + 1 in weak_vtable
+        assert_eq!(rr_link, 7); // .symtab
+        assert_eq!(rr_info, 2); // .rodata
+        assert_eq!(rr_entsz, 24);
+        // Second entry in .rela.rodata has r_offset=8, r_type=1 (R_X86_64_64), r_addend=16
+        let r1 = rr_off as usize + 24;
+        assert_eq!(u64::from_le_bytes(elf[r1..r1 + 8].try_into().unwrap()), 8);
+        assert_eq!(u64::from_le_bytes(elf[r1 + 8..r1 + 16].try_into().unwrap()) & 0xFFFF_FFFF, 1);
+        assert_eq!(i64::from_le_bytes(elf[r1 + 16..r1 + 24].try_into().unwrap()), 16);
+
+        let (rd_ty, rd_off, rd_sz, rd_link, rd_info, rd_entsz) = read_sh(6);
+        assert_eq!(rd_ty, 4); // SHT_RELA
+        assert_eq!(rd_sz, 24);
+        assert_eq!(rd_link, 7); // .symtab
+        assert_eq!(rd_info, 3); // .data
+        assert_eq!(rd_entsz, 24);
+        assert_eq!(u64::from_le_bytes(elf[rd_off as usize + 8..rd_off as usize + 16].try_into().unwrap()) & 0xFFFF_FFFF, 1);
+    }
+
+    #[test]
+    fn arm_thumb2_codegen_and_elf32_em_arm_writer() {
+        use gpucxx_ir::{DataReloc, DataSymbol};
+
+        let mut m = IrModule::default();
+        m.extern_symbols.push("arm_ext_log".into()); // 0
+        m.extern_symbols.push("arm_const".into());   // 1
+        m.data_symbols.push(DataSymbol {
+            name: "arm_const".into(),
+            align: 4,
+            bytes: 0x1234_5678u32.to_le_bytes().to_vec(),
+            writable: false,
+            linkage: SymbolLinkage::Internal,
+            relocs: Vec::new(),
+        });
+        m.data_symbols.push(DataSymbol {
+            name: "arm_vtable".into(),
+            align: 4,
+            bytes: vec![0u8; 4],
+            writable: false,
+            linkage: SymbolLinkage::External,
+            relocs: vec![DataReloc {
+                offset: 0,
+                symbol: "fib_arm".into(),
+                addend: 0,
+            }],
+        });
+
+        // fn 0: fib_arm(n) (iterative loop + branch fixups)
+        let f_fib = vec![
+            IrInst::new(IrOp::Param, 0, 0, 0, 0),
+            IrInst::new(IrOp::ConstI64, 1, 0, 0, 0),
+            IrInst::new(IrOp::ConstI64, 2, 0, 0, 1),
+            IrInst::new(IrOp::ConstI64, 3, 0, 0, 0),
+            IrInst::new(IrOp::ConstI64, 4, 0, 0, 1),
+            IrInst::new(IrOp::Label, 0, 0, 0, 0),
+            IrInst::new(IrOp::CmpLt, 5, 3, 0, 0),
+            IrInst::new(IrOp::BrIfZero, 0, 5, 0, 1),
+            IrInst::new(IrOp::Add, 6, 1, 2, 0),
+            IrInst::new(IrOp::Copy, 1, 2, 0, 0),
+            IrInst::new(IrOp::Copy, 2, 6, 0, 0),
+            IrInst::new(IrOp::Add, 3, 3, 4, 0),
+            IrInst::new(IrOp::Jmp, 0, 0, 0, 0),
+            IrInst::new(IrOp::Label, 0, 0, 0, 1),
+            IrInst::new(IrOp::Ret, 0, 1, 0, 0),
+        ];
+
+        // fn 1: mcu_entry(x, ptr, fp_bits) -> tests Call, CallExtern, GlobalAddr, AtomicRmw, Fence, FSqrt64
+        let f_entry = vec![
+            IrInst::new(IrOp::Param, 0, 0, 0, 0),
+            IrInst::new(IrOp::Param, 1, 0, 0, 1),
+            IrInst::new(IrOp::Param, 2, 0, 0, 2),
+            IrInst::new(IrOp::Arg, 0, 0, 0, 0),
+            IrInst::new(IrOp::Call, 3, 0, 0, 0),          // fib_arm(x)
+            IrInst::new(IrOp::GlobalAddr, 4, 0, 0, 1),    // &arm_const
+            IrInst::new(IrOp::Arg, 0, 4, 0, 0),
+            IrInst::new(IrOp::CallExtern, 5, 0, 0, 0),    // arm_ext_log(&arm_const)
+            IrInst::new(IrOp::AtomicRmw, 6, 1, 3, 4),     // width=4, subop=Add
+            IrInst::new(IrOp::Fence, 0, 0, 0, 0),         // dmb sy
+            IrInst::new(IrOp::FSqrt64, 7, 2, 0, 0),       // vsqrt.f32
+            IrInst::new(IrOp::Add, 8, 5, 6, 0),
+            IrInst::new(IrOp::Add, 9, 8, 7, 0),
+            IrInst::new(IrOp::Ret, 0, 9, 0, 0),
+        ];
+
+        m.func_names.push("fib_arm".into());
+        m.funcs.push(IrFuncHeader {
+            inst_offset: 0,
+            inst_count: f_fib.len() as u32,
+            reg_count: 7,
+            param_count: 1,
+        });
+        let off1 = f_fib.len() as u32;
+        m.func_names.push("mcu_entry".into());
+        m.funcs.push(IrFuncHeader {
+            inst_offset: off1,
+            inst_count: f_entry.len() as u32,
+            reg_count: 10,
+            param_count: 3,
+        });
+        m.insts.extend(f_fib);
+        m.insts.extend(f_entry);
+
+        let res = codegen_module_cpu(&m, TargetAbi::ArmThumb2M).unwrap();
+        assert_eq!(res.abi, TargetAbi::ArmThumb2M);
+        assert_eq!(res.metas.len(), 2);
+        assert_eq!(res.code.len() % 4, 0);
+        // Verify prologue push.w {r4..r7, lr} (2D E9 F0 40), dmb sy (BF F3 5F 8F), vsqrt.f32 (B1 EE C0 0A)
+        assert_eq!(&res.code[0..4], &[0x2D, 0xE9, 0xF0, 0x40]);
+        assert!(res.code.windows(4).any(|w| w == [0xBF, 0xF3, 0x5F, 0x8F]));
+        assert!(res.code.windows(4).any(|w| w == [0xB1, 0xEE, 0xC0, 0x0A]));
+        assert_eq!(res.relocs.len(), 2);
+
+        let elf = write_elf32_arm_thumb2(&res);
+        assert_eq!(&elf[0..4], b"\x7FELF");
+        assert_eq!(elf[4], 1); // ELFCLASS32
+        assert_eq!(elf[5], 1); // ELFDATA2LSB
+        assert_eq!(u16::from_le_bytes([elf[16], elf[17]]), 1); // ET_REL
+        assert_eq!(u16::from_le_bytes([elf[18], elf[19]]), 40); // EM_ARM
+        assert_eq!(u32::from_le_bytes(elf[36..40].try_into().unwrap()), 0x0500_0400); // EABI5 | HARD_FLOAT
+
+        let shoff = u32::from_le_bytes(elf[32..36].try_into().unwrap()) as usize;
+        let shnum = u16::from_le_bytes([elf[48], elf[49]]) as usize;
+        let shstrndx = u16::from_le_bytes([elf[50], elf[51]]) as usize;
+        // [0] NULL, [1] .text, [2] .rodata, [3] .rel.text, [4] .rel.rodata, [5] .ARM.attributes, [6] .symtab, [7] .strtab, [8] .shstrtab
+        assert_eq!(shnum, 9);
+        assert_eq!(shstrndx, 8);
+        assert_eq!(elf.len(), shoff + shnum * 40);
+
+        let read_sh32 = |idx: usize| -> (u32, u32, u32, u32, u32) {
+            let b = shoff + idx * 40;
+            (
+                u32::from_le_bytes(elf[b + 4..b + 8].try_into().unwrap()),
+                u32::from_le_bytes(elf[b + 16..b + 20].try_into().unwrap()),
+                u32::from_le_bytes(elf[b + 20..b + 24].try_into().unwrap()),
+                u32::from_le_bytes(elf[b + 24..b + 28].try_into().unwrap()),
+                u32::from_le_bytes(elf[b + 28..b + 32].try_into().unwrap()),
+            )
+        };
+
+        // Check .rel.text: SHT_REL (9), R_ARM_ABS32 (2) for GlobalAddr & R_ARM_THM_CALL (10) for CallExtern
+        let (rt_ty, rt_off, rt_sz, rt_link, rt_info) = read_sh32(3);
+        assert_eq!(rt_ty, 9);
+        assert_eq!(rt_sz, 16);
+        assert_eq!(rt_link, 6); // .symtab
+        assert_eq!(rt_info, 1); // .text
+        let r0_info = u32::from_le_bytes(elf[rt_off as usize + 4..rt_off as usize + 8].try_into().unwrap());
+        let r1_info = u32::from_le_bytes(elf[rt_off as usize + 12..rt_off as usize + 16].try_into().unwrap());
+        assert_eq!(r0_info & 0xFF, 2);  // R_ARM_ABS32
+        assert_eq!(r1_info & 0xFF, 10); // R_ARM_THM_CALL
+
+        // Check .ARM.attributes (SHT_ARM_ATTRIBUTES = 0x70000003, starts with 'A' + len + "aeabi\0")
+        let (attr_ty, attr_off, attr_sz, _, _) = read_sh32(5);
+        assert_eq!(attr_ty, 0x7000_0003);
+        assert!(attr_sz >= 20);
+        assert_eq!(elf[attr_off as usize], b'A');
+        assert_eq!(&elf[attr_off as usize + 5..attr_off as usize + 11], b"aeabi\0");
+
+        // Check .symtab: STT_FUNC symbols must have Thumb bit (`st_value & 1 == 1`)!
+        let (sym_ty, sym_off, sym_sz, _, first_global) = read_sh32(6);
+        assert_eq!(sym_ty, 2);
+        let nsyms = (sym_sz / 16) as usize;
+        assert_eq!(first_global, 2); // [0]=UNDEF, [1]=arm_const (LOCAL)
+        let mut func_syms_checked = 0;
+        for si in 1..nsyms {
+            let sb = sym_off as usize + si * 16;
+            let st_value = u32::from_le_bytes(elf[sb + 4..sb + 8].try_into().unwrap());
+            let st_info = elf[sb + 12];
+            let stype = st_info & 0x0F;
+            if stype == 2 {
+                assert_eq!(st_value & 1, 1, "ARM Thumb-2 STT_FUNC symbol #{si} must set Thumb bit (st_value | 1)");
+                func_syms_checked += 1;
+            }
+        }
+        assert_eq!(func_syms_checked, 2);
     }
 }

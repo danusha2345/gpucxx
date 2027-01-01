@@ -19,9 +19,9 @@ C++ builds are notoriously slow — large translation units spend seconds in lex
 
 ---
 
-## Verified `v0.7.0` Benchmarks (Live 1× & 2× RTX 3090 · 154.3 MLOC/s · 6.33 GB/s · Direct `.obj` Replace)
+## Verified `v0.8.0` Benchmarks (x86-64 + ARM Cortex-M Thumb-2 · Live 1× & 2× RTX 3090 · 154.3 MLOC/s)
 
-> **Hardware & verification transparency:** GPU benchmarks were measured live on **`AMD EPYC 9J15 (32C/64T)` + `2× NVIDIA GeForce RTX 3090 (24 GB each / 48 GB VRAM)`**; host `clang++ 23.1.5` & `g++ 14.2.0` baselines were measured on **`AMD Ryzen 9 7950X (16C/32T)`**. **`v0.7.0`** adds pinned host staging (`cuMemHostAlloc`), reusable VRAM pools, async CUDA Streams, LPT function scheduling, multi-threaded `gpucxx-llvm` (`2.2×` faster `ll_parse` on `duckdb/vector_hash.cpp`), RAM-pipe IR emission, safe opt-in **`GPUCXX_DIRECT_REPLACE=1`** (`17/30` `libzstd` C units replaced directly without running LLVM's x86-64 backend!), daemon 128-bit content-addressed `.obj` cache + concurrent GPU micro-batching, and parallel `corpus` disk I/O (`3.4×` faster). See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for full logs and reproduction commands.
+> **Hardware & verification transparency:** GPU benchmarks were measured live on **`AMD EPYC 9J15 (32C/64T)` + `2× NVIDIA GeForce RTX 3090 (24 GB each / 48 GB VRAM)`**; host `clang++ 23.1.5` & `g++ 14.2.0` baselines were measured on **`AMD Ryzen 9 7950X (16C/32T)`**. **`v0.8.0`** adds a full **ARM Cortex-M4/M7/H7 Thumb-2 (`ARMv7E-M` + VFP) GPU backend (`k_ir_to_thumb2`, `0 B` spills) & `ELF32 EM_ARM` `.o` emitter** (verified live on RTX 3090 `--backend verify` with real **Betaflight** flight-controller `crc.c` **`9/9 = 100%`** + `llvm-objdump` disassembly, plus `arm-none-eabi-gcc` wrapper support), **`.rdata`/`.data` pointer relocations (`IMAGE_REL_AMD64_ADDR64` / `R_X86_64_64`)** for C function-pointer dispatch tables & Itanium C++ vtables, wide SIMD vector GEPs, and Track A `enum class`/`auto`/`static`/local array initializers. See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for full logs and reproduction commands.
 
 ### 1. Head-to-Head Compilation Speed (100% VRAM E2E on 1× & 2× RTX 3090 vs CPU / `clang++` / `g++`)
 
@@ -72,10 +72,10 @@ End-to-end builds with `GPUCXX_LLVM_OFFLOAD=1` and zero modifications to upstrea
 
 ### 4. Universal CUDA Kernel Fatbin (`ptxas` Verified)
 
-- **Artifact:** `cuda/gpucxx_kernels.fatbin` (**`6.69 MiB`** / `7,009,984 B`)
+- **Artifact:** `cuda/gpucxx_kernels.fatbin` (**`8.63 MiB`** / `9,045,688 B`)
 - **Targets:** `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_100`, `sm_120` + `compute_75` PTX fallback
-- **Kernels:** All **16 CUDA `__global__` kernels** compile cleanly with **`0 B` register spills** (`0 bytes spill stores, 0 bytes spill loads`) across the entire pipeline (including hardware `lock xadd`/`lock cmpxchg`/`mfence` atomics, SSE2 `sqrtsd`, `CallExtern`, `GlobalAddr`, `CallIndirect`, deterministic zero-atomic GPU relocations, 16-param stack args, `StackAddr`, 256 labels / 512 fixups).
-- **Cross-Platform Verified:** Windows x64 (`95/95` tests PASS, `0` warnings, Win64 COFF COMDAT + `.data` + JIT + `GPUCXX_DIRECT_REPLACE=1` + live `2× RTX 3090`) & Linux x64 (`rust:1.85-slim` Docker, `85/85` tests PASS, `RUSTFLAGS="-D warnings"` `0` warnings, SysV ELF64 `STB_WEAK`/`STB_LOCAL`).
+- **Kernels:** All **17 CUDA `__global__` kernels** (16 x86-64 + pipeline kernels + **`k_ir_to_thumb2`** for ARM Cortex-M Thumb-2) compile cleanly with **`0 B` register spills** (`0 bytes spill stores, 0 bytes spill loads`) across the entire pipeline.
+- **Cross-Platform Verified:** Windows x64 (`114/114` tests PASS, `0` warnings, Win64 COFF COMDAT + `.rdata`/`.data` `ADDR64` relocs + `ELF32 EM_ARM` + JIT + `GPUCXX_DIRECT_REPLACE=1` + live `2× RTX 3090`) & Linux x64 (`rust:1.85-slim` Docker, `93/93` tests PASS, `RUSTFLAGS="-D warnings"` `0` warnings, SysV ELF64 `STB_WEAK`/`STB_LOCAL` + `.rela.rodata`/`.rela.data` + `ELF32 EM_ARM`).
 
 ---
 
