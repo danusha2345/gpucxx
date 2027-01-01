@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 568" width="920" height="568" role="img" aria-label="gpucxx v0.7.0 Live Benchmarks: AMD EPYC 9J15 vs 1x and 2x NVIDIA RTX 3090">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 718" width="920" height="718" role="img" aria-label="gpucxx v0.9.0 Live Benchmarks: AMD EPYC 9J15 vs 1x and 2x NVIDIA RTX 3090 and Real-Project Adaptive RAM Cache">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0%" stop-color="#0d1117"/>
@@ -18,10 +18,10 @@
     </style>
   </defs>
 
-  <rect x="0" y="0" width="920" height="568" rx="14" fill="url(#bg)" stroke="#30363d" stroke-width="1.5"/>
+  <rect x="0" y="0" width="920" height="718" rx="14" fill="url(#bg)" stroke="#30363d" stroke-width="1.5"/>
 
   <!-- Header -->
-  <text x="24" y="34" class="title">gpucxx v0.8.0 — CUDA C/C++ &amp; ARM Thumb-2 Compiler (14.87M LOC · 2× RTX 3090)</text>
+  <text x="24" y="34" class="title">gpucxx v0.9.0 — CUDA C/C++ &amp; ARM Thumb-2 Compiler + Adaptive RAM Cache</text>
   <text x="24" y="54" class="sub">GPU Stand: AMD EPYC 9J15 (32C/64T) + 2× NVIDIA GeForce RTX 3090 (48 GB) · Host Compilers: Ryzen 9 7950X (16C/32T)</text>
 
   <!-- Legend -->
@@ -211,5 +211,42 @@
   <rect x="128" y="508" width="3.0" height="7" rx="2" class="g1"/>
   <text x="680" y="512" class="mono">364 → <tspan fill="#38bdf8">3.26 ms</tspan> <tspan fill="#22c55e">(112×)</tspan></text>
 
-  <text x="24" y="546" class="muted">v0.8.0: x86-64 COFF/ELF64 + ARM Cortex-M Thumb-2 ELF32 (Betaflight crc.c 9/9 on RTX 3090) · DataReloc vtables · 17 CUDA kernels (0 B spills)</text>
+  <!-- REAL-PROJECT BUILD PANEL: Adaptive RAM Cache + Single-Pass IR Fallback (v0.9.0) -->
+  <line x1="24" y1="532" x2="896" y2="532" stroke="#30363d" stroke-width="1"/>
+  <text x="24" y="554" class="sec">Real-Project Full Builds (v0.9.0 Adaptive RAM Cache · Native vs gpucxx)</text>
+  <text x="896" y="554" text-anchor="end" class="muted">100% RAM hits · auto-sized 25% free RAM</text>
+
+  <!-- zstd (Ninja + clang): 2081 -> 181 ms (11.5x) -->
+  <text x="24" y="582" class="lbl">zstd (Ninja)</text>
+  <rect x="195" y="569" width="440" height="6.5" rx="2" class="track"/>
+  <rect x="195" y="569" width="440.0" height="6.5" rx="2" class="cpu"/>
+  <rect x="195" y="577" width="440" height="6.5" rx="2" class="track"/>
+  <rect x="195" y="577" width="38.3" height="6.5" rx="2" class="g2"/>
+  <text x="647" y="581" class="mono">2.08 s → <tspan fill="#22c55e">0.18 s (11.5×)</tspan> <tspan class="muted">cold 1.21×</tspan></text>
+
+  <!-- Betaflight Linux Docker LTO=no: 18141 -> 1951 ms (9.30x) -->
+  <text x="24" y="611" class="lbl">Betaflight Linux (LTO=no)</text>
+  <rect x="195" y="598" width="440" height="6.5" rx="2" class="track"/>
+  <rect x="195" y="598" width="440.0" height="6.5" rx="2" class="cpu"/>
+  <rect x="195" y="606" width="440" height="6.5" rx="2" class="track"/>
+  <rect x="195" y="606" width="47.3" height="6.5" rx="2" class="g2"/>
+  <text x="647" y="610" class="mono">18.14 s → <tspan fill="#22c55e">1.95 s (9.30×)</tspan> <tspan class="muted">545/545 hits</tspan></text>
+
+  <!-- fmt (Ninja + clang++): 1414 -> 190 ms (7.44x) -->
+  <text x="24" y="640" class="lbl">{fmt} C++20 (Ninja)</text>
+  <rect x="195" y="627" width="440" height="6.5" rx="2" class="track"/>
+  <rect x="195" y="627" width="440.0" height="6.5" rx="2" class="cpu"/>
+  <rect x="195" y="635" width="440" height="6.5" rx="2" class="track"/>
+  <rect x="195" y="635" width="59.1" height="6.5" rx="2" class="g2"/>
+  <text x="647" y="639" class="mono">1.41 s → <tspan fill="#22c55e">0.19 s (7.44×)</tspan> <tspan class="muted">100% hits</tspan></text>
+
+  <!-- Betaflight EPYC 64T + 2x RTX 3090 (Windows Ninja): 3306 -> 1026 ms (3.22x) -->
+  <text x="24" y="669" class="lbl">Betaflight EPYC (64T)</text>
+  <rect x="195" y="656" width="440" height="6.5" rx="2" class="track"/>
+  <rect x="195" y="656" width="440.0" height="6.5" rx="2" class="cpu"/>
+  <rect x="195" y="664" width="440" height="6.5" rx="2" class="track"/>
+  <rect x="195" y="664" width="136.6" height="6.5" rx="2" class="g2"/>
+  <text x="647" y="668" class="mono">3.31 s → <tspan fill="#22c55e">1.03 s (3.22×)</tspan> <tspan class="muted">2× RTX 3090</tspan></text>
+
+  <text x="24" y="699" class="muted">v0.9.0: Adaptive RAM daemon cache (128 MiB–8 GiB) · Single-pass clang -x ir · Compact ARM Thumb-2 --gc-sections · 17 CUDA kernels (0 B spills)</text>
 </svg>

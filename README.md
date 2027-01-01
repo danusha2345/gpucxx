@@ -30,11 +30,13 @@ C++ builds are notoriously slow — large translation units spend seconds in lex
 
 ### 0. Universal Real-Project Build Acceleration (`v0.9.0` Adaptive RAM Cache + Single-Pass IR Fallback)
 
-| Upstream Project / Toolchain | Native Baseline | `gpucxx` Cold (`DIRECT_REPLACE` + Single-Pass IR) | **`gpucxx` Warm Adaptive RAM Cache** | Speedup / Verification |
+| Upstream Project / Toolchain | Native Baseline | `gpucxx` Cold (`DIRECT_REPLACE` / Populate RAM) | **`gpucxx` Warm Adaptive RAM Cache** | Speedup / Verification |
 | --- | ---: | ---: | ---: | :--- |
-| **`facebook/zstd`** (`libzstd_static`, 30 C units, Ninja + `clang`) | `2,081 ms` | **`1,715 ms` (`1.21×` faster cold!)** | **`181 ms`** | **`11.5×`** (`30/30` RAM hits, valid `zstd_static.lib`) |
-| **`fmtlib/fmt`** (`fmt.lib` + `fmt-c.lib`, C++20, Ninja + `clang++`) | `1,414 ms` | `1,836 ms` | **`190 ms`** | **`7.44×`** (`100%` RAM hits) |
-| **`betaflight/betaflight`** (`STM32H743`, 544 files, `arm-none-eabi-gcc 13.3.1` MSYS2 `make`) | `30.34 s` | `32.41 s` (populate `12.18 MiB` RAM) | **`27.33 s`** (`~25 s` MSYS2 `make` fork) | **`545/545` (`100%`) RAM hits**, **bit-exact `.hex` (`1,861,502 B`)** |
+| **`facebook/zstd`** (`libzstd_static`, 30 C units, Windows Ninja + `clang`) | `2,081 ms` | **`1,715 ms` (`1.21×` faster cold!)** | **`181 ms`** | **`11.5×`** (`30/30` RAM hits, valid `zstd_static.lib`) |
+| **`betaflight/betaflight`** (`STM32H743`, 549 targets, **official Linux Docker `make`**, `LTO=no`) | `18.14 s` | `16.31 s` (`12.09 MiB` RAM) | **`1.95 s`** | **`9.30×`** (`545/545` RAM hits, valid `1.86 MB` `.hex`) |
+| **`fmtlib/fmt`** (`fmt.lib` + `fmt-c.lib`, C++20, Windows Ninja + `clang++`) | `1,414 ms` | `1,836 ms` | **`190 ms`** | **`7.44×`** (`100%` RAM hits) |
+| **`betaflight/betaflight`** (`STM32H743`, 549 targets, **EPYC 9J15 64T + `2× RTX 3090`**, Windows Ninja) | `3.31 s` | `3.11 s` (`12.18 MiB` RAM) | **`1.03 s`** | **`3.22×`** (`545/545` RAM hits, `8 GiB` auto-budget, valid `1.86 MB` `.hex`) |
+| **`betaflight/betaflight`** (`STM32H743`, 549 targets, **official Linux Docker `make`**, `LTO=yes` default) | `17.03 s` | `17.49 s` (`32.23 MiB` RAM) | **`5.98 s`** | **`2.85×`** (`~4.2 s` in `arm-none-eabi-ld` LTO link, valid `1.98 MB` `.hex`) |
 
 ### 1. Head-to-Head Compilation Speed (100% VRAM E2E on 1× & 2× RTX 3090 vs CPU / `clang++` / `g++`)
 
