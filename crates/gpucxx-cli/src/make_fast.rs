@@ -27,9 +27,14 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::thread;
-use std::time::Instant;
+use std::time::{Instant, UNIX_EPOCH};
 
 use crate::wrapper::{extract_output_obj, is_cxx_compiler, run_wrapper};
+
+const FNV1A_128_OFFSET: u128 = 0x6c62272e07bb014262b821756295c58d;
+const FNV1A_128_PRIME: u128 = 0x0000000001000000000000000000013b;
+const MAKE_PLAN_MAGIC: &[u8; 8] = b"GCMP0001";
+const MAX_CACHED_RSP_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MakeFastOptions {
@@ -39,6 +44,8 @@ struct MakeFastOptions {
     dry_run: bool,
     verbose: bool,
     keep_going: bool,
+    no_cache: bool,
+    no_plan_cache: bool,
     make_args: Vec<String>,
 }
 
@@ -95,6 +102,8 @@ fn parse_make_fast_args(args: &[String]) -> Result<MakeFastOptions, String> {
         dry_run: false,
         verbose: false,
         keep_going: false,
+        no_cache: false,
+        no_plan_cache: false,
         make_args: Vec::new(),
     };
 
@@ -120,6 +129,14 @@ fn parse_make_fast_args(args: &[String]) -> Result<MakeFastOptions, String> {
             }
             "--keep-going" | "-k" => {
                 opts.keep_going = true;
+                i += 1;
+            }
+            "--no-cache" => {
+                opts.no_cache = true;
+                i += 1;
+            }
+            "--no-plan-cache" => {
+                opts.no_plan_cache = true;
                 i += 1;
             }
             "--make" => {
@@ -176,6 +193,8 @@ pub fn print_make_fast_help() {
          \x20 --dry-run             Parse and print the execution plan without running\n\
          \x20 -v, --verbose         Print each executed command\n\
          \x20 -k, --keep-going      Continue compiling other units on failure\n\
+         \x20 --no-cache            Disable default GPUCXX_CACHE=1 & GPUCXX_DAEMON=auto\n\
+         \x20 --no-plan-cache       Bypass cached `make -n` plan and re-evaluate Makefile\n\
          \x20 --                    Forward all remaining arguments verbatim to `make -n`\n\n\
          All unrecognized arguments (e.g. `TARGET=STM32H743`, `LTO=no`, `all`) are\n\
          forwarded verbatim to `<make> -n`."
@@ -969,6 +988,325 @@ fn ensure_plan_directories(plan: &MakePlan) -> Result<(), String> {
     Ok(())
 }
 
+fn fnv1a_128_update(mut hash: u128, bytes: &[u8]) -> u128 {
+    for &b in bytes {
+        hash ^= b as u128;
+        hash = hash.wrapping_mul(FNV1A_128_PRIME);
+    }
+    hash
+}
+
+fn fnv1a_128_u64(hash: u128, v: u64) -> u128 {
+    fnv1a_128_update(hash, &v.to_le_bytes())
+}
+
+fn make_plan_cache_dir() -> PathBuf {
+    if let Ok(dir) = env::var("GPUCXX_MAKEPLAN_CACHE_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    env::temp_dir().join("gpucxx_makeplan_cache")
+}
+
+fn is_build_definition_file(name: &str) -> bool {
+    matches!(
+        name,
+        "Makefile" | "GNUmakefile" | "makefile" | "CMakeLists.txt" | "Kconfig"
+    ) || name.ends_with(".mk")
+        || name.ends_with(".mak")
+}
+
+fn should_skip_scan_dir(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | ".hg"
+            | ".svn"
+            | "obj"
+            | "build"
+            | "target"
+            | "dist"
+            | "node_modules"
+            | "out"
+            | ".cache"
+            | ".vscode"
+            | ".idea"
+    )
+}
+
+fn collect_build_files_recursive(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<(String, u64, u128)>,
+) {
+    if depth > 6 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let name_os = entry.file_name();
+        let name = name_os.to_string_lossy();
+        if ft.is_dir() {
+            if !should_skip_scan_dir(&name) {
+                collect_build_files_recursive(root, &path, depth + 1, out);
+            }
+        } else if ft.is_file() && is_build_definition_file(&name) {
+            if let Ok(meta) = entry.metadata() {
+                let mtime_ns = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.push((rel, meta.len(), mtime_ns));
+            }
+        }
+    }
+}
+
+fn compute_make_plan_key(cwd: &Path, make_bin: &Path, make_args: &[String]) -> String {
+    let mut h = FNV1A_128_OFFSET;
+    h = fnv1a_128_update(h, MAKE_PLAN_MAGIC);
+    h = fnv1a_128_update(h, cwd.to_string_lossy().as_bytes());
+    h = fnv1a_128_update(h, &[0]);
+    h = fnv1a_128_update(h, make_bin.to_string_lossy().as_bytes());
+    h = fnv1a_128_update(h, &[0]);
+    if let Ok(meta) = fs::metadata(make_bin) {
+        h = fnv1a_128_u64(h, meta.len());
+    }
+    h = fnv1a_128_u64(h, make_args.len() as u64);
+    for a in make_args {
+        h = fnv1a_128_u64(h, a.len() as u64);
+        h = fnv1a_128_update(h, a.as_bytes());
+    }
+    let mut build_files = Vec::new();
+    collect_build_files_recursive(cwd, cwd, 0, &mut build_files);
+    build_files.sort_by(|a, b| a.0.cmp(&b.0));
+    h = fnv1a_128_u64(h, build_files.len() as u64);
+    for (rel, len, mtime_ns) in build_files {
+        h = fnv1a_128_u64(h, rel.len() as u64);
+        h = fnv1a_128_update(h, rel.as_bytes());
+        h = fnv1a_128_u64(h, len);
+        h = fnv1a_128_update(h, &mtime_ns.to_le_bytes());
+    }
+    format!("{h:032x}")
+}
+
+fn collect_seq_response_files(plan: &MakePlan) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut maybe_capture = |raw: &str| {
+        if let Some(rest) = raw.strip_prefix('@') {
+            if !rest.is_empty() && seen.insert(rest.to_string()) {
+                let p = PathBuf::from(rest);
+                if let Ok(meta) = fs::metadata(&p) {
+                    if meta.is_file() && meta.len() <= MAX_CACHED_RSP_BYTES {
+                        if let Ok(bytes) = fs::read(&p) {
+                            out.push((p, bytes));
+                        }
+                    }
+                }
+            }
+        }
+    };
+    for job in &plan.seq_jobs {
+        match job {
+            SeqJob::Direct { args, .. } => {
+                for a in args {
+                    maybe_capture(a);
+                }
+            }
+            SeqJob::Shell { command } => {
+                for tok in command.split_whitespace() {
+                    let clean = tok.trim_matches(|c| c == '\'' || c == '"');
+                    maybe_capture(clean);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn write_bytes_field(buf: &mut Vec<u8>, bytes: &[u8]) {
+    buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+fn write_str_field(buf: &mut Vec<u8>, s: &str) {
+    write_bytes_field(buf, s.as_bytes());
+}
+
+fn read_u32_field(data: &[u8], pos: &mut usize) -> Option<u32> {
+    let end = pos.checked_add(4)?;
+    let slice = data.get(*pos..end)?;
+    *pos = end;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_bytes_field<'a>(data: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let len = read_u32_field(data, pos)? as usize;
+    let end = pos.checked_add(len)?;
+    let slice = data.get(*pos..end)?;
+    *pos = end;
+    Some(slice)
+}
+
+fn read_str_field(data: &[u8], pos: &mut usize) -> Option<String> {
+    let bytes = read_bytes_field(data, pos)?;
+    std::str::from_utf8(bytes).ok().map(|s| s.to_string())
+}
+
+fn serialize_make_plan(plan: &MakePlan, rsp_files: &[(PathBuf, Vec<u8>)]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(64 * 1024);
+    buf.extend_from_slice(MAKE_PLAN_MAGIC);
+    buf.extend_from_slice(&(plan.mkdir_dirs.len() as u32).to_le_bytes());
+    for d in &plan.mkdir_dirs {
+        write_str_field(&mut buf, &d.to_string_lossy());
+    }
+    buf.extend_from_slice(&(plan.compile_jobs.len() as u32).to_le_bytes());
+    for job in &plan.compile_jobs {
+        write_str_field(&mut buf, &job.compiler);
+        write_str_field(&mut buf, &job.output_obj.to_string_lossy());
+        buf.extend_from_slice(&(job.args.len() as u32).to_le_bytes());
+        for a in &job.args {
+            write_str_field(&mut buf, a);
+        }
+    }
+    buf.extend_from_slice(&(plan.seq_jobs.len() as u32).to_le_bytes());
+    for job in &plan.seq_jobs {
+        match job {
+            SeqJob::Direct { program, args } => {
+                buf.push(0);
+                write_str_field(&mut buf, program);
+                buf.extend_from_slice(&(args.len() as u32).to_le_bytes());
+                for a in args {
+                    write_str_field(&mut buf, a);
+                }
+            }
+            SeqJob::Shell { command } => {
+                buf.push(1);
+                write_str_field(&mut buf, command);
+            }
+        }
+    }
+    buf.extend_from_slice(&(rsp_files.len() as u32).to_le_bytes());
+    for (path, bytes) in rsp_files {
+        write_str_field(&mut buf, &path.to_string_lossy());
+        write_bytes_field(&mut buf, bytes);
+    }
+    buf
+}
+
+fn deserialize_make_plan(data: &[u8]) -> Option<(MakePlan, Vec<(PathBuf, Vec<u8>)>)> {
+    if data.get(0..8) != Some(MAKE_PLAN_MAGIC.as_slice()) {
+        return None;
+    }
+    let mut pos = 8usize;
+    let num_dirs = read_u32_field(data, &mut pos)? as usize;
+    let mut mkdir_dirs = Vec::with_capacity(num_dirs);
+    for _ in 0..num_dirs {
+        mkdir_dirs.push(PathBuf::from(read_str_field(data, &mut pos)?));
+    }
+    let num_compile = read_u32_field(data, &mut pos)? as usize;
+    let mut compile_jobs = Vec::with_capacity(num_compile);
+    for _ in 0..num_compile {
+        let compiler = read_str_field(data, &mut pos)?;
+        let output_obj = PathBuf::from(read_str_field(data, &mut pos)?);
+        let argc = read_u32_field(data, &mut pos)? as usize;
+        let mut args = Vec::with_capacity(argc);
+        for _ in 0..argc {
+            args.push(read_str_field(data, &mut pos)?);
+        }
+        compile_jobs.push(CompileJob {
+            compiler,
+            args,
+            output_obj,
+        });
+    }
+    let num_seq = read_u32_field(data, &mut pos)? as usize;
+    let mut seq_jobs = Vec::with_capacity(num_seq);
+    for _ in 0..num_seq {
+        let kind = *data.get(pos)?;
+        pos += 1;
+        match kind {
+            0 => {
+                let program = read_str_field(data, &mut pos)?;
+                let argc = read_u32_field(data, &mut pos)? as usize;
+                let mut args = Vec::with_capacity(argc);
+                for _ in 0..argc {
+                    args.push(read_str_field(data, &mut pos)?);
+                }
+                seq_jobs.push(SeqJob::Direct { program, args });
+            }
+            1 => {
+                let command = read_str_field(data, &mut pos)?;
+                seq_jobs.push(SeqJob::Shell { command });
+            }
+            _ => return None,
+        }
+    }
+    let num_rsp = read_u32_field(data, &mut pos)? as usize;
+    let mut rsp_files = Vec::with_capacity(num_rsp);
+    for _ in 0..num_rsp {
+        let p = PathBuf::from(read_str_field(data, &mut pos)?);
+        let bytes = read_bytes_field(data, &mut pos)?.to_vec();
+        rsp_files.push((p, bytes));
+    }
+    if pos != data.len() {
+        return None;
+    }
+    Some((
+        MakePlan {
+            mkdir_dirs,
+            compile_jobs,
+            seq_jobs,
+        },
+        rsp_files,
+    ))
+}
+
+fn load_cached_make_plan(
+    cache_dir: &Path,
+    key: &str,
+) -> Option<(MakePlan, Vec<(PathBuf, Vec<u8>)>)> {
+    let path = cache_dir.join(format!("{key}.gcmp"));
+    let data = fs::read(&path).ok()?;
+    deserialize_make_plan(&data)
+}
+
+fn save_cached_make_plan(
+    cache_dir: &Path,
+    key: &str,
+    plan: &MakePlan,
+    rsp_files: &[(PathBuf, Vec<u8>)],
+) {
+    if fs::create_dir_all(cache_dir).is_err() {
+        return;
+    }
+    let dest = cache_dir.join(format!("{key}.gcmp"));
+    let tmp = cache_dir.join(format!("{key}.gcmp.tmp.{}", std::process::id()));
+    let bytes = serialize_make_plan(plan, rsp_files);
+    if fs::write(&tmp, &bytes).is_ok() {
+        if fs::rename(&tmp, &dest).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+}
+
 pub fn cmd_make_fast(args: &[String]) -> Result<(), String> {
     let opts = parse_make_fast_args(args)?;
     if opts.show_help {
@@ -976,36 +1314,95 @@ pub fn cmd_make_fast(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
+    // Enable adaptive L1 RAM / L2 Disk caching + auto-daemon by default inside
+    // `make-fast` unless explicitly disabled via `--no-cache` or env vars.
+    if !opts.no_cache {
+        if env::var_os("GPUCXX_CACHE").is_none() {
+            unsafe {
+                env::set_var("GPUCXX_CACHE", "1");
+            }
+        }
+        if env::var_os("GPUCXX_DAEMON").is_none() {
+            unsafe {
+                env::set_var("GPUCXX_DAEMON", "auto");
+            }
+        }
+    }
+
     let total_start = Instant::now();
     let make_bin = discover_make_binary(opts.make_bin.as_deref())?;
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let plan_cache_dir = make_plan_cache_dir();
+    let plan_key = compute_make_plan_key(&cwd, &make_bin, &opts.make_args);
 
-    if opts.verbose {
-        eprintln!(
-            "[gpucxx make-fast] dry-run: {} -n {}",
-            make_bin.display(),
-            opts.make_args.join(" ")
-        );
-    }
+    let plan_start = Instant::now();
+    let mut plan_cached = false;
+    let mut cached_rsp_files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    let plan = if !opts.no_plan_cache {
+        if let Some((cached_plan, rsp)) = load_cached_make_plan(&plan_cache_dir, &plan_key) {
+            plan_cached = true;
+            cached_rsp_files = rsp;
+            cached_plan
+        } else {
+            if opts.verbose {
+                eprintln!(
+                    "[gpucxx make-fast] dry-run: {} -n {}",
+                    make_bin.display(),
+                    opts.make_args.join(" ")
+                );
+            }
+            let output = Command::new(&make_bin)
+                .arg("-n")
+                .args(&opts.make_args)
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| format!("failed to run `{} -n`: {e}", make_bin.display()))?;
 
-    let output = Command::new(&make_bin)
-        .arg("-n")
-        .args(&opts.make_args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("failed to run `{} -n`: {e}", make_bin.display()))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let code = output.status.code().unwrap_or(1);
+                return Err(format!(
+                    "`{} -n` failed with exit code {code}:\n{}",
+                    make_bin.display(),
+                    stderr.trim()
+                ));
+            }
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let parsed = parse_make_dry_run(&stdout);
+            if !parsed.compile_jobs.is_empty() {
+                let rsp = collect_seq_response_files(&parsed);
+                save_cached_make_plan(&plan_cache_dir, &plan_key, &parsed, &rsp);
+            }
+            parsed
+        }
+    } else {
+        if opts.verbose {
+            eprintln!(
+                "[gpucxx make-fast] dry-run: {} -n {}",
+                make_bin.display(),
+                opts.make_args.join(" ")
+            );
+        }
+        let output = Command::new(&make_bin)
+            .arg("-n")
+            .args(&opts.make_args)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("failed to run `{} -n`: {e}", make_bin.display()))?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let code = output.status.code().unwrap_or(1);
-        return Err(format!(
-            "`{} -n` failed with exit code {code}:\n{}",
-            make_bin.display(),
-            stderr.trim()
-        ));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let plan = parse_make_dry_run(&stdout);
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let code = output.status.code().unwrap_or(1);
+            return Err(format!(
+                "`{} -n` failed with exit code {code}:\n{}",
+                make_bin.display(),
+                stderr.trim()
+            ));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        parse_make_dry_run(&stdout)
+    };
+    let plan_ms = plan_start.elapsed().as_millis();
 
     if opts.dry_run {
         println!(
@@ -1107,6 +1504,19 @@ pub fn cmd_make_fast(args: &[String]) -> Result<(), String> {
         ));
     }
 
+    // Restore any cached `@response_file` needed by sequential link/post steps
+    // (e.g. Betaflight `obj/main/betaflight_STM32H743.elf.args` after `rm -rf obj`).
+    for (rsp_path, rsp_bytes) in &cached_rsp_files {
+        if !rsp_path.is_file() {
+            if let Some(parent) = rsp_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = fs::create_dir_all(parent);
+                }
+            }
+            let _ = fs::write(rsp_path, rsp_bytes);
+        }
+    }
+
     // Phase 2: Sequential link / post-build steps.
     let seq_start = Instant::now();
     for (idx, seq) in plan.seq_jobs.iter().enumerate() {
@@ -1132,7 +1542,9 @@ pub fn cmd_make_fast(args: &[String]) -> Result<(), String> {
     let total_ms = total_start.elapsed().as_millis();
 
     println!(
-        "[gpucxx make-fast] compiled {} units in {}ms (threads={}), linked/post {} steps in {}ms, total={}ms",
+        "[gpucxx make-fast] plan={}ms{}, compiled {} units in {}ms (threads={}), linked/post {} steps in {}ms, total={}ms",
+        plan_ms,
+        if plan_cached { " [cached]" } else { "" },
         num_compile,
         compile_ms,
         effective_threads,
@@ -1350,5 +1762,38 @@ arm-none-eabi-size obj/firmware.elf | tee obj/size.txt
         );
         assert_eq!(normalize_msys_drive_path("/usr/bin/gcc"), "/usr/bin/gcc");
         assert_eq!(normalize_msys_drive_path("-O2"), "-O2");
+    }
+
+    #[test]
+    fn make_plan_cache_roundtrip_and_no_cache_flags() {
+        let opts = parse_make_fast_args(&s(&["--no-cache", "--no-plan-cache", "all"]))
+            .expect("should parse --no-cache flags");
+        assert!(opts.no_cache);
+        assert!(opts.no_plan_cache);
+
+        let plan = MakePlan {
+            mkdir_dirs: vec![PathBuf::from("obj/main")],
+            compile_jobs: vec![CompileJob {
+                compiler: "arm-none-eabi-gcc".to_string(),
+                args: s(&["-O2", "-c", "src/a.c", "-o", "obj/a.o"]),
+                output_obj: PathBuf::from("obj/a.o"),
+            }],
+            seq_jobs: vec![
+                SeqJob::Direct {
+                    program: "arm-none-eabi-gcc".to_string(),
+                    args: s(&["-o", "obj/fw.elf", "@obj/fw.args"]),
+                },
+                SeqJob::Shell {
+                    command: "arm-none-eabi-objcopy -O ihex obj/fw.elf obj/fw.hex".to_string(),
+                },
+            ],
+        };
+        let rsp = vec![(PathBuf::from("obj/fw.args"), b"obj/a.o\n".to_vec())];
+        let encoded = serialize_make_plan(&plan, &rsp);
+        let (decoded_plan, decoded_rsp) =
+            deserialize_make_plan(&encoded).expect("valid GCMP0001 roundtrip");
+        assert_eq!(decoded_plan, plan);
+        assert_eq!(decoded_rsp, rsp);
+        assert!(deserialize_make_plan(b"BADMAGIC").is_none());
     }
 }

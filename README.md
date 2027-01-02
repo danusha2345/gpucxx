@@ -19,21 +19,32 @@ C++ builds are notoriously slow — large translation units spend seconds in lex
 
 ---
 
-## Verified `v0.10.1` Benchmarks & Lean 4 Formal Verification (`make-fast` · L1 RAM / L2 Disk Auto-Daemon · Auto-PCH · Live 1× & 2× RTX 3090)
+## Quick Install (One-Line, SHA-256 Verified)
 
-> **Formal Verification (`v0.10.1`, Lean 4 `v4.37.1`):** Audited with **72 kernel-checked Lean 4 theorems (`ZERO sorryAx`, `leanchecker PASS`)** covering the 9-state Blelloch DFA lexer monoid (`CPU == CUDA`), IR algebraic/shift rules, x86-64 & ARM Thumb-2 instruction encoders, and all safety fixes:
-> - **ARM Thumb-2 Backend Hardening (CPU + CUDA `k_ir_to_thumb2`):** Explicitly rejects unsupported 64-bit (`width == 8`) Thumb-2 atomics (`err = 10u`), enforces CPU `Call` target bounds (`0 ≤ imm < num_funcs`, matching CUDA `err = 7u`), and validates signed range + halfword alignment on all `b.w` / `bl` (`[-16 MiB, +16 MiB - 2]`) and `bcond.w` (`[-1 MiB, +1 MiB - 2]`) encodings (`err = 11u`).
-> - **GPU IR Optimizer (`k_optimize_ir_gpu`) Fixed-Point DCE:** Lifted the 4-iteration DCE cap to a full fixed-point loop (`iter < count`), matching CPU DCE on arbitrary-depth dead chains.
-> - **Windows MSYS2 `gpucxx make-fast` Path Normalization:** Automatically translates MSYS2 POSIX drive paths (`/g/...`, `-I/c/...`) to native Win32 paths when spawning compilers in-process.
->
-> **Hardware & verification transparency:** GPU benchmarks were measured live on **`AMD EPYC 9J15 (32C/64T)` + `2× NVIDIA GeForce RTX 3090 (24 GB each / 48 GB VRAM)`**; host `clang++ 23.1.5`, `g++ 14.2.0`, `arm-none-eabi-gcc 13.3.1`, and Windows Ninja/`make-fast` benchmarks were measured on **`AMD Ryzen 9 7950X (16C/32T)`**. **`v0.10.1`** delivers **zero-config, 100% native-binary-identical universal build acceleration** for any C/C++/embedded project:
-> - **`gpucxx make-fast` (Universal Parallel GNU Makefile Runner):** Parses `make -n` for any Makefile project, normalizes MSYS2 paths on Windows, eliminates shell fork overhead, and executes all `-c` compiles in a native Rust thread pool directly in-process — cutting Windows **Betaflight `STM32H743`** (`547` units) from **`30.34 s` → `19.59 s` cold (`1.55×`) → `13.81 s` L1 RAM (`2.20×`, 547 compiles in `0.52 s`) → `12.86 s` after daemon restart (`2.36×`, L2 → L1 in `0.68 s`)** with a **100% identical `.hex` (`1,861,502 B`, `text=649202 / data=12564 / bss=133120`)**.
-> - **Zero-Config `GPUCXX_DAEMON=auto` + 2-Tier L1 RAM / L2 Disk Cache:** Automatically spawns a detached background daemon (`CreateProcessW(..., bInheritHandles=FALSE)` on Windows, `--idle-timeout 1800`), keeps hot objects in adaptive L1 RAM (`25%` of free RAM, `128 MiB..8 GiB`), and persists L2 entries asynchronously to disk (`GCL2`) so cache survives daemon/machine restarts (verified on **EPYC 9J15 + `2× RTX 3090`**: **`3.31 s` → `1.08 s` L1 RAM (`3.07×`) → `1.21 s` after full daemon stop + auto-restart (`2.73×`, `544` L2 → L1 hits)**).
-> - **Universal Auto-PCH (`GPUCXX_AUTO_PCH=1`):** Safely precompiles shared leading `#include` preambles for `clang`/`clang++` with atomic lockfile sharing and silent transparent fallback.
->
-> See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for full logs and reproduction commands.
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/danusha2345/gpucxx/main/install.ps1 | iex
+```
 
-### 0. Universal Real-Project Build Acceleration (`v0.10.1` `make-fast` + L1 RAM / L2 Disk Auto-Daemon)
+**Linux (x64 Bash):**
+```bash
+curl -fsSL https://raw.githubusercontent.com/danusha2345/gpucxx/main/install.sh | bash
+```
+
+---
+
+## Verified `v0.11.0` Benchmarks & Lean 4 Formal Verification (`25.3× make-fast` · GCC/ARM Auto-PCH · 128-Reg GPU Opt · 84 Lean 4 Theorems)
+
+> **What's New in `v0.11.0`:**
+> - **Cached `MakePlan` (`GCMP0001`, `2 ms`) + Default L1/L2 Cache in `gpucxx make-fast`:** Fingerprints `Makefile`/`*.mk`/args + captures linker `@response` files (`@obj/main/*.elf.args`), turning Windows **Betaflight `STM32H743`** (`547` units, clean `rm -rf obj`) from **`30.34 s` stock → `1.20 s` L1 RAM (`25.3×`, plan `2 ms` + 547cc `537 ms` + link `620 ms`) → `1.32 s` after full daemon stop (`23.0×`, L2 → L1)** with **100% identical `1,861,502 B` `.hex`**. `GPUCXX_CACHE=1` and `GPUCXX_DAEMON=auto` are now enabled out-of-the-box in `make-fast` (`--no-cache` / `--no-plan-cache` to bypass).
+> - **Universal Auto-PCH for Clang, GCC, G++, and `arm-none-eabi-gcc` (`GPUCXX_AUTO_PCH=1`):** Now generates `.gch` precompiled headers and injects `-include <header>` for GCC / cross-compilers in addition to Clang `-include-pch`.
+> - **128-Register GPU IR Optimizer (`k_optimize_ir_gpu`):** Doubled VRAM optimizer virtual-register capacity (`64 → 128` via 128-bit bitmasks) with full fixed-point DCE while keeping **`0` `nvcc` warnings** and **`0 B` register spills**.
+> - **Lean 4 Formal Verification (`v4.37.1`, 6 modules, `84` kernel-checked theorems, `ZERO sorryAx`, `leanchecker PASS`):** Covers the 9-state Blelloch DFA lexer monoid, IR algebraic/shift rules, ARM Thumb-2 encoders + safety fixes, **x86-64 `REX`/`ModRM`/`SIB`/`rel32`/`disp8`/`align16` + 128-reg GPU bitmask bijection**, and **GPU compaction prefix-sum non-overlap + COFF/ELF64/ELF32 invariants**.
+> - **One-Line Installers & Pre-Release Checklist:** Added [install.ps1](install.ps1), [install.sh](install.sh), and [scripts/verify_release.ps1](scripts/verify_release.ps1).
+>
+> **Hardware & verification transparency:** GPU benchmarks were measured live on **`AMD EPYC 9J15 (32C/64T)` + `2× NVIDIA GeForce RTX 3090 (24 GB each / 48 GB VRAM)`**; host `clang++ 23.1.5`, `g++ 14.2.0`, `arm-none-eabi-gcc 13.3.1`, and Windows Ninja/`make-fast` benchmarks were measured on **`AMD Ryzen 9 7950X (16C/32T)`**. See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for full logs and reproduction commands.
+
+### 0. Universal Real-Project Build Acceleration (`v0.11.0` Cached `make-fast` + L1 RAM / L2 Disk Auto-Daemon)
 
 | Upstream Project / Toolchain | Native Baseline | `gpucxx` Cold | **`gpucxx` L1 RAM** | **`gpucxx` After Daemon Restart (L2 → L1)** | Output Verification |
 | --- | ---: | ---: | ---: | ---: | :--- |
@@ -42,7 +53,7 @@ C++ builds are notoriously slow — large translation units spend seconds in lex
 | **`fmtlib/fmt`** (`fmt.lib` + `fmt-c.lib`, C++20, Windows Ninja + `clang++`) | `1,414 ms` | `1,836 ms` | **`190 ms` (`7.44×`)** | — | `100%` hits |
 | **`betaflight/betaflight`** (`STM32H743`, 549 targets, **EPYC 9J15 64T + `2× RTX 3090`**, `GPUCXX_DAEMON=auto`) | `3.31 s` | `3.41 s` | **`1.08 s` (`3.07×`)** | **`1.21 s` (`2.73×`, `544` L2 hits)** | Identical `1,861,502 B` `.hex` (`8 GiB` RAM budget) |
 | **`betaflight/betaflight`** (`STM32H743`, 549 targets, **official Linux Docker `make`**, `LTO=yes` default) | `17.03 s` | `17.49 s` | **`5.98 s` (`2.85×`)** | — | `~4.2 s` in LTO link, identical `1,976,193 B` `.hex` |
-| **`betaflight/betaflight`** (`STM32H743`, 547 units, **Windows `gpucxx make-fast`** on Ryzen 9 7950X) | `30.34 s` | **`19.59 s` (`1.55×`)** | **`13.81 s` (`2.20×`, 547cc in `0.52 s`)** | **`12.86 s` (`2.36×`, L2 → L1 in `0.68 s`)** | Identical `1,861,502 B` `.hex` (`FLASH1: 661 KB`) |
+| **`betaflight/betaflight`** (`STM32H743`, 547 units, **Windows `gpucxx make-fast`** on Ryzen 9 7950X) | `30.34 s` | **`19.59 s` (`1.55×`)** | **`1.20 s` (`25.3×`, plan `2 ms` + 547cc `0.54 s`)** | **`1.32 s` (`23.0×`, L2 → L1 after daemon stop)** | Identical `1,861,502 B` `.hex` (`FLASH1: 661 KB`) |
 
 ### 1. Head-to-Head Compilation Speed (100% VRAM E2E on 1× & 2× RTX 3090 vs CPU / `clang++` / `g++`)
 
@@ -93,10 +104,10 @@ End-to-end builds with `GPUCXX_LLVM_OFFLOAD=1` and zero modifications to upstrea
 
 ### 4. Universal CUDA Kernel Fatbin (`ptxas` Verified)
 
-- **Artifact:** `cuda/gpucxx_kernels.fatbin` (**`9.56 MiB`** / `10,020,912 B`)
+- **Artifact:** `cuda/gpucxx_kernels.fatbin` (**`9.59 MiB`** / `10,056,016 B`)
 - **Targets:** `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_100`, `sm_120` + `compute_75` PTX fallback
 - **Kernels:** All **17 CUDA `__global__` kernels** (16 x86-64 + pipeline kernels + **`k_ir_to_thumb2`** with 7-register allocator & intra-module `R_ARM_THM_CALL` relocations) compile cleanly with **`0` `nvcc` warnings** and **`0 B` register spills** (`0 bytes spill stores, 0 bytes spill loads` across all 161 `ptxas` entries).
-- **Cross-Platform & Formally Verified:** Windows x64 (`130/130` tests PASS, `0` warnings, live `2× RTX 3090` `gpucxx doctor` 100% GPU==CPU parity), Linux x64 (`119/119` tests PASS, `RUSTFLAGS="-D warnings"` `0` warnings), and **Lean 4 `v4.37.1` (`72` kernel-checked theorems, `ZERO sorryAx`, `leanchecker PASS`)**.
+- **Cross-Platform & Formally Verified:** Windows x64 (`131/131` tests PASS, `0` warnings, live `2× RTX 3090` `gpucxx doctor` 100% GPU==CPU parity), Linux x64 (`120/120` tests PASS, `RUSTFLAGS="-D warnings"` `0` warnings), and **Lean 4 `v4.37.1` (`84` kernel-checked theorems across 6 modules, `ZERO sorryAx`, `leanchecker PASS`)**.
 
 ---
 

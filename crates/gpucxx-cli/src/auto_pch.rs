@@ -438,6 +438,37 @@ fn is_clang_compiler(compiler: &str) -> bool {
     false
 }
 
+/// Returns `true` if `compiler` is `gcc` or `g++` (including versioned
+/// forms like `g++-14` and cross-compiler triples like `arm-none-eabi-gcc`
+/// or `x86_64-linux-gnu-g++`).
+fn is_gcc_compiler(compiler: &str) -> bool {
+    let base = normalize_compiler_stem(compiler);
+    if matches!(base.as_str(), "gcc" | "g++") {
+        return true;
+    }
+    for suffix in ["-g++", "-gcc"] {
+        if let Some(prefix) = base.strip_suffix(suffix) {
+            if is_valid_target_triple_prefix(prefix) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_gxx_compiler(compiler: &str) -> bool {
+    let base = normalize_compiler_stem(compiler);
+    if base == "g++" {
+        return true;
+    }
+    if let Some(prefix) = base.strip_suffix("-g++") {
+        if is_valid_target_triple_prefix(prefix) {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_clangxx_compiler(compiler: &str) -> bool {
     let base = normalize_compiler_stem(compiler);
     if base == "clang++" {
@@ -560,7 +591,7 @@ fn find_source_file_index(args: &[String]) -> Option<usize> {
 ///   `-fsyntax-only`, `-Winvalid-pch`, `-fpch-preprocess`, `-emit-ast`,
 ///   `-fmodules*`, MSVC `/Yc`/`/Yu`, response files (`@...`), and info/probe flags.
 pub fn auto_pch_eligible(compiler: &str, args: &[String]) -> bool {
-    if !is_clang_compiler(compiler) {
+    if !is_clang_compiler(compiler) && !is_gcc_compiler(compiler) {
         return false;
     }
 
@@ -863,13 +894,26 @@ pub fn compute_pch_cache_key(
 }
 
 /// Insert `["-include-pch", "<pch_path>"]` immediately before the single C/C++
-/// source file in `args`.
+/// source file in `args` (Clang).
 pub fn inject_include_pch_arg(args: &[String], pch_path: &Path) -> Option<Vec<String>> {
     let src_idx = find_source_file_index(args)?;
     let mut out = Vec::with_capacity(args.len() + 2);
     out.extend_from_slice(&args[..src_idx]);
     out.push("-include-pch".to_string());
     out.push(pch_path.to_string_lossy().into_owned());
+    out.extend_from_slice(&args[src_idx..]);
+    Some(out)
+}
+
+/// Insert `["-include", "<header_path>"]` immediately before the single C/C++
+/// source file in `args` (GCC / `arm-none-eabi-gcc`, which automatically loads
+/// `<header_path>.gch`).
+pub fn inject_gcc_include_arg(args: &[String], header_path: &Path) -> Option<Vec<String>> {
+    let src_idx = find_source_file_index(args)?;
+    let mut out = Vec::with_capacity(args.len() + 2);
+    out.extend_from_slice(&args[..src_idx]);
+    out.push("-include".to_string());
+    out.push(header_path.to_string_lossy().into_owned());
     out.extend_from_slice(&args[src_idx..]);
     Some(out)
 }
@@ -985,7 +1029,21 @@ pub fn maybe_prepare_pch_args(compiler: &str, args: &[String]) -> Option<Vec<Str
     let src_text = std::fs::read_to_string(src_path).ok()?;
     let preamble = extract_safe_include_preamble(&src_text)?;
 
-    let is_cpp = determine_is_cpp(compiler, src_path_str);
+    let is_gcc = is_gcc_compiler(compiler);
+    let is_cpp = if is_gcc {
+        match Path::new(src_path_str)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("c") => is_gxx_compiler(compiler),
+            Some("cpp" | "cc" | "cxx") => true,
+            _ => is_gxx_compiler(compiler),
+        }
+    } else {
+        determine_is_cpp(compiler, src_path_str)
+    };
     let src_parent = src_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty());
@@ -1003,27 +1061,43 @@ pub fn maybe_prepare_pch_args(compiler: &str, args: &[String]) -> Option<Vec<Str
     let cache_dir = pch_cache_dir();
     std::fs::create_dir_all(&cache_dir).ok()?;
 
-    let pch_path = cache_dir.join(format!("{key}.pch"));
-    if is_non_empty_file(&pch_path) {
-        return inject_include_pch_arg(args, &pch_path);
+    let header_ext = if is_cpp { "hpp" } else { "h" };
+    let (header_path, pch_path) = if is_gcc {
+        let h = cache_dir.join(format!("{key}.{header_ext}"));
+        let gch = cache_dir.join(format!("{key}.{header_ext}.gch"));
+        (h, gch)
+    } else {
+        let h = cache_dir.join(format!("{key}.pch.{header_ext}"));
+        let pch = cache_dir.join(format!("{key}.pch"));
+        (h, pch)
+    };
+
+    let inject = |a: &[String]| -> Option<Vec<String>> {
+        if is_gcc {
+            inject_gcc_include_arg(a, &header_path)
+        } else {
+            inject_include_pch_arg(a, &pch_path)
+        }
+    };
+
+    if is_non_empty_file(&pch_path) && (!is_gcc || is_non_empty_file(&header_path)) {
+        return inject(args);
     }
 
     let lock_path = cache_dir.join(format!("{key}.lock"));
     let _lock_guard = match acquire_pch_lock_or_wait(&lock_path, &pch_path) {
         LockOutcome::Acquired(guard) => guard,
         LockOutcome::ReadyWithoutLock => {
-            return inject_include_pch_arg(args, &pch_path);
+            return inject(args);
         }
         LockOutcome::TimedOut => return None,
     };
 
     // Re-check after acquiring lock in case another worker finished just before us.
-    if is_non_empty_file(&pch_path) {
-        return inject_include_pch_arg(args, &pch_path);
+    if is_non_empty_file(&pch_path) && (!is_gcc || is_non_empty_file(&header_path)) {
+        return inject(args);
     }
 
-    let header_ext = if is_cpp { "hpp" } else { "h" };
-    let header_path = cache_dir.join(format!("{key}.pch.{header_ext}"));
     atomic_write_file(&header_path, preamble.preamble_text.as_bytes()).ok()?;
 
     let seq = PCH_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1071,7 +1145,7 @@ pub fn maybe_prepare_pch_args(compiler: &str, args: &[String]) -> Option<Vec<Str
         }
     }
 
-    inject_include_pch_arg(args, &pch_path)
+    inject(args)
 }
 
 // ============================================================================
@@ -1167,7 +1241,7 @@ int main(void) { return 0; }
     }
 
     #[test]
-    fn eligible_accepts_clang_and_clangxx_with_c_flag() {
+    fn eligible_accepts_clang_gcc_and_arm_gcc_with_c_flag() {
         let args = s(&["-std=c++20", "-O2", "-c", "src/main.cpp", "-o", "main.o"]);
         assert!(auto_pch_eligible("clang++", &args));
         assert!(auto_pch_eligible("clang++-18", &args));
@@ -1177,10 +1251,26 @@ int main(void) { return 0; }
         ));
         assert!(auto_pch_eligible("x86_64-linux-gnu-clang++", &args));
         assert!(auto_pch_eligible("clang", &s(&["-c", "foo.c", "-o", "foo.o"])));
+        assert!(auto_pch_eligible("g++", &args));
+        assert!(auto_pch_eligible("gcc", &s(&["-c", "foo.c", "-o", "foo.o"])));
+        assert!(auto_pch_eligible("x86_64-linux-gnu-g++", &args));
+        assert!(auto_pch_eligible(
+            "arm-none-eabi-gcc",
+            &s(&["-mcpu=cortex-m7", "-c", "src/main.c", "-o", "main.o"])
+        ));
+        let injected = inject_gcc_include_arg(
+            &s(&["-O2", "-c", "src/main.c", "-o", "main.o"]),
+            Path::new("/tmp/abc.h"),
+        )
+        .expect("gcc -include injection");
+        assert_eq!(
+            injected,
+            s(&["-O2", "-c", "-include", "/tmp/abc.h", "src/main.c", "-o", "main.o"])
+        );
     }
 
     #[test]
-    fn eligible_rejects_existing_pch_preprocess_and_gcc() {
+    fn eligible_rejects_existing_pch_preprocess_and_msvc() {
         let with_pch = s(&[
             "-c",
             "-include-pch",
@@ -1195,9 +1285,6 @@ int main(void) { return 0; }
         assert!(!auto_pch_eligible("clang++", &with_e));
 
         let normal = s(&["-O2", "-c", "src/main.cpp", "-o", "main.o"]);
-        assert!(!auto_pch_eligible("g++", &normal));
-        assert!(!auto_pch_eligible("gcc", &normal));
-        assert!(!auto_pch_eligible("x86_64-linux-gnu-g++", &normal));
         assert!(!auto_pch_eligible("clang-cl", &normal));
         assert!(!auto_pch_eligible("cl.exe", &normal));
     }

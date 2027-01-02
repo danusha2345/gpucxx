@@ -3239,26 +3239,40 @@ __global__ __launch_bounds__(64, 8) void k_parse_cxx_gpu(
 // Phase 2b: 0-Spill VRAM-Resident Per-Function IR Optimizer (1 thread / fn)
 // Runs in-place on (funcs, insts) between k_parse_cxx_gpu and k_ir_to_x86_64_small.
 // Intra-basic-block copy propagation, constant folding, algebraic identities,
-// 4-iter fixed-point DCE with uint64_t used_mask, and in-place compaction.
+// fixed-point DCE with 128-bit used_mask (up to 128 virtual regs), and in-place compaction.
 // Resets state at Label/Jmp/BrIfZero/Ret/Call/Store barriers (loop-safe).
 // ============================================================================
+static __device__ __forceinline__ bool opt_bit_get(const uint64_t m[2], uint16_t r) {
+    return (r < 128u) && (((m[r >> 6] >> (r & 63u)) & 1ull) != 0ull);
+}
+
+static __device__ __forceinline__ void opt_bit_set(uint64_t m[2], uint16_t r) {
+    if (r < 128u) m[r >> 6] |= (1ull << (r & 63u));
+}
+
+static __device__ __forceinline__ void opt_bit_clear(uint64_t m[2], uint16_t r) {
+    if (r < 128u) m[r >> 6] &= ~(1ull << (r & 63u));
+}
+
 static __device__ __forceinline__ void opt_invalidate_reg(
     uint16_t r,
-    uint64_t &has_const_mask,
-    uint64_t &has_copy_mask,
+    uint64_t has_const_mask[2],
+    uint64_t has_copy_mask[2],
     uint8_t *copy_of
 ) {
-    if (r < 64u) {
-        uint64_t bit = 1ull << r;
-        has_const_mask &= ~bit;
-        has_copy_mask &= ~bit;
+    if (r < 128u) {
+        opt_bit_clear(has_const_mask, r);
+        opt_bit_clear(has_copy_mask, r);
     }
-    uint64_t m = has_copy_mask;
-    while (m != 0ull) {
-        int j = __ffsll((long long)m) - 1;
-        m &= (m - 1ull);
-        if ((uint16_t)copy_of[j] == r) {
-            has_copy_mask &= ~(1ull << j);
+    for (uint32_t w = 0u; w < 2u; ++w) {
+        uint64_t m = has_copy_mask[w];
+        while (m != 0ull) {
+            int bit = __ffsll((long long)m) - 1;
+            m &= (m - 1ull);
+            uint32_t j = (w << 6) | (uint32_t)bit;
+            if ((uint16_t)copy_of[j] == r) {
+                has_copy_mask[w] &= ~(1ull << bit);
+            }
         }
     }
 }
@@ -3274,14 +3288,14 @@ __global__ __launch_bounds__(64, 8) void k_optimize_ir_gpu(
 
     GpuIrFunc fn = funcs[fid];
     uint32_t count = fn.inst_count;
-    if (fn.reg_count > 64u || count == 0u || count > inst_stride) return;
+    if (fn.reg_count > 128u || count == 0u || count > inst_stride) return;
 
     GpuIrInst *fi = insts + fn.inst_offset;
 
-    uint64_t has_const_mask = 0ull;
-    uint64_t has_copy_mask = 0ull;
-    int32_t cval[64];
-    uint8_t copy_of[64];
+    uint64_t has_const_mask[2] = {0ull, 0ull};
+    uint64_t has_copy_mask[2] = {0ull, 0ull};
+    int32_t cval[128];
+    uint8_t copy_of[128];
 
     // Pass 1: Intra-basic-block copy propagation, constant folding, algebraic identities
     for (uint32_t k = 0u; k < count; ++k) {
@@ -3290,46 +3304,46 @@ __global__ __launch_bounds__(64, 8) void k_optimize_ir_gpu(
         if (op == 0u) continue; // Nop
 
         if (op == 20u || op == 21u) { // Label, Jmp
-            has_const_mask = 0ull;
-            has_copy_mask = 0ull;
+            has_const_mask[0] = 0ull; has_const_mask[1] = 0ull;
+            has_copy_mask[0] = 0ull;  has_copy_mask[1] = 0ull;
             continue;
         }
 
         // Copy-propagate read operands
         if (op == 2u || op == 13u || op == 22u || op == 23u || op == 25u
             || op == 29u || op == 31u || op == 37u || op == 38u || op == 43u || op == 47u) {
-            if (in.lhs < 64u && ((has_copy_mask >> in.lhs) & 1ull)) {
+            if (opt_bit_get(has_copy_mask, in.lhs)) {
                 in.lhs = (uint16_t)copy_of[in.lhs];
             }
         } else if ((op >= 3u && op <= 12u) || (op >= 14u && op <= 19u)
             || op == 27u || op == 30u || op == 32u
             || (op >= 33u && op <= 36u) || op == 39u || op == 44u) {
-            if (in.lhs < 64u && ((has_copy_mask >> in.lhs) & 1ull)) {
+            if (opt_bit_get(has_copy_mask, in.lhs)) {
                 in.lhs = (uint16_t)copy_of[in.lhs];
             }
-            if (in.rhs < 64u && ((has_copy_mask >> in.rhs) & 1ull)) {
+            if (opt_bit_get(has_copy_mask, in.rhs)) {
                 in.rhs = (uint16_t)copy_of[in.rhs];
             }
         } else if (op == 45u) { // AtomicCmpXchg
-            if (in.lhs < 64u && ((has_copy_mask >> in.lhs) & 1ull)) {
+            if (opt_bit_get(has_copy_mask, in.lhs)) {
                 in.lhs = (uint16_t)copy_of[in.lhs];
             }
-            if (in.rhs < 64u && ((has_copy_mask >> in.rhs) & 1ull)) {
+            if (opt_bit_get(has_copy_mask, in.rhs)) {
                 in.rhs = (uint16_t)copy_of[in.rhs];
             }
             uint16_t des = (uint16_t)(((uint64_t)in.imm >> 16) & 0xFFFFu);
-            if (des < 64u && ((has_copy_mask >> des) & 1ull)) {
+            if (opt_bit_get(has_copy_mask, des)) {
                 des = (uint16_t)copy_of[des];
                 in.imm = (in.imm & ~(0xFFFFLL << 16)) | (((int64_t)des) << 16);
             }
         } else if (op == 28u) { // Store64
-            if (in.lhs < 64u && ((has_copy_mask >> in.lhs) & 1ull)) {
+            if (opt_bit_get(has_copy_mask, in.lhs)) {
                 in.lhs = (uint16_t)copy_of[in.lhs];
             }
-            if (in.rhs < 64u && ((has_copy_mask >> in.rhs) & 1ull)) {
+            if (opt_bit_get(has_copy_mask, in.rhs)) {
                 in.rhs = (uint16_t)copy_of[in.rhs];
             }
-            if (in.dst < 64u && ((has_copy_mask >> in.dst) & 1ull)) {
+            if (opt_bit_get(has_copy_mask, in.dst)) {
                 in.dst = (uint16_t)copy_of[in.dst];
             }
         }
@@ -3337,8 +3351,8 @@ __global__ __launch_bounds__(64, 8) void k_optimize_ir_gpu(
         // Block barriers that read operands before resetting state
         if (op == 22u || op == 23u || op == 26u || op == 28u || op == 30u || op == 32u
             || op == 41u || op == 43u || op == 44u || op == 45u || op == 46u) {
-            has_const_mask = 0ull;
-            has_copy_mask = 0ull;
+            has_const_mask[0] = 0ull; has_const_mask[1] = 0ull;
+            has_copy_mask[0] = 0ull;  has_copy_mask[1] = 0ull;
             fi[k] = in;
             continue;
         }
@@ -3352,8 +3366,8 @@ __global__ __launch_bounds__(64, 8) void k_optimize_ir_gpu(
             continue;
         }
 
-        bool has_l = (in.lhs < 64u) && (((has_const_mask >> in.lhs) & 1ull) != 0ull);
-        bool has_r = (in.rhs < 64u) && (((has_const_mask >> in.rhs) & 1ull) != 0ull);
+        bool has_l = opt_bit_get(has_const_mask, in.lhs);
+        bool has_r = opt_bit_get(has_const_mask, in.rhs);
         int64_t cl = has_l ? (int64_t)cval[in.lhs] : 0LL;
         int64_t cr = has_r ? (int64_t)cval[in.rhs] : 0LL;
 
@@ -3544,8 +3558,8 @@ __global__ __launch_bounds__(64, 8) void k_optimize_ir_gpu(
 
         if (folded) {
             opt_invalidate_reg(in.dst, has_const_mask, has_copy_mask, copy_of);
-            if (in.dst < 64u && fval >= -2147483648LL && fval <= 2147483647LL) {
-                has_const_mask |= (1ull << in.dst);
+            if (in.dst < 128u && fval >= -2147483648LL && fval <= 2147483647LL) {
+                opt_bit_set(has_const_mask, in.dst);
                 cval[in.dst] = (int32_t)fval;
             }
             in.op = 1u; in.lhs = 0u; in.rhs = 0u; in.imm = fval;
@@ -3556,8 +3570,8 @@ __global__ __launch_bounds__(64, 8) void k_optimize_ir_gpu(
                 fi[k] = in;
             } else {
                 opt_invalidate_reg(in.dst, has_const_mask, has_copy_mask, copy_of);
-                if (in.dst < 64u && copy_src < 64u) {
-                    has_copy_mask |= (1ull << in.dst);
+                if (in.dst < 128u && copy_src < 128u) {
+                    opt_bit_set(has_copy_mask, in.dst);
                     copy_of[in.dst] = (uint8_t)copy_src;
                 }
                 in.op = 2u; in.lhs = copy_src; in.rhs = 0u; in.imm = 0LL;
@@ -3569,10 +3583,10 @@ __global__ __launch_bounds__(64, 8) void k_optimize_ir_gpu(
         }
     }
 
-    // Pass 2: fixed-point dead-instruction elimination with uint64_t used_mask
+    // Pass 2: fixed-point dead-instruction elimination with 128-bit used_mask
     // (bounded by `count` so arbitrarily deep dead def-use chains reach fixed point, matching CPU).
     for (uint32_t iter = 0u; iter < count; ++iter) {
-        uint64_t used_mask = 0ull;
+        uint64_t used_mask[2] = {0ull, 0ull};
         for (uint32_t k = 0u; k < count; ++k) {
             GpuIrInst in = fi[k];
             uint16_t op = in.op;
@@ -3582,21 +3596,21 @@ __global__ __launch_bounds__(64, 8) void k_optimize_ir_gpu(
             }
             if (op == 2u || op == 13u || op == 22u || op == 23u || op == 25u
                 || op == 29u || op == 31u || op == 37u || op == 38u || op == 43u || op == 47u) {
-                if (in.lhs < 64u) used_mask |= (1ull << in.lhs);
+                opt_bit_set(used_mask, in.lhs);
             } else if ((op >= 3u && op <= 12u) || (op >= 14u && op <= 19u)
                 || op == 27u || op == 30u || op == 32u
                 || (op >= 33u && op <= 36u) || op == 39u || op == 44u) {
-                if (in.lhs < 64u) used_mask |= (1ull << in.lhs);
-                if (in.rhs < 64u) used_mask |= (1ull << in.rhs);
+                opt_bit_set(used_mask, in.lhs);
+                opt_bit_set(used_mask, in.rhs);
             } else if (op == 45u) { // AtomicCmpXchg
-                if (in.lhs < 64u) used_mask |= (1ull << in.lhs);
-                if (in.rhs < 64u) used_mask |= (1ull << in.rhs);
+                opt_bit_set(used_mask, in.lhs);
+                opt_bit_set(used_mask, in.rhs);
                 uint16_t des = (uint16_t)(((uint64_t)in.imm >> 16) & 0xFFFFu);
-                if (des < 64u) used_mask |= (1ull << des);
+                opt_bit_set(used_mask, des);
             } else if (op == 28u) { // Store64
-                if (in.lhs < 64u) used_mask |= (1ull << in.lhs);
-                if (in.rhs < 64u) used_mask |= (1ull << in.rhs);
-                if (in.dst < 64u) used_mask |= (1ull << in.dst);
+                opt_bit_set(used_mask, in.lhs);
+                opt_bit_set(used_mask, in.rhs);
+                opt_bit_set(used_mask, in.dst);
             }
         }
 
@@ -3608,7 +3622,7 @@ __global__ __launch_bounds__(64, 8) void k_optimize_ir_gpu(
                 || (op >= 8u && op <= 19u)
                 || (op >= 33u && op <= 39u)
                 || op == 47u);
-            if (is_pure && in.dst < 64u && (((used_mask >> in.dst) & 1ull) == 0ull)) {
+            if (is_pure && in.dst < 128u && !opt_bit_get(used_mask, in.dst)) {
                 fi[k].op = 0u;
                 changed = true;
             }
